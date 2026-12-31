@@ -139,3 +139,62 @@ test "a ferry cancellation outside the budget still has a source to open" {
         assert std.sys.Stdio.Capture.stdout_text()? == "No matches in the searched passages.\n"
     }
 }
+
+priv const REUNITED: str = "question-base\nquestion-laptop\nquestion-office\nreport\ncommand\nlamp\nmanual\ncamera\nmaintenance\nconsensus\n"
+
+test "observatory requires producer success and the exact complete delivery before seeking access" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let interrupted = "question-base\nquestion-laptop\nquestion-office\nreport\ncommand\nlamp\n"
+        std.sys.Fs.make_dir_all("/db")?
+        for (status, ids) in [("1", REUNITED), ("0", interrupted), ("0", "$REUNITED\n"),
+            ("0", REUNITED.replace("camera", "lamp")), ("0", REUNITED.trim()),
+            ("0", REUNITED.replace("command\nlamp", "lamp\ncommand")),
+            ("0", "${REUNITED}../trace\n"), ("0", "${REUNITED}trace\ntrace\n")] {
+            let asked = false
+            let delivery = Delivery { status: status.clone(), ids: ids.clone() }
+            let out = handoff("/db", "/dome", delivery) { _ => asked = true; .WithTrace }
+            assert out.is_none() && !asked
+            assert !std.sys.Fs.exists("/db/catalogue.fibril")?
+        }
+    }
+}
+
+test "observatory withholds a revoked trace and rechecks the first batch before release" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/dome/packet")?
+        for id in REUNITED.trim().split("\n") {
+            std.sys.write_text("/dome/packet/$id.md", "# Log\nEast shutter $id.\n")?
+        }
+        for dir in ["/base", "/withdrawn", "/hidden", "/late", "/revoked", "/denied", "/changed"] {
+            std.sys.Fs.make_dir_all(dir)?
+        }
+        let packet = Delivery { status: "0", ids: REUNITED }
+        let delivered = Delivery { status: "0", ids: "${REUNITED}trace\n" }
+        let .Some(base) = handoff("/base", "/dome", packet) { _ => .WithTrace } else { assert false; return }
+        assert base.split("SHA-256 ").len() == 11 && base.contains("report.md") && !base.contains("trace")
+        assert handoff("/withdrawn", "/dome", packet) { _ => .Packet } == .Some(base.clone())
+        // There is no trace file yet. A missing read grant must leave it unopened.
+        assert handoff("/hidden", "/dome", delivered) { _ => .Packet } == .Some(base.clone())
+        std.sys.Fs.make_dir_all("/dome/later")?
+        std.sys.write_text("/dome/later/trace.md", "# Counter\nTransitions at dusk.\n")?
+        let .Some(late) = handoff("/late", "/dome", delivered) { _ => .WithTrace } else { assert false; return }
+        assert late.starts_with(base) && late.contains("\"trace.md\" [10..30]") && late.contains("Transitions at dusk.")
+        let revoked = handoff("/revoked", "/dome", delivered) { stage =>
+            if stage == .Release { .Packet } else { .WithTrace }
+        }
+        assert revoked == .Some(base)
+        let denied = handoff("/denied", "/dome", packet) { stage =>
+            if stage == .Release { .Denied } else { .Packet }
+        }
+        assert denied.is_none()
+        let revised = false
+        let changed = handoff("/changed", "/dome", delivered) { stage =>
+            if stage == .VerifySources {
+                std.sys.write_text("/dome/packet/report.md", "# Log\nEast shutter report.\n\nRevised.\n") ?? { return .Denied }
+                revised = true
+            }
+            .WithTrace
+        }
+        assert revised && changed.is_none()
+    }
+}

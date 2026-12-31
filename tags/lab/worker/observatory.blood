@@ -1,0 +1,123 @@
+namespace worker
+
+@derive(Copy, Eq)
+priv enum Access { Denied, Packet, WithTrace }
+
+@derive(Copy, Eq)
+priv enum Stage { ReadPacket, ReadTrace, VerifySources, Release }
+
+priv fn permission(path: str) -> Access needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(path, 16) ?? { return .Denied }
+    match raw.to_str() ?? "" {
+        "packet\n" => .Packet,
+        "packet+trace\n" => .WithTrace,
+        _ => .Denied,
+    }
+}
+
+// Only local constants enter the disposable catalogue and the grant paths.
+priv fn catalogue(dir: str, names: [str]) -> bool needs { std.sys.Fs, std.sys.Random } {
+    if !(tags.create_store(dir) is .Created) { return false }
+    let commands = "create 0 file local - ${names[0]}\ncreate-tag 1 0 dome\n"
+    for i in 1..names.len() {
+        commands.push("create ${2*i+1} file local - ${names[i]}\nassign ${2*i+2} $i dome\n")
+    }
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.push_arg("--store")
+        std.sys.Env.Test.push_arg(dir)
+        std.sys.Stdio.Capture.feed_text(commands)
+        (tags.run_cli() ?? 1) == 0
+    }
+}
+
+priv struct Batch {
+    browser: tags.Browser
+    text: str
+}
+
+priv fn batch(dir: str, root: str, names: [str], start: u64, end: u64, query: str)
+    -> Option<Batch> needs { std.sys.Fs } {
+    let grants: Vec<str> = [root.clone()]
+    for i in start..end {
+        grants.push("$i")
+        grants.push("${names[i]}.md")
+    }
+    let b = tags.browser(dir, grants) ?? { return .None }
+    let job = tags.prepare(mut b, query) ?? { return .None }
+    let text = render(mut b, move job, .None, 4096) ?? { return .None }
+    .Some(Batch { browser: move b, text: move text })
+}
+
+priv struct Delivery { status: str, ids: str }
+
+priv fn handoff(dir: str, root: str, delivery: Delivery, access: Stage -> Access)
+    -> Option<str> needs { std.sys.Fs, std.sys.Random } {
+    let names: Vec<str> = ["question-base", "question-laptop", "question-office", "report",
+        "command", "lamp", "manual", "camera", "maintenance", "consensus"]
+    let packet = "${std.text.join(names, "\n")}\n"
+    let delivered = delivery.ids == "${packet}trace\n"
+    if delivery.status != "0" || (!delivered && delivery.ids != packet) { return .None }
+
+    if delivered { names.push("trace") }
+    if !catalogue(dir, names) { return .None }
+    let read = access(.ReadPacket)
+    if read == .Denied { return .None }
+    let query = "#dome east shutter transmission"
+    let first = batch(dir, "$root/packet", names, 0, 4, query) ?? { return .None }
+    let second = batch(dir, "$root/packet", names, 4, 10, query) ?? { return .None }
+    let late: Option<Batch> = .None
+    if delivered && read == .WithTrace {
+        match access(.ReadTrace) {
+            .Denied => return .None,
+            .Packet => {},
+            .WithTrace => {
+                late = batch(dir, "$root/later", names, 10, 11, "#dome transitions")
+                if late.is_none() { return .None }
+            },
+        }
+    }
+
+    // Keep even the first answer private until all searches have finished.
+    let verify = access(.VerifySources)
+    if verify == .Denied || !tags.current(mut first.browser) || !tags.current(mut second.browser) { return .None }
+    let out = "${first.text}${second.text}"
+    let extra = ""
+    if verify == .WithTrace && late is .Some(trace) {
+        if !tags.current(mut trace.browser) { return .None }
+        extra = move trace.text
+    }
+    match access(.Release) {
+        .Denied => .None,
+        .Packet => .Some(move out),
+        .WithTrace => { out.push(extra); .Some(move out) },
+    }
+}
+
+priv fn run_observatory() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random }
+    fails { std.sys.IoError } {
+    let args = std.os.args()
+    let help = args.len() == 1 && args[0] == "--help"
+    if help || args.len() != 3 {
+        std.sys.Stdio.eprintln("usage: observatory PRODUCER_STATUS ABSOLUTE_DEMO_ROOT PERMISSION_FILE < ids")
+        std.sys.Stdio.eprintln("Use a fresh producer exit status and stdout. Simulate permission with packet or packet+trace followed by LF.")
+        return if help { 0 } else { 2 }
+    }
+    let dir = std.r#test.TempDir.with_prefix("dome")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let raw = std.sys.Stdio.read_all_bytes(128) ?? std.bytes.Bytes.new()
+    let delivery = Delivery { status: args[0].clone(), ids: raw.to_str() ?? "" }
+    let result = handoff(dir.path(), args[1], delivery) { _ => permission(args[2]) }
+    let .Some(text) = result else {
+        std.sys.Stdio.eprintln("No handoff. Check delivery, current permission and source files, then start a fresh run.")
+        return 5
+    }
+    std.sys.Stdio.write_out(text)?
+    0
+}
+
+namespace worker.observatory
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random }
+    fails { std.sys.IoError } {
+    worker.run_observatory()?
+}

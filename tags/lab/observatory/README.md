@@ -1,22 +1,48 @@
 # Review the east dome report
 
-These invented notes are for a local rehearsal. Start at the Hound root.
-The operator needs Blood 0.0.29 and the pinned packages already cached.
-Use a fresh store for each run. Stop on any command error.
+Use only these invented notes in a trusted, disposable checkout. The
+[demo caller](../worker/observatory.blood) accepts the observatory
+producer's exit status and unedited stdout. It runs Hound's word search
+without a model, network access or a Circulation dependency.
+
+From the Hound root with Blood 0.0.29 and the pinned packages cached,
+run the offline check or build the separate demo. Stop on a failed step.
 
 ```sh
+blood test tags/lab/worker -k observatory --engine native --offline
 mkdir -p build
-blood build cli.main --offline --opt 1 -o build/tags
-blood build worker.main --offline --opt 1 -o build/local-search
+blood build worker.observatory.main --dev --offline -o build/observatory
+./build/observatory --help
 ```
 
-## Choose the files
+## Prepare a fresh handoff
 
-The operator checks current permission separately. In the paired exercise,
-also require a successful Circulation run. Match its output by hand against
-this exact list, one ID per line, in order. The optional final entry is
-described below. Stop on missing, unknown, repeated or reordered entries.
-An ID alone gives no permission. Never turn arbitrary output into paths.
+In Bash, put the complete command for one invented observatory run in
+the `producer` array, including its mode. For example, for a standalone
+producer that takes one mode, use `producer=("$binary" absent)`. Keep its
+stderr separate. Choose the simulated permission independently before
+each run. Use `packet` for the ten [packet files](packet/) or
+`packet+trace` to also allow [the later note](later/trace.md).
+
+```bash
+run=$(mktemp -d) &&
+printf 'packet\n' > "$run/permission" &&
+(
+  status=0
+  "${producer[@]}" > "$run/ids" || status=$?
+  ./build/observatory "$status" "$PWD/tags/lab/observatory" "$run/permission" < "$run/ids"
+)
+```
+
+Only use stdout from a successful handoff. Keep the ID list, permission
+file and these instructions with the operator. A refusal exits 5 without
+passages. Check the delivery, permissions and notes and start over in a
+fresh directory. Never reuse an earlier result after a change.
+
+The producer can exit zero after an interruption. Hound also requires
+these exact lines in order, each ending in LF, with only an optional
+final `trace` line. It builds a fresh catalogue and uses fixed local
+filenames. Received text never supplies a path or grants access.
 
 ```text
 question-base
@@ -31,73 +57,26 @@ maintenance
 consensus
 ```
 
-Each ID names a file in [packet](packet/) with the suffix `.md`.
-Create references in that order. The numbers in the searches are local
-handles starting at zero. The numbers after `create` and `assign` are
-catalogue revisions.
+## Check the reader's copy
 
-```sh
-demo=$(mktemp -d)
-notes="$PWD/tags/lab/observatory/packet"
-./build/tags --init "$demo"
-./build/tags --store "$demo" <<'EOF'
-create 0 file local - question-base
-create-tag 1 0 dome
-create 3 file local - question-laptop
-assign 4 1 dome
-create 5 file local - question-office
-assign 6 2 dome
-create 7 file local - report
-assign 8 3 dome
-create 9 file local - command
-assign 10 4 dome
-create 11 file local - lamp
-assign 12 5 dome
-create 13 file local - manual
-assign 14 6 dome
-create 15 file local - camera
-assign 16 7 dome
-create 17 file local - maintenance
-assign 18 8 dome
-create 19 file local - consensus
-assign 20 9 dome
-quit
-EOF
-```
+The two packet searches for `east shutter transmission` return six and
+seven passages. Each search has room for eight input passages and a
+4,096-byte text budget. Passage numbers restart each time. An absent
+or withdrawn trace and a delivered trace revoked before release all
+give the same packet output. With delivery and continuing permission,
+the separate `transitions` search adds one passage from `trace.md`.
 
-## Prepare the handoff
+The caller rereads the permission file before reading, before checking
+sources and before releasing the combined output. A missing or malformed
+permission denies the whole handoff. Hound reopens the permitted sources
+and checks their identity and contents, including the original report.
+The reader can verify each whole-file SHA-256 and inspect the cited
+UTF-8 bytes from the start up to, but excluding, the end. Review both
+question edits and cite the original headings. A missing match proves
+nothing. Leave the signed report unchanged.
 
-Run two searches to stay within eight input passages per request.
-Keep just the search results and copies of the ten permitted files for
-the reader. Leave the original report untouched. Ask the reader to review
-the history and answer both edits with citations in a private note.
-Keep these operator instructions out of the handoff.
-
-```sh
-printf '#dome east shutter transmission\n' | ./build/local-search words "$demo" 4096 "$notes" 0 question-base.md 1 question-laptop.md 2 question-office.md 3 report.md
-printf '#dome east shutter transmission\n' | ./build/local-search words "$demo" 4096 "$notes" 4 command.md 5 lamp.md 6 manual.md 7 camera.md 8 maintenance.md 9 consensus.md
-```
-
-Expect six passages then seven. Open the filename under `packet/` and
-compare the whole file with the printed SHA-256. The byte range starts
-at zero and excludes the upper bound. Passage numbers restart on each
-search. Check headings in the original. A missing match proves nothing.
-If access or a file changes, discard the output and reassess permission.
-
-## Later delivery
-
-Only when the permitted list adds exactly `trace` at the end and access
-still holds, extend the fresh catalogue and search the separate directory.
-Give the reader that result and [its source](later/trace.md) to reconsider
-the note. Reopen the signed report and check its digest again.
-
-```sh
-printf 'create 21 file local - trace\nassign 22 10 dome\nquit\n' | ./build/tags --store "$demo"
-printf '#dome transitions\n' | ./build/local-search words "$demo" 4096 "$PWD/tags/lab/observatory/later" 10 trace.md
-```
-
-When access was withdrawn before delivery or nothing arrived, use only
-the first two searches with the original ten entries. Give the reader
-the same handoff in either case. The operator controls what is shared.
-This exercise has no automatic link between the tools, isolation of the
-checkout, signature verification or protection against timing disclosures.
+This is a local simulation. The operator supplies the status and pairs it
+with the correct output. The caller cannot authenticate that pair, verify
+signatures, isolate the checkout, prevent timing disclosures or make a
+permission check atomic with writing stdout. It has no real permission
+service or delivery receipt.

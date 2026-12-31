@@ -38,8 +38,8 @@ priv fn source<T>(mut output: str, row: tags.Cited<T>, id: str, word: Option<u64
     if meaning is .Some(n) { output.push("Meaning rank $n\n") }
 }
 
-priv fn deliver(mut b: tags.Browser, move job: tags.Job, semantic: Option<retrieval.Semantic>, budget: u64)
-    -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+priv fn render(mut b: tags.Browser, move job: tags.Job, semantic: Option<retrieval.Semantic>, budget: u64)
+    -> str needs { std.sys.Fs } fails { tags.ModelError } {
     let output = ""
     tags.with_answers(mut b, move job, semantic, budget) { rows, omitted =>
         if rows.is_empty() && omitted.is_empty() { output.push("No matches in the searched passages.\n") }
@@ -57,7 +57,13 @@ priv fn deliver(mut b: tags.Browser, move job: tags.Job, semantic: Option<retrie
         if !omitted.is_empty() {
             output.push("Open the cited source or rerun with a larger text budget before drawing a conclusion.\n")
         }
-    } catch {
+    }?
+    move output
+}
+
+priv fn deliver(mut b: tags.Browser, move job: tags.Job, semantic: Option<retrieval.Semantic>, budget: u64)
+    -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let output = render(mut b, move job, semantic, budget) catch {
         tags.ModelError.Changed | tags.ModelError.Superseded => {
             std.sys.Stdio.eprintln("The catalogue or notes changed. Reopen the permitted notes and try again.")
             return 5
