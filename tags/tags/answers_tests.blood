@@ -12,7 +12,7 @@ test "tagged answers find a library by meaning and withhold late results" {
         assert lookup(mut b, query).passages == 0
         let words = prepare(mut b, "#home shed")?
         with_answers(mut b, move words, .None, 12) { hits, omitted =>
-            assert !omitted && hits.len() == 1 && hits[0].hit.passage.text == "bicycle shed"
+            assert omitted.is_empty() && hits.len() == 1 && hits[0].hit.passage.text == "bicycle shed"
             assert hits[0].hit.word_rank == .Some(1) && hits[0].hit.semantic_rank.is_none()
         }?
 
@@ -28,12 +28,16 @@ test "tagged answers find a library by meaning and withhold late results" {
         let vectors = retrieval.Semantic { query: tokens(books, .Query), documents: docs[..], depth: 2 }
         let delivered = false
         with_answers(mut b, move job, .Some(vectors.clone()), 12) { hits, omitted =>
-            assert omitted && hits.len() == 1
+            assert omitted.len() == 1 && hits.len() == 1
             let a = hits[0]
             assert a.hit.passage.id == "p2" && a.hit.passage.text == "library desk"
             assert a.hit.word_rank.is_none() && a.hit.semantic_rank == .Some(1)
             assert a.relative == "b.md" && a.heading == "Room" && a.start == 7 && a.end == 19
             assert a.digest.len() == 64
+            let gap = omitted[0]
+            assert gap.hit.id == "p3" && gap.hit.semantic_rank == .Some(2) && gap.hit.word_rank.is_none()
+            assert gap.relative == "b.md" && gap.heading == "Room" && gap.start == 21 && gap.end == 33
+            assert gap.digest == a.digest && gap.hit.remaining_bytes == 0 && gap.hit.text_bytes == 12
             delivered = true
         }?
         assert delivered

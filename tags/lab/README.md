@@ -90,7 +90,16 @@ and text budget, give the notes directory and one local handle and relative
 filename per grant. The answer shows “The pool opens at six.” under “Hours”
 in `visit.md`, from byte 8 up to but excluding byte 30. It includes the
 whole-file SHA-256 so you can check the revision. Strings are JSON quoted.
-Changing 22 to 21 leaves out the whole passage and reports that it did not fit.
+Changing 22 to 21 leaves out the whole passage. You still see its source,
+rank, length and the number of bytes left when it was skipped.
+
+In the [ferry example](worker/fixture_tests.blood), two notices tie for
+first place. A 12-byte search shows “Ferry runs.” and points to the Dock
+section in `radio.md` at bytes 7 through 33. Open that revision or repeat
+with 38 bytes to see “Ferry cancelled due to ice.” Even a zero-byte
+search shows both citations. “No matches in the searched passages” means
+neither list has entries. A failed search or unavailable note cannot
+establish that the ferry is running.
 
 To also search by meaning, use the cached files described above and run
 this in the same shell. Here “swim” finds the pool passage even though

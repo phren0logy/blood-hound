@@ -90,3 +90,52 @@ test "only explicit words delivers source text without a model" {
         assert out.starts_with("p1 \"visit.md\" [8..30] \"Hours\"\nWord rank 1\n\"The pool opens at six.\"\nSHA-256 ")
     }
 }
+
+test "a ferry cancellation outside the budget still has a source to open" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/db")?
+        std.sys.Fs.make_dir_all("/notes")?
+        std.sys.write_text("/notes/plan.md", "# Route\nFerry runs.\n")?
+        std.sys.write_text("/notes/radio.md", "# Dock\nFerry cancelled due to ice.\n")?
+        for command in ["--init", "--store"] {
+            std.sys.Env.Test.clear_args()
+            std.sys.Env.Test.push_arg(command)
+            std.sys.Env.Test.push_arg("/db")
+            if command == "--store" {
+                std.sys.Stdio.Capture.feed_text("create 0 file local - plan\ncreate-tag 1 0 bay\ncreate 3 file local - radio\nassign 4 1 bay\nquit\n")
+            }
+            assert tags.run_cli()? == 0
+        }
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.feed_text("#bay ferry\n")
+        let args = ["words", "/db", "12", "/notes", "0", "plan.md", "1", "radio.md"]
+        assert answers(args)? == 0
+        let limited = std.sys.Stdio.Capture.stdout_text()?
+        assert limited.contains("\"Ferry runs.\"") && !limited.contains("cancelled")
+        assert limited.contains("Omitted for budget (27 bytes needed, 1 left)\np2 \"radio.md\" [7..34] \"Dock\"\nWord rank 1\nSHA-256 ")
+        assert limited.contains("Open the cited source")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.feed_text("#bay ferry\n")
+        args[2] = "38"
+        assert answers(args)? == 0
+        let full = std.sys.Stdio.Capture.stdout_text()?
+        assert full.contains("\"Ferry cancelled due to ice.\"") && !full.contains("Omitted")
+        let digests = full.split("SHA-256 ")
+        assert digests.len() == 3 && digests[2].len() == 65 && limited.contains(digests[2])
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.feed_text("#bay ferry\n")
+        args[2] = "0"
+        assert answers(args)? == 0
+        let none_fit = std.sys.Stdio.Capture.stdout_text()?
+        assert none_fit.starts_with("Omitted for budget (11 bytes needed, 0 left)")
+        assert none_fit.contains("Omitted for budget (27 bytes needed, 0 left)")
+        assert !none_fit.contains("Ferry") && !none_fit.contains("No matches")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.feed_text("#bay tram\n")
+        assert answers(args)? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "No matches in the searched passages.\n"
+    }
+}

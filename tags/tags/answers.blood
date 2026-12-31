@@ -1,13 +1,20 @@
 namespace tags
 
-/// One whole passage and its half-open UTF-8 range in the checked note.
-pub struct Answer {
-    pub hit: retrieval.Match
+/// A match or budget omission with its half-open UTF-8 range in the checked note.
+pub struct Cited<T> {
+    pub hit: T
     pub relative: str
     pub digest: str
     pub heading: str
     pub start: u64
     pub end: u64
+}
+
+priv fn cite<T>(move hit: T, loc: Location) -> Cited<T> {
+    Cited {
+        hit: move hit, relative: loc.relative.clone(), digest: loc.digest.clone(),
+        heading: loc.section.heading.clone(), start: loc.section.start, end: loc.section.end
+    }
 }
 
 priv fn check_sources(mut b: Browser, job: Job) needs { std.sys.Fs } fails { ModelError } {
@@ -20,7 +27,8 @@ priv fn check_sources(mut b: Browser, job: Job) needs { std.sys.Fs } fails { Mod
 /// Consume a tagged request once. Only the callback sees the checked set.
 /// Supply .None for words alone. Budget counts passage text, excluding citations.
 pub fn with_answers(mut b: Browser, move job: Job, semantic: Option<retrieval.Semantic>,
-    text_bytes: u64, receive: ([Answer], bool) -> ()) needs { std.sys.Fs } fails { ModelError } {
+    text_bytes: u64, receive: ([Cited<retrieval.Match>], [Cited<retrieval.Omission>]) -> ())
+    needs { std.sys.Fs } fails { ModelError } {
     check_sources(mut b, job)?
     let r = job.request
     let sources: Map<str, u64> = Map.new()
@@ -28,18 +36,19 @@ pub fn with_answers(mut b: Browser, move job: Job, semantic: Option<retrieval.Se
         sources.insert(r.input.passages[i].id.clone(), i)
     }
     let result = retrieval.search(r.input.query, r.input.passages, semantic, text_bytes) ?? { fail .InvalidReply }
-    let answers: Vec<Answer> = []
+    let answers: Vec<Cited<retrieval.Match>> = []
     for hit in result.matches {
         let i = sources.get(hit.passage.id) ?? { fail .InvalidReply }
-        let loc = r.locations[i]
-        answers.push(Answer {
-            hit: hit.clone(), relative: loc.relative.clone(), digest: loc.digest.clone(),
-            heading: loc.section.heading.clone(), start: loc.section.start, end: loc.section.end
-        })
+        answers.push(cite(hit.clone(), r.locations[i]))
+    }
+    let omitted: Vec<Cited<retrieval.Omission>> = []
+    for hit in result.omitted_for_budget {
+        let i = sources.get(hit.id) ?? { fail .InvalidReply }
+        omitted.push(cite(hit.clone(), r.locations[i]))
     }
     recheck(mut b, job)?
     invalidate(mut b.search)
-    receive(answers, result.omitted_for_budget)
+    receive(answers, omitted)
 }
 
 /// Copy the exact query and authorized text, preserving line breaks that

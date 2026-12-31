@@ -1,5 +1,17 @@
 # Hound tags verification ledger
 
+## Citations for passages outside the text budget
+
+**Observed** on the change based on `d2df76b` with Blood 0.0.29
+(`60aab0c7`). The [ferry check](lab/worker/fixture_tests.blood) uses
+two permitted notes. Budgets of 0, 12 and 38 bytes show zero, one and
+two passage bodies while retaining both source links. An unmatched
+query gives a separate result. The [callback check](tags/answers_tests.blood)
+covers supplied vectors, two ranges under one heading and refusal after
+an edit or revocation. Deliberately citing the first range for a skipped
+passage or treating zero space as a miss failed the checks. These examples
+do not measure search quality or detect contradictions.
+
 ## Blood 0.0.29 · observed
 
 On Linux at `fcda72a` with the upgraded pin and lock, Blood 0.0.29

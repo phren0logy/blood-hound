@@ -17,9 +17,19 @@ pub struct Match {
     pub semantic_rank: Option<u64>
 }
 
+/// An allowed hit whose whole text did not fit when its turn came.
+/// Resolve the occurrence ID against this request only.
+pub struct Omission {
+    pub id: str
+    pub word_rank: Option<u64>
+    pub semantic_rank: Option<u64>
+    pub text_bytes: u64
+    pub remaining_bytes: u64
+}
+
 pub struct Selection {
     pub matches: Vec<Match>
-    pub omitted_for_budget: bool
+    pub omitted_for_budget: Vec<Omission>
 }
 
 priv fn words(query: str, allowed: [ranking.Passage]) -> Map<str, u64> fails { ranking.InputError } {
@@ -88,17 +98,20 @@ pub fn search(query: str, allowed: [ranking.Passage], semantic: Option<Semantic>
     }
     let matches: Vec<Match> = []
     let remaining = text_bytes
-    let omitted_for_budget = false
+    let omitted: Vec<Omission> = []
     for row in order {
         let p = allowed[row.index]
+        let word_rank = lexical.lookup(p.id)
+        let semantic_rank = model.lookup(p.id)
         if p.text.len() > remaining {
-            omitted_for_budget = true
+            omitted.push(Omission {
+                id: p.id.clone(), word_rank, semantic_rank,
+                text_bytes: p.text.len(), remaining_bytes: remaining
+            })
             continue
         }
         remaining -= p.text.len()
-        matches.push(Match {
-            passage: p.clone(), word_rank: lexical.lookup(p.id), semantic_rank: model.lookup(p.id)
-        })
+        matches.push(Match { passage: p.clone(), word_rank, semantic_rank })
     }
-    Selection { matches: move matches, omitted_for_budget }
+    Selection { matches: move matches, omitted_for_budget: move omitted }
 }

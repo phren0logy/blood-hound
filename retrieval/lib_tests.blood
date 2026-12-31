@@ -31,7 +31,7 @@ test "a swim search finds both pool notices without requiring the word swim" {
     ]
     let model = Semantic { query: row(.Query, pool, one), documents: docs[0..], depth: 1 }
     let result = search("swim", allowed, .Some(model.clone()), 53)?
-    assert !result.omitted_for_budget && result.matches.len() == 3
+    assert result.omitted_for_budget.is_empty() && result.matches.len() == 3
     let first = result.matches[0]
     assert first.passage.id == "annex" && first.passage.text == "The pool opens at six."
     assert first.word_rank.is_none() && first.semantic_rank == .Some(1)
@@ -40,10 +40,13 @@ test "a swim search finds both pool notices without requiring the word swim" {
     assert result.matches[2].semantic_rank.is_none()
 
     let limited = search("swim", allowed, .Some(model.clone()), 31)?
-    assert limited.omitted_for_budget && limited.matches.len() == 2
+    assert limited.omitted_for_budget.len() == 1 && limited.matches.len() == 2
+    let skipped = limited.omitted_for_budget[0]
+    assert skipped.id == "board" && skipped.text_bytes == 22 && skipped.remaining_bytes == 9
+    assert skipped.semantic_rank == .Some(1) && skipped.word_rank.is_none()
     assert limited.matches[0].passage.id == "annex" && limited.matches[1].passage.id == "team"
     let only_pool = search("swim", allowed[..2], .Some(model.clone()), 44)?
-    assert only_pool.matches.len() == 2 && !only_pool.omitted_for_budget
+    assert only_pool.matches.len() == 2 && only_pool.omitted_for_budget.is_empty()
     // Two tied leaders take places 1 and 1, so the next place is 3.
     // The team note now has evidence from both lists and wins the tie.
     let deeper = Semantic { depth: 3, ..model.clone() }
@@ -54,6 +57,7 @@ test "a swim search finds both pool notices without requiring the word swim" {
     let both = search("swim", allowed[2..], .Some(model), 9)?
     assert both.matches.len() == 1 && both.matches[0].passage.id == "team"
     assert both.matches[0].word_rank == .Some(1) && both.matches[0].semantic_rank == .Some(1)
+    assert both.omitted_for_budget.is_empty()
 }
 
 test "missing or unusable allowed vectors refuse the combined search" {
@@ -67,5 +71,23 @@ test "missing or unusable allowed vectors refuse the combined search" {
     let missing = Semantic { query: row(.Query, values, one), documents: docs[..0], depth: 1 }
     assert try { let _ = search("café", allowed, .Some(missing), 5)?; false } catch { Error.MissingDocument => true, _ => ? }
     let tiny = search("café", allowed, .None, 4)?
-    assert tiny.omitted_for_budget && tiny.matches.is_empty()
+    assert tiny.omitted_for_budget.len() == 1 && tiny.matches.is_empty()
+    assert tiny.omitted_for_budget[0].text_bytes == 5 && tiny.omitted_for_budget[0].remaining_bytes == 4
+}
+
+test "a zero budget accounts for each ranked occurrence and excludes unranked passages" {
+    let allowed = [
+        ranking.Passage { id: "west", text: "Gate shut" },
+        ranking.Passage { id: "east", text: "Gate shut" },
+        ranking.Passage { id: "hill", text: "Sunrise" }
+    ]
+    let result = search("gate", allowed, .None, 0)?
+    assert result.matches.is_empty() && result.omitted_for_budget.len() == 2
+    assert result.omitted_for_budget[0].id == "east" && result.omitted_for_budget[1].id == "west"
+    for gap in result.omitted_for_budget {
+        assert gap.word_rank == .Some(1) && gap.semantic_rank.is_none()
+        assert gap.text_bytes == 9 && gap.remaining_bytes == 0
+    }
+    let miss = search("road", allowed, .None, 0)?
+    assert miss.matches.is_empty() && miss.omitted_for_budget.is_empty()
 }

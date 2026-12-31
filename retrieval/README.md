@@ -26,9 +26,28 @@ Call [`retrieval.search(query, allowed, semantic, text_bytes)`](lib.blood).
   vector matrix, document matrices keyed by occurrence ID, and a positive
   rank cutoff. Keep the backing storage alive. The caller must ensure
   vectors describe exactly the current text and query.
-- The byte limit covers UTF-8 passage text only. A passage that does not
-  fit sets `omitted_for_budget` and leaves room for later whole passages.
-  Reserve space separately for citations and formatting.
+- The byte limit covers UTF-8 passage text only. Skipping a passage
+  leaves room for later whole passages. Reserve space separately for
+  citations, omission details and formatting.
+
+## Which matches were left out?
+
+`matches` contains whole passages. `omitted_for_budget` lists the other
+ranked occurrences in the order considered. Each omission carries the
+ID, both optional ranks, the passage length in `text_bytes` and the
+`remaining_bytes` when it was skipped. It contains no passage text.
+Use the same request-local source map and access checks for both lists.
+
+For example, a [ferry search](../tags/lab/worker/fixture_tests.blood)
+with 12 bytes returns “Ferry runs.” A second notice needs 27 bytes and
+only one remains. Open its source or rerun with 38 bytes to read the
+cancellation before deciding to travel. Rank alone cannot tell you
+whether the notices agree.
+
+If only the omissions list has entries, matches were found but none
+fit. Two empty lists mean no match in the supplied scope at the chosen
+cutoff. An unavailable source or failed search leaves the question open.
+Never infer or disclose which other sources might exist.
 
 ## How to read results
 

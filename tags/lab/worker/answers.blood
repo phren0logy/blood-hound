@@ -9,6 +9,7 @@ priv fn answers(args: [str]) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.F
     fails { std.sys.IoError, std.Malformed } {
     if args.len() < 6 || (args[0] != "answers" && args[0] != "words") || args.len() % 2 != 0 {
         std.sys.Stdio.eprintln("usage: local-search (words|answers) STORE TEXT_BYTES NOTES ID FILE [ID FILE ...] < query")
+        std.sys.Stdio.eprintln("TEXT_BYTES limits whole passage text. Omitted matches still show source details.")
         return 2
     }
     let budget = std.num.parse_u64(args[2]) ?? { return refused() }
@@ -31,18 +32,31 @@ priv fn answers(args: [str]) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.F
     deliver(mut b, move job, .Some(move semantic), budget)?
 }
 
+priv fn source<T>(mut output: str, row: tags.Cited<T>, id: str, word: Option<u64>, meaning: Option<u64>) {
+    output.push("$id ${std.json.encode(row.relative)} [${row.start}..${row.end}] ${std.json.encode(row.heading)}\n")
+    if word is .Some(n) { output.push("Word rank $n\n") }
+    if meaning is .Some(n) { output.push("Meaning rank $n\n") }
+}
+
 priv fn deliver(mut b: tags.Browser, move job: tags.Job, semantic: Option<retrieval.Semantic>, budget: u64)
     -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
     let output = ""
     tags.with_answers(mut b, move job, semantic, budget) { rows, omitted =>
+        if rows.is_empty() && omitted.is_empty() { output.push("No matches in the searched passages.\n") }
         for row in rows {
             let p = row.hit.passage
-            output.push("${p.id} ${std.json.encode(row.relative)} [${row.start}..${row.end}] ${std.json.encode(row.heading)}\n")
-            if row.hit.word_rank is .Some(n) { output.push("Word rank $n\n") }
-            if row.hit.semantic_rank is .Some(n) { output.push("Meaning rank $n\n") }
+            source(mut output, row, p.id, row.hit.word_rank, row.hit.semantic_rank)
             output.push("${std.json.encode(p.text)}\nSHA-256 ${row.digest}\n")
         }
-        if omitted { output.push("Some passages did not fit the text budget.\n") }
+        for row in omitted {
+            let gap = row.hit
+            output.push("Omitted for budget (${gap.text_bytes} bytes needed, ${gap.remaining_bytes} left)\n")
+            source(mut output, row, gap.id, gap.word_rank, gap.semantic_rank)
+            output.push("SHA-256 ${row.digest}\n")
+        }
+        if !omitted.is_empty() {
+            output.push("Open the cited source or rerun with a larger text budget before drawing a conclusion.\n")
+        }
     } catch {
         tags.ModelError.Changed | tags.ModelError.Superseded => {
             std.sys.Stdio.eprintln("The catalogue or notes changed. Reopen the permitted notes and try again.")

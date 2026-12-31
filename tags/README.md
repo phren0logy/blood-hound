@@ -40,10 +40,11 @@ budget fits that passage and leaves out “bicycle shed”.
    [vectors](../retrieval/README.md) for this exact query and each passage
    ID in the job. The library runs no model and sends nothing to a worker.
 3. Give the call a UTF-8 text byte limit and a callback. The callback gets
-   the ordered answers and a flag indicating whether any whole passage
-   failed to fit. Each answer includes its ranks, occurrence ID, text,
-   relative filename, heading, whole-file digest and half-open byte range.
-   Budget separately for citations.
+   two ordered slices, `Cited<retrieval.Match>` and `Cited<retrieval.Omission>`.
+   Both carry the occurrence ID and ranks in `hit`, plus the relative
+   filename, heading, whole-file digest and half-open byte range. Only
+   matches include passage text. Omissions show how many bytes the passage
+   needed and how many remained. Budget separately for these source details.
 
 The browser checks access and revisions before ranking and again before
 the callback. A changed note or revoked grant prevents delivery. Discard
