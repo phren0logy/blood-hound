@@ -1,0 +1,70 @@
+namespace avidity
+
+priv fn repair_sources() -> Vec<Passage> {
+    [
+        passage("H01", "The kitchen tap dripped from the spout overnight. Replacing the cold valve washer stopped it. The hot valve was fine."),
+        passage("H02", "Water pooled around the kitchen tap base only when the spout turned. New swivel seals fixed it without changing either valve."),
+        passage("H03", "The bathroom sink drained slowly. A wad of hair caught on the stopper came out with a bent wire. The trap was clear."),
+        passage("H04", "The bathroom sink trap leaked at the lower joint. Straightening the crooked cone washer sealed it without a new fitting."),
+        passage("H05", "The bedroom door scraped the floor near the latch. Longer screws in the top hinge lifted the sagging corner. No wood was shaved off."),
+        passage("H06", "The bedroom door swung freely but would not stay shut. Moving the strike plate down a little let the latch catch."),
+        passage("H07", "The hall radiator stayed cold at the top. Bleeding it released trapped air and restored even heat. The valve needed no adjustment."),
+        passage("H08", "The study radiator was cold from top to bottom. The pin under the thermostat head was stuck. Freeing it restored the heat without bleeding."),
+        passage("H09", "The washing machine shook during the spin cycle. Extending the left front foot stopped the rocking. The load was already balanced."),
+        passage("H10", "The washing machine left a puddle during filling. A fresh rubber washer at the wall end of the inlet hose stopped the leak. The drain hose was dry."),
+        passage("H11", "The pantry shelf bowed in the middle under the jars. Adding a central bracket straightened it. Both end supports were secure."),
+        passage("H12", "The pantry shelf tipped forward at the right end. A loose wall plug had let the bracket pull away. A wider plug held it firmly.")
+    ]
+}
+
+priv fn repair_questions() -> Vec<Judgment> {
+    [
+        Judgment { question: "Which side of the kitchen faucet needed a new washer to stop the nighttime drip?", source: "H01" },
+        Judgment { question: "What stopped water collecting at the foot of the kitchen faucet whenever someone swung the nozzle sideways?", source: "H02" },
+        Judgment { question: "Where was the blockage that made the bathroom basin empty so slowly?", source: "H03" },
+        Judgment { question: "How was the leaking lower connection on the bathroom waste trap sealed using the existing parts?", source: "H04" },
+        Judgment { question: "What lifted the dragging edge of the bedroom door without trimming the bottom?", source: "H05" },
+        Judgment { question: "Which way did the metal plate on the bedroom door frame have to move for the catch to engage?", source: "H06" },
+        Judgment { question: "Why was only the upper part of the hallway heater failing to warm up?", source: "H07" },
+        Judgment { question: "What had jammed beneath the temperature control on the completely cold study radiator?", source: "H08" },
+        Judgment { question: "Which adjustable foot needed lengthening to steady the washer while it spun?", source: "H09" },
+        Judgment { question: "At which end of the washing machine supply line was the seal replaced to prevent puddles as the tub filled?", source: "H10" },
+        Judgment { question: "How was the dip beneath the jars in the middle of the pantry shelf corrected?", source: "H11" },
+        Judgment { question: "What secured the support that was coming away from the wall on the right side of the pantry shelf?", source: "H12" }
+    ]
+}
+
+priv fn repair_controls() -> Vec<str> {
+    [
+        "What cleared the mineral deposits from the kitchen tap aerator?",
+        "How was the chipped enamel around the bathroom sink drain repaired?",
+        "What stopped the bedroom door hinges from squeaking?",
+        "Which setting on the hall radiator valve kept the room comfortable overnight?",
+        "How was the washing machine drain hose fastened to the standpipe?",
+        "What finish protected the pantry shelf from spills under the jars?"
+    ]
+}
+
+// Structural checks only. Keep the independent control questions out of tuning.
+test "repair reserve pairs each source once and keeps controls distinct" {
+    let sources = repair_sources()
+    let questions = repair_questions()
+    let controls = repair_controls()
+    assert sources.len() == 12
+    assert questions.len() == 12
+    assert controls.len() == 6
+    let ids: Set<str> = Set.new()
+    let seen: Set<str> = Set.new()
+    for p in sources {
+        assert !p.id.is_empty() && !p.text.is_empty()
+        assert ids.insert(p.id.clone())
+    }
+    for item in questions {
+        assert ids.remove(item.source)
+        assert !item.question.is_empty() && seen.insert(item.question.clone())
+    }
+    assert ids.len() == 0
+    for q in controls {
+        assert !q.is_empty() && seen.insert(q.clone())
+    }
+}

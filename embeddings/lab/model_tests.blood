@@ -1,0 +1,148 @@
+namespace embeddings
+
+// Test-only reader for one externally frozen capture. Never take a digest or
+// file name from an untrusted caller. The pin covers the complete provenance.
+priv const CAPTURE_SHA: str = "5618cd4f3328f2e0b80c3e58818788ce3e510a42e85c3b03e77a3b574a53d1cf"
+
+// Opt-in only. The cache is prepared outside this workspace.
+priv fn checked_asset(path: str, size: u64, sha: str) -> Vec<u8> needs { std.sys.Fs, std.r#test.Asserts } fails { std.sys.IoError } {
+    assert std.sys.Fs.lstat(path)?.len == size
+    let data = std.sys.Fs.read(path)?
+    assert data.len() == size
+    assert std.text.to_hex(std.crypto.sha256(data).to_vec()) == sha
+    move data
+}
+
+test "pinned CPU query and document smoke" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let upstream = std.sys.Env.var("AFFINITY_UPSTREAM") ?? ""
+        let reference = std.sys.Env.var("AFFINITY_REFERENCE") ?? ""
+        assert upstream.is_empty() || reference.is_empty()
+        let capture = read_capture(upstream)?
+        let revision = "7bba8e7cf2075dec747fa8557f41eb90e70361ed"
+        let home = std.sys.Env.var("HOME") ?? ""
+        assert !home.is_empty()
+        let root = "$home/.cache/blood-affinity/$revision"
+        let _ = checked_asset("$root/config.json",2305,"c8f7eb8533d309e19fd62390779432c57c9f47dc3dc0e262bc2fadf46513210f")?
+        let _ = checked_asset("$root/1_Dense/config.json",238,"b2edb3cf8fbbd76ed3b41ed1e41bcb49c2fb4863a600914a70e30ba5dc5cef02")?
+        let _ = checked_asset("$root/2_MultiVectorMask/config.json",391,"98a33321fed690efcf10dff2db3b4e17a435adf8ac3fda67f675633c03b41d2a")?
+        let _ = checked_asset("$root/3_Normalize/config.json",89,"51f74e99b3040bed9ddee1f39b0ca2aad0f28f605e932803517e5f574aac7eb4")?
+        let _ = checked_asset("$root/modules.json",535,"35d6f7421d1df0148c58255c1d7a61e16abc8eb929c37ca898308a963eb693a6")?
+        let _ = checked_asset("$root/sentence_bert_config.json",664,"002ad0a38c521862a54a2ab61a08b66f5d139a791200a38bbb9f256118d53ba4")?
+        let _ = checked_asset("$root/config_sentence_transformers.json",264,"1c1abaf5dfd78bba1d3dce93704ce8d9877687e54eaed6f4a441cf4efa3a3078")?
+        let tokenizer = std.sys.Fs.read("$root/tokenizer.json")?
+        let dense = std.sys.Fs.read("$root/1_Dense/model.safetensors")?
+        assert try { let _ = LateCpu.load([],dense.clone(),[])?; false } catch { AssetError.WrongTokenizer => true, _ => ? }
+        assert try { let _ = LateCpu.load([],dense.clone(),tokenizer)?; false } catch { AssetError.WrongBase => true, _ => ? }
+        let base = std.sys.Fs.read("$root/model.safetensors")?
+        let model = LateCpu.load(move base,move dense,tokenizer)?
+        assert model.stack.base.file.len() == 1017118720
+        assert model.stack.base.spans.len() == 1 && model.stack.layers.len() == 12
+        assert try { let _ = model.encode(.Query,"a[D] b")?; false } catch { TokenError.SpecialToken => true, _ => ? }
+        let manifest = if reference.is_empty() { "" } else {
+            let bytes = std.sys.Fs.read("$reference/REFERENCE.md")?
+            assert std.text.to_hex(std.crypto.sha256(bytes).to_vec()) == "9d630a7bde3e08c3cb7862976ac8e5ad91d7ece1712b74c4187d19849e358dca"
+            std.text.from_utf8(bytes)?
+        }
+        let failures: u64 = 0
+        for role in [Role.Query,Role.Document] {
+            let query = role is .Query
+            let input = if query { "a!" } else { "a!1" }
+            let tokens = model.tokenizer.encode(role,input)?
+            assert !tokens.truncated
+            if query {
+                assert tokens.ids == [248077,64,0]
+                assert tokens.positions == [0,1,2]
+            } else {
+                assert tokens.ids == [248078,64,0,16]
+                assert tokens.positions == [0,1,3]
+            }
+            let result = model.encode(role,input)?
+            assert result.metadata().model_revision == revision
+            assert result.metadata().positions == tokens.positions
+            assert !result.metadata().truncated
+            assert (result.metadata().role is .Query) == query
+            assert result.matrix().rows() == 3 && result.matrix().width() == 128
+            if !reference.is_empty() || !capture.is_empty() {
+                let tag = if query { "q" } else { "d" }
+                let hidden = token_rows(model.stack.base,tokens.ids,33554432)?
+                for i in 0..12 {
+                    hidden = run_layer(model.stack,i,hidden,33554432)?
+                    let depth = i + 1
+                    if depth == 1 || depth == 2 || depth == 6 || depth == 12 {
+                        failures += compare_rows(capture,manifest,reference,"$tag$depth",hidden,tokens.ids.len(),1024)?
+                    }
+                }
+                failures += compare_rows(capture,manifest,reference,"${tag}final",result.matrix(),3,128)?
+            }
+        }
+        assert failures == 0
+    }
+}
+
+priv fn outside_screen(actual: f64, reference: f64) -> bool {
+    !actual.is_finite() || !reference.is_finite() ||
+        (actual-reference).abs() > 1e-5 + 1e-4 * reference.abs()
+}
+
+test "reference screening rejects nonfinite and handles signed thresholds" {
+    assert !outside_screen(1e-5,0.0)
+    assert outside_screen(-1.01e-5,0.0)
+    assert !outside_screen(-2.0002,-2.0)
+    assert outside_screen(-2.00022,-2.0)
+    assert outside_screen(std.f32.from_bits(0x7fc00000).to_f64(),1.0)
+    assert outside_screen(1.0,std.f32.from_bits(0x7f800000).to_f64())
+}
+
+priv fn compare_rows(capture: Map<str,Vec<u8>>, manifest: str, root: str, name: str, actual: Matrix, rows: u64, width: u64) -> u64 needs { std.sys.Fs, std.sys.Stdio, std.r#test.Asserts } fails { std.sys.IoError } {
+    assert actual.rows() == rows && actual.width() == width
+    let data = if capture.is_empty() {
+        let path = "$root/$name.bin"
+        assert std.sys.Fs.lstat(path)?.len == rows * width * 4
+        let raw = std.sys.Fs.read(path)?
+        let sha = std.text.to_hex(std.crypto.sha256(raw).to_vec())
+        assert manifest.contains("\n$sha  $name.bin\n")
+        move raw
+    } else { capture.get_cloned(name) ?? { assert false; [] } }
+    assert data.len() == rows * width * 4
+    let digest = std.text.to_hex(std.crypto.sha256(data).to_vec())
+    let values = actual.values()
+    let bad: u64 = 0
+    let peak: f64 = 0.0
+    for i in 0..values.len() {
+        let expected = std.f32.from_bits(std.bytes.load_u32_le(data,i*4)).to_f64()
+        let value = values[i].to_f64()
+        if outside_screen(value,expected) { bad += 1 }
+        let delta = (value-expected).abs()
+        if delta > peak { peak = delta }
+    }
+    std.sys.Stdio.eprintln("$name sha256=$digest outside=$bad count=${values.len()} max_abs=$peak")
+    bad
+}
+
+// Validate the entire pinned capture before the first numerical comparison.
+// Only fixed names below reach the filesystem. Retain the bytes we checked.
+priv fn read_capture(root: str) -> Map<str,Vec<u8>> needs { std.sys.Fs, std.r#test.Asserts } fails { std.sys.IoError, std.Malformed } {
+    let data: Map<str,Vec<u8>> = Map.new()
+    if root.is_empty() { return data }
+    let raw = checked_asset("$root/manifest.txt",1640,CAPTURE_SHA)?
+    let lines = std.text.from_utf8(raw)?.split("\n")
+    assert lines.len() == 24 && lines[23].is_empty()
+    for query in [true,false] {
+        let start: u64 = if query { 11 } else { 17 }
+        let tag = if query { "q" } else { "d" }
+        assert lines[start] == capture_case(query)
+        let suffixes = ["1","2","6","12","final"]
+        for i in 0..5 {
+            let name = "$tag${suffixes[i]}"
+            let path = "$root/$name.bin"
+            let rows: u64 = if query || i == 4 { 3 } else { 4 }
+            let width: u64 = if i == 4 { 128 } else { 1024 }
+            assert std.sys.Fs.lstat(path)?.len == rows*width*4
+            let bytes = std.sys.Fs.read(path)?
+            assert capture_record(lines[start+1+i],name,rows,width,bytes)
+            data.insert(name,move bytes)
+        }
+    }
+    data
+}

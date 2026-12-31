@@ -1,0 +1,45 @@
+namespace joint
+
+// The token prefix cannot tell these searches apart. Word search still can.
+priv fn deciding_word(tokenizer: embeddings.Late, role: embeddings.Role, prefix: str)
+    fails { embeddings.TokenError, ranking.InputError } {
+    let full = "$prefix 1"
+    let a = tokenizer.encode(role, prefix)?
+    let b = tokenizer.encode(role, full)?
+    assert a.truncated && b.truncated && a.ids == b.ids && a.positions == b.positions
+    let question = role is .Query
+    for text in [prefix.clone(), full.clone()] {
+        let query = if question { text } else { "move 1" }
+        let second = if question { "move 1" } else { text }
+        let request = "$query\np1 move\np2 $second\n"
+        let size: u64 = if question { 482 } else { 1846 }
+        assert request.len() == if text == full { size } else { size - 2 }
+        let docs = [ranking.Passage { id: "p1", text: "move" },
+                    ranking.Passage { id: "p2", text: second.clone() }]
+        let hits = ranking.lexical(query, 2, docs)?
+        assert hits.len() == 2 && hits[1].score == 1
+        if text == full {
+            assert hits[0].id == "p2" && hits[0].score == 2 && hits[1].id == "p1"
+        } else {
+            assert hits[0].id == "p1" && hits[0].score == 1 && hits[1].id == "p2"
+        }
+    }
+}
+
+priv fn check_dimensions(tokenizer: embeddings.Late) fails { embeddings.TokenError, ranking.InputError } {
+    let unit = std.text.from_scalar(0x1d160)
+    let body = std.text.repeat(unit, 455)
+    let query = "${std.text.repeat(unit, 111)}${std.text.from_scalar(0xf81)}"
+    let request = "$query\np1 $body\np2 $body\n"
+    assert request.len() == 4096
+    let q = tokenizer.encode(.Query, query)?
+    let d = tokenizer.encode(.Document, body)?
+    assert q.ids.len() == 1005 && !q.truncated && q.positions.len() == 1005
+    assert d.ids.len() == 4096 && !d.truncated && d.positions.len() == 4096
+    let extra = tokenizer.encode(.Document, "${body}1")?
+    assert extra.truncated
+    let ascii = tokenizer.encode(.Document, std.text.repeat("7", 4090))?
+    assert ascii.ids.len() == 4091 && !ascii.truncated
+    deciding_word(tokenizer, .Document, "move $body")?
+    deciding_word(tokenizer, .Query, "move ${std.text.repeat(unit, 114)}")?
+}

@@ -1,0 +1,68 @@
+namespace tags_workflow
+
+priv fn status(verb: str, dir: str) -> std.sys.Exit needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("./build/tags")
+    cmd.args = [verb.clone(), dir.clone()]
+    cmd.timeout_ns = 5000000000
+    let result = std.sys.Process.run(cmd) catch { std.sys.Nonzero { output } => output, _ => ? }
+    result.status
+}
+
+priv fn expect(mut child: std.sys.IoChild, input: str, expected: str) -> bool fails { std.sys.IoError } {
+    child.write_all(std.bytes.of_str(input))?
+    let output = std.bytes.Bytes.new()
+    while output.len() < 8192 {
+        // No matching reply in five seconds is a failed check, not a broken pipe.
+        let count = child.read_stdout_within(mut output, 5000000000) catch { std.sys.IoError { kind: .TimedOut, .. } => 0, _ => ? }
+        if count == 0 { return false }
+        let text = output.to_str() ?? { continue }
+        if text.contains(expected) { return true }
+    }
+    false
+}
+
+priv fn idle_writer(mut child: std.sys.IoChild, dir: str) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    if !expect(mut child, "create 0 file local - saved\ncreate-tag 1 0 home\npreview remove 3 0 home\n",
+        "pending: remove 3 0 home -> ok\nrev 3\n")? { return false }
+    let found = api(dir, r#"{"version":1,"op":"find","name":"home"}"#)?
+    let id = first_id(found) ?? { return false }
+    if api(dir, "{\"version\":1,\"op\":\"get\",\"id\":\"$id\"}")? != found { return false }
+    let register = r#"{"version":1,"op":"register","revision":3,"app":"marrow","account":"profile","key":"1"}"#
+    if api(dir, register)?.is_empty() { return false }
+    if !session("remove 3 0 home\nquit\n", dir, 5)?.ends_with("error: stale revision\nrev 4\n") { return false }
+    expect(mut child, "confirm\npreview remove 4 0 home\n",
+        "error: stale revision\nrev 4\npending: remove 4 0 home -> ok\nrev 4\n")?
+}
+
+// Kill the first client with a pending edit, then verify durable state.
+priv fn recovery() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let tmp = std.r#test.TempDir.with_prefix("fibril-restart")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let dir = tmp.path().clone()
+    if status("--init", dir)? != .Code(0) || status("--init", dir)? != .Code(4) { return false }
+    let cmd = std.sys.command("./build/tags")
+    cmd.args = ["--store", dir.clone()]
+    cmd.timeout_ns = 15000000000
+    let child = std.sys.spawn_io(cmd, .{ own_group: false, reset_sigpipe: false, stdin: .Pipe, stdout: .Capture, stderr: .Capture })?
+    let ready = idle_writer(mut child, dir) ?? false
+    std.sys.IoChild.abort(move child)
+    if !ready { return false }
+    let path = std.path.join(dir, "catalogue.fibril")
+    let .Some(lock) = std.sys.Fs.try_lock_path(path)? else { return false }
+    let blocked = api(dir, r#"{"version":1,"op":"capabilities"}"#, 1) ?? ""
+    std.sys.Fs.Lock.release(move lock)
+    if blocked != error_reply("busy", 0) { return false }
+    let answer = session("confirm\nremove 1 0 home\nfind home\nquit\n", dir, 5)?
+    if !answer.ends_with("rev 4\nerror: no pending edit\nrev 4\nerror: stale revision\nrev 4\n#0 file [home]\nrev 4\n") {
+        return false
+    }
+    let changed = session("rename 4 home house\ncreate-tag 5 0 dwelling\npreview merge 7 house dwelling\nconfirm\nquit\n", dir)?
+    if !changed.ends_with("ok\nrev 8\n") { return false }
+    let again = session("find home\nfind house\nquit\n", dir)?
+    if !again.ends_with("rev 8\n#0 file [dwelling]\nrev 8\n#0 file [dwelling]\nrev 8\n") {
+        return false
+    }
+    std.sys.write_text(path, "damaged")?
+    if status("--store", dir)? != .Code(4) { return false }
+    (std.sys.Fs.read_text(path) ?? "") == "damaged"
+}

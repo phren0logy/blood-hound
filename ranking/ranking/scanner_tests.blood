@@ -1,0 +1,165 @@
+namespace ranking
+
+// Four separators, all UTF-8 widths, and a length-changing fold onto K.
+@derive(Copy)
+priv struct ScannerInputs { base: std.text.Char, accent: std.text.Char, extended_start: bool }
+
+priv fn scan_agrees(text: str) -> bool {
+    let lower = fold_terms(text)
+    if lower != text.replace("K", "k").replace("K", "k") { return false }
+    let cursor: u64 = 0
+    let end: u64 = 0
+    let word = ""
+    let distinct: Set<str> = Set.new()
+    // A sentinel in the oracle flushes a final word without adding a byte
+    // to the actual scanner input.
+    let reference = "$lower,"
+    for scalar in reference.chars() {
+        let ch = std.text.from_scalar(scalar)
+        if ch != "," && ch != "\t" && ch != "«" && ch != "—" {
+            word.push(ch)
+            end += ch.len()
+            continue
+        }
+        let after = if end == lower.len() { end } else { end + ch.len() }
+        if !word.is_empty() {
+            let before = cursor
+            let .Some(actual) = next_word(lower, mut cursor) else { return false }
+            if actual != word || cursor <= before || cursor != after ||
+                !lower.is_char_boundary(end - word.len()) || !lower.is_char_boundary(end) ||
+                !lower.is_char_boundary(cursor) { return false }
+            distinct.insert(move word)
+            word = ""
+        }
+        end = after
+    }
+    // A trailing run of delimiters can advance the first exhausted call.
+    for _ in 0..2 {
+        if next_word(lower, mut cursor) is .Some(_) || cursor != lower.len() { return false }
+    }
+    // The absent term prevents the passage loop from stopping at full overlap.
+    let hits = lexical("$text missing", 1, [passage("p", text)]) ?? { return false }
+    if distinct.len() == 0 { return hits.is_empty() }
+    hits == [hit("p", distinct.len())]
+}
+
+test "scoped paragraphs keep Unicode distinctions and original IDs across CRLF" {
+    let items = [passage("p2", "sink—tile\r\ncafé"), passage("p10", "CAFÉ\r\nsink")]
+    assert lexical("SINK café", 2, items)? == [hit("p10", 2), hit("p2", 2)]
+    assert lexical("sink—tile", 2, items)? == [hit("p2", 2), hit("p10", 1)]
+    assert lexical("cafe${std.text.from_scalar(0x301)}", 2, items)?.is_empty()
+    assert lexical("...", 2, items)?.is_empty()
+}
+
+impl verify.Model<str, str> for ScannerInputs {
+    fn init(_m: Self, mut out: Vec<str>) { out.push("") }
+    fn actions(m: Self, text: str, mut out: Vec<str>) {
+        let count: u64 = 0
+        for _ in text.chars() { count += 1 }
+        if count >= 4 { return }
+        // Partition only the first scalar so each proof fits the VM budget.
+        if count > 0 || !m.extended_start {
+            for ch in ["K", "K", "é", "猫", "🦆"] { out.push(ch.clone()) }
+        }
+        if count > 0 || m.extended_start {
+            for ch in [",", "\t", "«", "—"] { out.push(ch.clone()) }
+            out.push(std.text.from_scalar(m.base))
+            out.push(std.text.from_scalar(m.accent))
+        }
+    }
+    fn step(_m: Self, text: str, ch: str) -> Option<str> { .Some("$text$ch") }
+    fn check(_m: Self, text: str, mut broken: Vec<verify.FailureId>) {
+        if !scan_agrees(text) {
+            broken.push(verify.FailureId.invariant("scanner", .Custom("word, cursor or lexical result")))
+        }
+    }
+}
+
+priv fn prove_scanner(extended_start: bool, edges: u64) needs { std.r#test.Asserts } {
+    // Include the components independently so the model also tries a leading
+    // mark, repeated marks and a separator between base and mark.
+    let .Some(.Pair(base, accent)) = std.text.decompose(std.text.Char(0xe9)) else { assert false; return }
+    assert base == 0x65 && accent == 0x301
+    let inputs = ScannerInputs { base, accent, extended_start }
+    let proof = verify.spec<ScannerInputs, str, str>(inputs).try_explore(.{})
+    proof.verdict.assert_proved()
+    assert proof.space.is_exhausted()
+    assert proof.space.states_len() == edges + 1
+    assert proof.space.generated_edges() == edges
+}
+
+test "scanner agrees with scalar boundaries through exhaustion" {
+    prove_scanner(false, 7320)
+}
+
+test "scanner agrees after a separator or a component of é" {
+    prove_scanner(true, 8784)
+}
+
+test "decomposed terms and tied IDs retain the supplied bytes" {
+    let split = "e${std.text.from_scalar(0x301)}"
+    let first = passage("é", "CAFÉ")
+    let second = passage(split, "caf$split")
+    let both = [first.clone(), second.clone()]
+    assert lexical("café", 2, both)? == [hit("é", 1)]
+    assert lexical("caf$split", 2, both)? == [hit(split, 1)]
+    let query = "café caf$split"
+    assert lexical(query, 2, both)? == [hit(split, 1), hit("é", 1)]
+    assert (try lexical(query, 1, [second.clone(), second.clone()])) is .Err(.DuplicateId)
+    assert lexical(query, 1, [first])? == [hit("é", 1)]
+    assert lexical(query, 1, both)? == [hit(split, 1)]
+    assert both[1].text == "caf$split" && both[1].id == split
+}
+
+test "typographic separators work on both sides and preserve invisible controls" {
+    let notes = [
+        passage("a", "They called it “saffron” at once."),
+        passage("b", "The sink—tile order came late."),
+        passage("c", "The gardener’s notes were lost…"),
+        passage("d", "Plain amber here.")
+    ]
+    assert lexical("saffron", 4, notes)? == [hit("a", 1)]
+    assert lexical("sink tile", 4, notes)? == [hit("b", 2)]
+    assert lexical("gardener's lost", 4, notes)? == [hit("c", 3)]
+    assert lexical("amber", 4, notes)? == [hit("d", 1)]
+    assert lexical("«…—»", 4, notes)?.is_empty()
+    for sep in ["«", "»", "…—", "‐", "⁞", std.text.from_scalar(0xa0), std.text.from_scalar(0x3000)] {
+        let text = "猫$sep🦆$sep"
+        assert lexical(text, 1, [passage("p", "猫 🦆")])? == [hit("p", 2)]
+        assert lexical("猫 🦆", 1, [passage("p", text)])? == [hit("p", 2)]
+    }
+    let kept: Vec<u32> = [0x200d, 0x200f, 0x202a, 0x202b, 0x202c, 0x202d, 0x202e, 0x2060]
+    for code in kept {
+        let text = "sink${std.text.from_scalar(code)}tile"
+        let item = [passage("p", text)]
+        assert lexical("sink tile", 1, item)?.is_empty()
+        assert lexical(text, 1, item)? == [hit("p", 1)]
+    }
+}
+
+test "simple folding joins case variants without changing sources or expanding words" {
+    let notes = [
+        passage("É", "CAFÉ hours changed."),
+        passage("é", "café café"),
+        passage("other", "cafe cafe${std.text.from_scalar(0x301)}")
+    ]
+    let both = [hit("É", 1), hit("é", 1)]
+    assert lexical("café", 3, notes)? == both
+    assert lexical("CAFÉ café", 3, notes)? == both
+    assert lexical("cafe", 3, notes)? == [hit("other", 1)]
+    assert notes[0].text == "CAFÉ hours changed." && notes[1].text == "café café"
+
+    // Kelvin sign shrinks from three bytes to one. U+023A grows from two to three.
+    for (a, b) in [("Ü", "ü"), ("Σ", "σ"), ("Σ", "ς"), ("МОСКВА", "москва"),
+                   ("K—CAFÉ", "k café"), ("Ⱥ—Ü", "ⱥ ü"), ("ẞ", "ß")] {
+        let count: u64 = if a.contains("—") { 2 } else { 1 }
+        assert lexical(a, 1, [passage("p", b)])? == [hit("p", count)]
+        assert lexical(b, 1, [passage("p", a)])? == [hit("p", count)]
+    }
+    assert lexical("Σ σ ς", 1, [passage("p", "ς σ Σ")])? == [hit("p", 1)]
+    for (a, b) in [("i", "İ"), ("I", "ı"), ("İ", "ı"), ("ß", "ss"),
+                   ("é", "e"), ("é", "e${std.text.from_scalar(0x301)}")] {
+        assert lexical(a, 1, [passage("p", b)])?.is_empty()
+        assert lexical(b, 1, [passage("p", a)])?.is_empty()
+    }
+}

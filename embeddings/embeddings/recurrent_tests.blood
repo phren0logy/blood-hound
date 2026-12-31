@@ -1,0 +1,141 @@
+namespace embeddings
+
+test "depthwise causal taps use newest coefficient last and never read future rows" {
+    let x = Matrix.from_vec(3,2,[1.0,0.0, 2.0,1.0, 3.0,-1.0],24)?
+    let kernel = Matrix.from_vec(2,4,[7.0,3.0,2.0,1.0, 1.0,0.0,1.0,-1.0],32)?
+    let y = causal_silu(move x,kernel)?
+    // Padded raw sums (1,0), (4,-1), (10,2).
+    let expected: Vec<f64> = [0.73105857863,0.0,3.92805516015,-0.26894142137,9.99954602131,1.76159415596]
+    assert close_rows(y, expected)
+}
+
+test "decay avoids overflow when large opposing exponents cancel" {
+    assert (decay_factor(0.0,0.0) - 0.5).abs() < 0.000000000001
+    assert (decay_factor(1000.0,-1000.0) - 0.36787944117144233).abs() < 0.000000000001
+    assert decay_factor(1000.0,1000.0) == 0.0
+    assert decay_factor(-1000.0,1000.0) == 1.0
+}
+
+test "only query and key channels receive epsilon L2 normalization" {
+    let packed = Matrix.from_vec(2,4,[9.0,3.0,4.0,8.0, 8.0,0.0,0.0,7.0],32)?
+    let expected: Vec<f64> = [0.6,0.8,0.0,0.0]
+    assert close_rows(delta_channel(packed,1,2,true,16)?, expected)
+    let raw: Vec<f32> = [3.0,4.0,0.0,0.0]
+    assert delta_channel(packed,1,2,false,16)?.values() == raw.view_of()
+    assert (try delta_channel(packed,3,2,true,16)) is .Err(.InvalidShape)
+}
+
+priv fn paired_heads() -> DeltaInput fails { MatrixError } {
+    DeltaInput {
+        qkv: Matrix.from_vec(6,1,[1000.0,1000.0,1000.0,1000.0,100.0,200.0],24)?,
+        convolution: Matrix.from_vec(6,1,Vec.filled(6,1.0),24)?,
+        a: Matrix.from_vec(2,1,[1.0,0.0],8)?,
+        b: Matrix.from_vec(2,1,[0.0,1000.0],8)?,
+        log_rate: Matrix.from_vec(1,2,[0.0,0.0],8)?,
+        bias: Matrix.from_vec(1,2,[-1.0,0.0],8)?
+    }
+}
+
+test "projected gates produce independent causal head histories" {
+    provide { std.tasks.PoolTasks } {
+        let input = Matrix.from_vec(2,1,[1.0,1.0],8)?
+        let weights = paired_heads()?
+        // Q and K round to one. For head zero the second prediction is 25,
+        // followed by half of the residual 75. Head one overwrites its state.
+        let expected: Vec<f32> = [50.0,200.0,62.5,200.0]
+        assert recurrent(input,weights,1,48)?.values() == expected.view_of()
+        assert try { let _ = recurrent(input,weights,1,47)?; false } catch { MatrixError.OverBudget => true, _ => ? }
+        weights.bias = Matrix.from_vec(1,1,[0.0],4)?
+        assert try { let _ = recurrent(input,weights,1,48)?; false } catch { MatrixError.InvalidShape => true, _ => ? }
+        let other = paired_heads()?
+        other.convolution = identity_pair()?
+        assert try { let _ = recurrent(input,other,1,48)?; false } catch { MatrixError.InvalidShape => true, _ => ? }
+    }
+}
+
+test "delta output uses direct gain before signed SiLU and the shared residual MLP" {
+    provide { std.tasks.PoolTasks } {
+        let layer = DeltaLayer {
+            pre: Matrix.from_vec(1,1,[0.0],4)?,
+            input: paired_heads()?,
+            gain: Matrix.from_vec(1,1,[2.0],4)?,
+            z: Matrix.from_vec(2,1,[1.0,-1.0],8)?,
+            output: Matrix.from_vec(1,2,[1.0,-1.0],8)?,
+            mlp: Mlp {
+                post: Matrix.from_vec(1,1,[0.0],4)?,
+                gate: Matrix.from_vec(1,1,[0.0],4)?,
+                up: Matrix.from_vec(1,1,[1.0],4)?,
+                down: Matrix.from_vec(1,1,[1.0],4)?
+            }
+        }
+        let x = Matrix.from_vec(2,1,[1.0,1.0],8)?
+        // Each positive scalar head normalizes to one within 1e-9.
+        // SiLU(z) - SiLU(-z) = z, so the residual is 1 + 2/sqrt(1+eps).
+        let expected: Vec<f64> = [2.99999900000075,2.99999900000075]
+        assert close_rows(apply_delta(layer,x,48)?, expected)
+        layer.gain = identity_pair()?
+        assert try { let _ = apply_delta(layer,x,48)?; false } catch { MatrixError.InvalidShape => true, _ => ? }
+    }
+}
+
+test "two channel delta state agrees with independent f64 calculation across changing directions" {
+    // Three post-convolution rows with distinct query, key and value channels.
+    let packed = Matrix.from_vec(3,6,[
+        1.0,2.0, 3.0,-4.0, 2.0,3.0,
+        -1.0,3.0, 2.0,1.0, -2.0,4.0,
+        2.0,-2.0, 1.0,1.0, 1.0,-3.0
+    ],72)?
+    let q = delta_channel(packed,0,2,true,24)?
+    let k = delta_channel(packed,2,2,true,24)?
+    let v = delta_channel(packed,4,2,false,24)?
+    let a: Vec<f64> = [1.0,-1.0,2.0]
+    let b: Vec<f64> = [0.0,1.0,-1.0]
+    let pairs: Vec<f32> = []
+    for i in 0..3 {
+        pairs.push(decay_factor(0.25,a[i] - 0.5).to_f32())
+        pairs.push(sigmoid(b[i]).to_f32())
+    }
+    let gates = Matrix.from_vec(3,2,move pairs,24)?
+    let expected: Vec<f64> = [
+        -0.3162277280695115,-0.4743415921042673,
+        -0.6742605937369721,-0.49964996232559344,
+        0.02148652122673319,0.16098068418487402
+    ]
+    assert close_rows(delta_attention(q,k,v,gates,56)?,expected)
+}
+
+test "two value heads share a query and key but retain distinct states" {
+    provide { std.tasks.PoolTasks } {
+        let input = Matrix.from_vec(2,1,[1.0,1.0],8)?
+        let weights = paired_heads()?
+        weights.qkv = Matrix.from_vec(4,1,[1000.0,1000.0,100.0,200.0],16)?
+        weights.convolution = Matrix.from_vec(4,1,Vec.filled(4,1.0),16)?
+        let expected: Vec<f32> = [50.0,200.0,62.5,200.0]
+        assert recurrent(input,weights,1,48)?.values() == expected.view_of()
+        for width in [0u64,2,std.u64.MAX] {
+            assert try { let _ = recurrent(input,weights,width,48)?; false } catch { MatrixError.InvalidShape => true, _ => ? }
+        }
+        weights.qkv = Matrix.from_vec(5,1,Vec.filled(5,1.0),20)?
+        assert try { let _ = recurrent(input,weights,1,48)?; false } catch { MatrixError.InvalidShape => true, _ => ? }
+    }
+}
+
+test "grouped value heads use adjacent pairs and preserve value order" {
+    provide { std.tasks.PoolTasks } {
+        // First query is zero, second is one. Keys, overwrite gates and
+        // positive SiLU inputs round to their limiting values in F32.
+        let input = Matrix.from_vec(1,1,[1.0],4)?
+        let weights = DeltaInput {
+            qkv: Matrix.from_vec(8,1,[0.0,1000.0,1000.0,1000.0,100.0,200.0,300.0,400.0],32)?,
+            convolution: Matrix.from_vec(8,1,Vec.filled(8,1.0),32)?,
+            a: Matrix.from_vec(4,1,Vec.filled(4,0.0),16)?,
+            b: Matrix.from_vec(4,1,Vec.filled(4,1000.0),16)?,
+            log_rate: Matrix.from_vec(1,4,Vec.filled(4,0.0),16)?,
+            bias: Matrix.from_vec(1,4,Vec.filled(4,0.0),16)?
+        }
+        let expected: Vec<f32> = [0.0,0.0,300.0,400.0]
+        assert recurrent(input,weights,1,64)?.values() == expected.view_of()
+        weights.qkv = Matrix.from_vec(10,1,Vec.filled(10,1.0),40)?
+        assert try { let _ = recurrent(input,weights,1,64)?; false } catch { MatrixError.InvalidShape => true, _ => ? }
+    }
+}

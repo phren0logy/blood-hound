@@ -1,0 +1,169 @@
+namespace ranking
+
+priv fn frequency_scores(query: str, corpus: [Passage]) -> Map<str, u64> {
+    let df = frequencies(query, corpus)
+    let scores: Map<str, u64> = Map.new()
+    for p in corpus {
+        let present = terms(p.text)
+        let score: u64 = 0
+        for word in present.items_view() {
+            if df.lookup(word) is .Some(n) { score += corpus.len() - n + 1 }
+        }
+        if score > 0 { scores.insert(p.id.clone(), score) }
+    }
+    move scores
+}
+
+priv fn alternatives(query: str, corpus: [Passage]) -> Vec<Hit> fails { InputError } {
+    let hits = lexical(query, std.u64.MAX, corpus)?
+    if hits.len() < 3 { return move hits }
+    let scores = frequency_scores(query, corpus)
+    let pinned = hits[0].id.clone()
+    hits.sort_by { a, b =>
+        if a.id == b.id { .Equal }
+        else if a.id == pinned { .Less }
+        else if b.id == pinned { .Greater }
+        else if a.score != b.score { b.score.cmp(a.score) }
+        else {
+            let left = scores.get(a.id) ?? 0
+            let right = scores.get(b.id) ?? 0
+            if left != right { right.cmp(left) } else { a.id.cmp(b.id) }
+        }
+    }
+    move hits
+}
+
+priv fn weighted_hits(query: str, corpus: [Passage]) -> Vec<Hit> fails { InputError } {
+    reweight(lexical(query, std.u64.MAX, corpus)?, query, corpus)
+}
+
+priv fn reweight(move hits: Vec<Hit>, query: str, corpus: [Passage]) -> Vec<Hit> {
+    if hits.is_empty() { return [] }
+    let scores = frequency_scores(query, corpus)
+    for i in 0..hits.len() {
+        let score = scores.get(hits[i].id) ?? 0
+        assert score >= hits[i].score
+        hits[i].score = score
+    }
+    hits.sort_by { a, b =>
+        if a.score != b.score { b.score.cmp(a.score) } else { a.id.cmp(b.id) }
+    }
+    move hits
+}
+
+// Gate on the original distinct-match count even after reranking.
+priv fn winner(query: str, corpus: [Passage], weighted: bool) -> Option<Hit> fails { InputError } {
+    let candidates = lexical(query, std.u64.MAX, corpus)?
+    if candidates.is_empty() || !weighted { return candidates.get_cloned(0) }
+    let ranked = reweight(candidates.clone(), query, corpus)
+    for h in candidates {
+        if h.id == ranked[0].id { return .Some(h.clone()) }
+    }
+    .None
+}
+
+priv fn outcomes(corpus: [Passage], cases: [Judgment], weighted: bool) -> str fails { InputError } {
+    let result = ""
+    for item in cases {
+        let .Some(h) = winner(item.question, corpus, weighted)? else { result.push("-"); continue }
+        if h.id == item.source { result.push(if h.score >= 2 { "C" } else { "c" }) }
+        else { result.push(if h.score >= 2 { "W" } else { "w" }) }
+    }
+    move result
+}
+
+priv fn controls(questions: [str]) -> Vec<Judgment> {
+    let cases: Vec<Judgment> = []
+    for q in questions { cases.push(Judgment { question: q.clone(), source: "" }) }
+    move cases
+}
+
+// C/W = correct/wrong top source. Lowercase means the gate drops it.
+// A dash means no hit before the gate. Unanswered controls have no valid ID.
+test "top choice relevance before and after a two distinct term gate" {
+    for weighted in [false, true] {
+        assert outcomes(garden(), judgments(), weighted)? == "WwwWwCCWwC"
+        assert outcomes(ferry(), ferry_questions(), weighted)? == "CWCCWWWCWWWW"
+        assert outcomes(museum(), museum_questions(), weighted)? == "CCCCCCWCCC"
+        assert outcomes(ferry(), controls(unanswered()), weighted)? == "WWWW"
+        assert outcomes(museum(), controls(museum_controls()), weighted)? == "WWWWW"
+    }
+}
+
+test "rare term can win before gating and does not get a replacement" {
+    let corpus = [
+        passage("a", "old blue"), passage("b", "old blue"),
+        passage("c", "old blue"), passage("d", "old blue"),
+        passage("z", "helmet helmet")
+    ]
+    // Four common rows score 2 + 2 each. The rare term scores 5.
+    let cases = [Judgment { question: "old blue helmet", source: "z" }]
+    assert outcomes(corpus, cases, false)? == "W"
+    assert outcomes(corpus, cases, true)? == "c"
+    // With only a and z authorized, the common terms now score 2 + 2 vs 2.
+    let narrow = [corpus[4].clone(), corpus[0].clone()]
+    assert outcomes(narrow, cases, true)? == "W"
+    assert outcomes(corpus, cases, true)? == "c"
+}
+
+test "a single distinct term loses its correct winner even at full scope" {
+    let corpus = museum()
+    let cases = [
+        Judgment { question: "helmet", source: "M01" },
+        Judgment { question: "HELMET helmet!", source: "M01" },
+        Judgment { question: "brass helmet", source: "M01" }
+    ]
+    let sizes: Vec<u64> = [10, 2, 1]
+    for weighted in [false, true] {
+        for size in sizes {
+            assert outcomes(corpus[0..size], cases, weighted)? == "ccC"
+        }
+        assert outcomes(corpus[1..10], cases, weighted)? == "---"
+    }
+}
+
+test "authorized frequencies ignore excluded text and count each passage once" {
+    let query = "blue blue brass"
+    let notes = [
+        passage("p2", "blue blue"),
+        passage("p1", "brass"),
+        passage("p3", "blue"),
+        passage("p4", "blue")
+    ]
+    // Both terms occur once within two eligible passages, so both weigh two.
+    let tie = [hit("p1", 2), hit("p2", 2)]
+    assert weighted_hits(query, notes[0..2])? == tie
+    // In the full request brass occurs once and blue occurs three times.
+    assert weighted_hits(query, notes)? == [hit("p1", 4), hit("p2", 2), hit("p3", 2), hit("p4", 2)]
+    assert weighted_hits(query, notes[0..2])? == tie
+    notes[2].text = "brass"
+    notes[3].text = "brass"
+    assert weighted_hits(query, notes[0..2])? == tie
+    assert weighted_hits(query, notes)? == [hit("p2", 4), hit("p1", 2), hit("p3", 2), hit("p4", 2)]
+    assert weighted_hits(query, notes[0..2])? == tie
+    assert weighted_hits(query, notes[0..1])? == [hit("p2", 1)]
+    assert weighted_hits(query, [])?.is_empty()
+}
+
+test "festival weighting preserves candidate IDs and records full relevant ranks" {
+    let corpus = reserve_sources()
+    let ranks: Vec<u64> = []
+    for item in reserve_questions() {
+        let control = lexical(item.question, corpus.len(), corpus)?
+        let weighted = weighted_hits(item.question, corpus)?
+        assert weighted.len() == control.len()
+        let ids: Set<str> = Set.new()
+        for h in control { assert ids.insert(h.id.clone()) }
+        let rank: u64 = 0
+        for i in 0..weighted.len() {
+            assert ids.remove(weighted[i].id)
+            if weighted[i].id == item.source { rank = i + 1 }
+        }
+        ranks.push(rank)
+    }
+    assert ranks == [
+        6,4,2,1,18,3,2,0,1,3, 0,14,0,0,10,5,3,1,13,4,
+        4,21,14,1,19,12,6,1,5,1, 6,5,4,5,0,1,3,6,5,3,
+        9,1,0,18,2,7,1,1,4,1
+    ]
+}

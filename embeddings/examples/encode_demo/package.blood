@@ -1,0 +1,7 @@
+Package {
+    name: "encode_demo"
+    version: "0.1.0"
+    entry: "encode_demo.main"
+    caps: [.Env, .Fs, .Stdio, .Scheduler]
+    deps: [Dep { name: "embeddings", caps: [.Scheduler] }]
+}

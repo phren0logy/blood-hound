@@ -1,0 +1,45 @@
+namespace embeddings
+
+priv fn table(dtype: str, move shape: Vec<u64>) -> Tensors fails { TensorError } {
+    let name = "language_model.embed_tokens.weight"
+    let header = "{\"$name\":{\"dtype\":\"$dtype\",\"shape\":${std.json.encode(shape)},\"data_offsets\":[0,24]}}"
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(header.len())
+    b.push_str(header)
+    // IEEE binary32 rows (1,-1), (NaN,0), (1,1).
+    let words: Vec<u32> = [1065353216,3212836864,2143289344,0,1065353216,1065353216]
+    for word in words { b.push_u32_le(word) }
+    let specs = [TensorSpec { name: move name, dtype: dtype.clone(), shape: move shape }]
+    Tensors.open(b.into_vec(), specs, 256)?
+}
+
+test "select noncontiguous token rows and feed the independent layer fixture" {
+    provide { std.tasks.PoolTasks } {
+        let tensors = table("F32", [3,2])?
+        let ids: Vec<u64> = [2,0]
+        let input = token_rows(tensors, ids, 16)?
+        let hidden = apply_layer(mini_layer()?, input, 32)?
+        let expected: Vec<f64> = [2.5583343089410633,1.4225484489274107,2.5583343089410633,-0.8071640702292132]
+        assert close_rows(hidden, expected)
+    }
+}
+
+test "late invalid selection and nonfinite payload leave the source reusable" {
+    let tensors = table("F32", [3,2])?
+    let invalid: Vec<u64> = [0,std.u64.MAX]
+    let nan: Vec<u64> = [2,1]
+    let repeat: Vec<u64> = [0,0]
+    assert try { let _ = token_rows(tensors, invalid, 16)?; false } catch { MatrixError.RowOutOfBounds => true, _ => ? }
+    assert try { let _ = token_rows(tensors, nan, 16)?; false } catch { MatrixError.Nonfinite => true, _ => ? }
+    assert try { let _ = token_rows(tensors, repeat, 15)?; false } catch { MatrixError.OverBudget => true, _ => ? }
+    let expected: Vec<f32> = [1.0,-1.0,1.0,-1.0]
+    assert token_rows(tensors, repeat, 16)?.values() == expected.view_of()
+}
+
+test "equal byte length does not authorize reinterpreting tensor dtype or rank" {
+    let ids: Vec<u64> = [0]
+    let half = table("F16", [3,4])?
+    let flat = table("F32", [6])?
+    assert try { let _ = token_rows(half, ids, 16)?; false } catch { TensorError.Dtype => true, _ => ? }
+    assert try { let _ = token_rows(flat, ids, 16)?; false } catch { TensorError.Shape => true, _ => ? }
+}

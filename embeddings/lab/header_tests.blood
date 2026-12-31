@@ -1,0 +1,12 @@
+namespace embeddings
+test "pinned header inventory without payloads" {
+    provide { std.sys.Host } {
+        let base = std.sys.Fs.read(".affinity-lab/base.json")?
+        let dense = std.sys.Fs.read(".affinity-lab/dense.json")?
+        assert base.len() == 34776 && dense.len() == 80
+        let spans = parse_header(base, base_specs(), 34784, 2377321184)?
+        assert spans.len() == 305
+        assert spans.get("language_model.norm.weight")?.end == 1974949600
+        assert parse_header(dense, projection_specs(), 88, 524376)?.len() == 1
+    }
+}

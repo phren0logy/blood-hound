@@ -1,0 +1,86 @@
+namespace tags
+
+// Only local handles and bindings are additional durable facts. The operation
+// log owns writer identity, revision (entry count), object kinds and tags.
+@derive(std.Json)
+priv struct Handle {
+    id: str
+    binding: Option<ExternalKey>
+}
+
+@derive(std.Json)
+priv struct Image {
+    journal: str
+    handles: Vec<Handle>
+}
+
+priv const STORE_LIMIT: u64 = 16777216
+
+priv fn encode_store(c: Catalogue) -> str {
+    let handles: Vec<Handle> = []
+    for object in c.objects {
+        handles.push(Handle { id: object.id.clone(), binding: object.binding.clone() })
+    }
+    let body = std.json.encode(Image { journal: c.journal.replica.snapshot(), handles: move handles })
+    let digest = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(body)))
+    "fibril-2 $digest\n$body"
+}
+
+priv fn decode_store(raw: str) -> Option<Catalogue> {
+    let split = raw.find("\n") ?? { return .None }
+    let body = raw[split+1..].clone()
+    let digest = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(body)))
+    if raw[..split] != "fibril-2 $digest" { return .None }
+    let image = std.json.decode<Image>(body) ?? { return .None }
+    let replica = circulation.Replica.restore(image.journal) ?? { return .None }
+    let count = replica.entry_count()
+    if count > std.u32.MAX.to_u64() { return .None }
+    let c = Catalogue { journal: Journal { replica: move replica }, revision: count.to_u32() }
+    let .Some(ops) = history(c) else { return .None }
+    replay(mut c, ops)
+    if image.handles.len() != c.objects.len() { return .None }
+    let ordered: Vec<Object> = []
+    let seen: Set<str> = Set.new()
+    for handle in image.handles {
+        if !seen.insert(handle.id.clone()) { return .None }
+        let .Some(i) = by_id(c, handle.id) else { return .None }
+        let obj = c.objects[i].clone()
+        if handle.binding is .Some(key) {
+            if key.kind != obj.kind || key.key.is_empty() || key.owner.is_empty() || key.account.is_empty() { return .None }
+            for old in ordered {
+                if old.binding == handle.binding { return .None }
+            }
+            obj.binding = handle.binding.clone()
+        }
+        ordered.push(move obj)
+    }
+    c.objects = move ordered
+    if encode_store(c) != raw { return .None }
+    .Some(move c)
+}
+
+priv fn open_store(path: str) -> Option<Catalogue> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, STORE_LIMIT) ?? { return .None }
+    let raw = bytes.to_str() ?? { return .None }
+    decode_store(raw)
+}
+
+@derive(Copy, Eq)
+priv enum Publication { Saved, Refused, Uncertain }
+
+priv fn publish(path: str, c: Catalogue) -> Publication needs { std.sys.Fs } {
+    let raw = encode_store(c)
+    if raw.len() > STORE_LIMIT { return .Refused }
+    let file = std.sys.AtomicFile.create(path, 384) ?? { return .Refused }
+    file.write_all(std.bytes.of_str(raw)) catch { std.sys.IoError { .. } => {
+        std.sys.AtomicFile.abort(move file)
+        return .Refused
+    } }
+    std.sys.AtomicFile.commit_durable_staged(move file, .Stable) catch {
+        std.sys.AtomicCommitError.SyncDir { .. } => { return .Uncertain },
+        std.sys.AtomicCommitError.Sync { .. } => { return .Refused },
+        std.sys.AtomicCommitError.Close { .. } => { return .Refused },
+        std.sys.AtomicCommitError.Rename { .. } => { return .Refused },
+    }
+    .Saved
+}

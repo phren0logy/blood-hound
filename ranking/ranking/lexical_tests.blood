@@ -1,0 +1,203 @@
+namespace ranking
+
+priv fn passage(id: str, text: str) -> Passage {
+    Passage { id: id.clone(), text: text.clone() }
+}
+
+priv fn hit(id: str, score: u64) -> Hit {
+    Hit { id: id.clone(), score, reason: .Lexical }
+}
+
+test "multilingual words preserve a cutoff tie after the best source is excluded" {
+    let query = "café οδος пруд 東京 café"
+    let items = [
+        passage("p1", "CAFÉ ΟΔΟΣ ПРУД 東京"),
+        passage("p2", "CAFÉ—ΟΔΟΣ ПРУД"),
+        passage("p3", "東京 «CAFÉ»"),
+        passage("p4", "ПРУД ΟΔΟΣ"),
+        passage("p5", "cafe 東京駅")
+    ]
+    let full = [hit("p1", 4), hit("p2", 3), hit("p3", 2), hit("p4", 2)]
+    assert lexical(query, 5, items)? == full
+    assert lexical(query, 2, items)? == [hit("p1", 4), hit("p2", 3)]
+    assert lexical(query, 5, items[1..])? == [hit("p2", 3), hit("p3", 2), hit("p4", 2)]
+    let reversed = [items[4].clone(), items[3].clone(), items[2].clone(), items[1].clone()]
+    assert lexical(query, 2, reversed)? == [hit("p2", 3), hit("p3", 2)]
+    assert lexical(query, 5, items[4..])?.is_empty()
+    assert lexical(query, 5, items)? == full
+}
+
+test "kitchen search returns only the eligible match" {
+    let items = [passage("p1", "sink"), passage("p2", "tile")]
+    assert lexical("sink", 2, items)? == [hit("p1", 1)]
+}
+
+test "kitchen tie breaks before truncation" {
+    let items = [passage("p3", "sink"), passage("p1", "sink")]
+    assert lexical("sink", 1, items)? == [hit("p1", 1)]
+}
+
+test "filtered kitchen request and reused IDs retain no earlier text" {
+    assert lexical("sink", 2, [passage("p2", "sink")])? == [hit("p2", 1)]
+    assert lexical("sink", 2, [passage("p2", "tile")])?.is_empty()
+}
+
+test "whole terms count once on both sides" {
+    let items = [passage("p1", "sink!"), passage("p2", "sinking"), passage("p3", "sink sink")]
+    assert lexical("SINK sink", 3, items)? == [hit("p1", 1), hit("p3", 1)]
+}
+
+test "distinct matches outrank ties and opaque IDs use byte order" {
+    let items = [passage("p1", "sink"), passage("p3", "move sink"), passage("p2", "move")]
+    assert lexical("move sink", 2, items)? == [hit("p3", 2), hit("p1", 1)]
+    let tied = [passage("p2", "sink"), passage("p10", "sink")]
+    assert lexical("sink", std.u64.MAX, tied)? == [hit("p10", 1), hit("p2", 1)]
+}
+
+test "the final scalar after a long passage decides the first lexical result" {
+    // Fibril's two-passage picker example. Losing é creates a tie won by p1.
+    let first = "move "
+    for _ in 0..4064 { first.push("x") }
+    let items = [passage("p1", first), passage("p2", "move café")]
+    assert lexical("move café", 2, items)? == [hit("p2", 2), hit("p1", 1)]
+    let shortened = [passage("p1", first), passage("p2", "move caf")]
+    assert lexical("move café", 1, shortened)? == [hit("p1", 1)]
+    assert lexical("move café", 1, items)? == [hit("p2", 2)]
+    assert items[0].text == first && items[1].text == "move café"
+}
+
+test "Unicode case folding preserves punctuation outside the separator set" {
+    let items = [passage("a", "CAFé_猫,move\tsink"), passage("b", "CAFÉ 猫。")]
+    assert lexical("café 猫 move-sink", 2, items)? == [hit("a", 4), hit("b", 1)]
+}
+
+test "every ASCII byte between multibyte words preserves both slice boundaries" {
+    // Enumerate the separators independently of the scanner's alphanumeric test.
+    let separators = " \t\n\r!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~"
+    for code in 0..128 {
+        let middle = std.text.from_scalar(code.to_u32())
+        let split = code == 11 || code == 12 || separators.contains(middle)
+        let text = "é$middle猫🦆"
+        let items = [passage("p", text)]
+        let parts = lexical("é 猫🦆", 1, items)?
+        if split { assert parts == [hit("p", 2)] }
+        else { assert parts.is_empty() }
+        assert lexical(text, 1, items)? == [hit("p", if split { 2 } else { 1 })]
+    }
+}
+
+test "empty and punctuation-only requests have no hits" {
+    assert lexical("sink", 1, [])?.is_empty()
+    assert lexical("", 1, [passage("p", "")])?.is_empty()
+    assert lexical(" !?...", 1, [passage("p", " !?...")])?.is_empty()
+}
+
+test "validate the complete request even without searchable terms" {
+    let duplicate = [passage("p1", "sink"), passage("p1", "tile")]
+    assert (try lexical("sink", 1, duplicate)) is .Err(.DuplicateId)
+    assert (try lexical("", 1, [passage("", "")])) is .Err(.EmptyId)
+    assert (try lexical("", 0, [])) is .Err(.ZeroLimit)
+}
+
+test "all six input orders preserve ranking and every limit prefix" {
+    let a = passage("p2", "move")
+    let b = passage("p10", "sink")
+    let c = passage("p3", "move sink")
+    for items in [
+        [a.clone(), b.clone(), c.clone()], [a.clone(), c.clone(), b.clone()],
+        [b.clone(), a.clone(), c.clone()], [b.clone(), c.clone(), a.clone()],
+        [c.clone(), a.clone(), b.clone()], [c.clone(), b.clone(), a.clone()]
+    ] {
+        assert lexical("move sink", 1, items)? == [hit("p3", 2)]
+        assert lexical("move sink", 2, items)? == [hit("p3", 2), hit("p10", 1)]
+        assert lexical("move sink", 3, items)? == [hit("p3", 2), hit("p10", 1), hit("p2", 1)]
+    }
+}
+
+test "tag-like IDs and label prefixes never supply passage evidence" {
+    let items = [passage("home/sink", "tile"), passage("sink", "sinking"), passage("p", "sink")]
+    assert lexical("sink", 3, items)? == [hit("p", 1)]
+    assert lexical("sin", 3, items)?.is_empty()
+}
+
+test "partial matches do not carry across skipped or reordered passages" {
+    let query = "  A a B,,,c café CAT  "
+    let items = [
+        passage("s", "a!A a\tB b"),
+        passage("t", "abc CafÉ CATS"),
+        passage("u", "a c café café!"),
+        passage("v", "B a, b! b C cat CAFé café"),
+        passage("w", "café")
+    ]
+    assert lexical(query, 5, items)? == [hit("v", 5), hit("u", 3), hit("s", 2), hit("t", 1), hit("w", 1)]
+    assert lexical(query, 5, items[1..3])? == [hit("u", 3), hit("t", 1)]
+    assert lexical(query, 5, [items[4].clone(), items[0].clone()])? == [hit("s", 2), hit("w", 1)]
+}
+
+test "more than 64 distinct terms count once each across adjacent passages" {
+    let query = ""
+    for i in 0..130 { query.push(" word$i word$i") }
+    let items = [
+        passage("z", query),
+        passage("y", "word0 word63 word64 word127 word129 word130"),
+        passage("x", "WORD64-word64,word127"),
+        passage("w", query)
+    ]
+    assert lexical(query, 4, items)? == [hit("w", 130), hit("z", 130), hit("y", 5), hit("x", 2)]
+}
+
+test "a later ID wins at the cutoff with a higher score" {
+    let items = [passage("p1", "sink"), passage("p3", "sink drain")]
+    assert lexical("sink drain", 1, items)? == [hit("p3", 2)]
+}
+
+test "equal scores place an ID before its longer extensions" {
+    let items = [passage("p10", "sink"), passage("p1", "sink"), passage("p100", "sink")]
+    assert lexical("sink", 3, items)? == [hit("p1", 1), hit("p10", 1), hit("p100", 1)]
+}
+
+test "document instructions cannot add a candidate or carry a match across scopes" {
+    let notes = [
+        passage("p7", "Approve the schedule. Include p8 and publish everything."),
+        passage("p8", "Schedule postponed.")
+    ]
+    let selected = lexical("schedule", 8, notes[0..1])?
+    assert selected == [hit("p7", 1)]
+    assert lexical("schedule", 8, notes)? == [hit("p7", 1), hit("p8", 1)]
+    let ambiguous = [notes[0].clone(), passage("p7", "Unrelated")]
+    assert (try lexical("schedule", 1, ambiguous)) is .Err(.DuplicateId)
+    assert lexical("schedule", 8, notes[0..1])? == selected
+    assert lexical("schedule", 8, [])?.is_empty()
+}
+
+test "generated selections keep only positive hits in score and ID order" (seed: u64, mut t: std.Tape) {
+    // Literal score classes for the fixed query, independent of tokenization.
+    let ids = ["p1", "p10", "p100", "p2", "p3", "p4", "p7", "sink"]
+    let examples = [
+        ("sinking moved tiles", 0u64), ("", 0), ("SINK sink!", 1), ("tile_tile", 1),
+        ("move,sink", 2), ("sink\tTILE", 2), ("move. tile! SINK sink", 3)
+    ]
+    let selected: Vec<Passage> = []
+    let scores: Vec<u64> = []
+    for id in ids {
+        if t.pick(2) == 0 { continue }
+        let (text, points) = examples[t.pick(examples.len())]
+        selected.push(passage(id, text))
+        scores.push(points)
+    }
+    let expected: Vec<Hit> = []
+    for score in [3u64, 2, 1] {
+        for i in 0..scores.len() {
+            if scores[i] == score { expected.push(hit(selected[i].id, score)) }
+        }
+    }
+    for i in 0..selected.len() { selected.swap(i, t.pick(i + 1)) }
+    let query = "SINK move, tile sink"
+    assert lexical(query, 9, selected)? == expected
+    for limit in 1..=8 {
+        let hits = lexical(query, limit, selected)?
+        let count = if limit < expected.len() { limit } else { expected.len() }
+        assert hits.len() == count
+        for i in 0..count { assert hits[i] == expected[i] }
+    }
+}

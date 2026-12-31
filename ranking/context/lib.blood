@@ -1,0 +1,39 @@
+namespace context
+
+pub struct Selection {
+    pub passages: Vec<ranking.Passage>
+    pub omitted_for_budget: bool
+}
+
+priv fn index(mut available: Map<view str, u64>, id: view str, position: u64) fails { ranking.InputError } {
+    if id.is_empty() { fail .EmptyId }
+    if available.contains(id) { fail .DuplicateId }
+    available.insert(move id, position)
+}
+
+/// Resolve ranked hits against the caller's current, unambiguous source occurrences.
+/// Count only whole passage texts in UTF-8 bytes. A skipped passage leaves room for
+/// later hits. Only eligible passages that did not fit set omitted_for_budget.
+pub fn select(hits: [ranking.Hit], allowed: [ranking.Passage], text_bytes: u64) -> Selection fails { ranking.InputError } {
+    let available: Map<view str, u64> = Map.with_capacity(allowed.len())
+    for passage in allowed {
+        let i = available.len()
+        index(mut available, passage.id, i)?
+    }
+
+    let remaining = text_bytes
+    let passages: Vec<ranking.Passage> = []
+    let omitted_for_budget = false
+    for hit in hits {
+        // Removing the occurrence also handles repeated hits without comparing text.
+        let .Some(i) = available.remove(hit.id) else { continue }
+        let size = allowed[i].text.len()
+        if size > remaining {
+            omitted_for_budget = true
+            continue
+        }
+        remaining -= size
+        passages.push(allowed[i].clone())
+    }
+    Selection { passages: move passages, omitted_for_budget }
+}

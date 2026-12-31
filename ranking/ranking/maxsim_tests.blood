@@ -1,0 +1,349 @@
+namespace ranking
+
+priv struct Fixture {
+    role: Role
+    rows: u64
+    width: u64
+    values: Vec<f32>
+    positions: Vec<u64>
+    truncated: bool
+    model_revision: str
+    space_id: str
+}
+
+priv fn Fixture.as_view(t: Fixture) -> TokenView from { t } {
+    TokenView {
+        role: t.role, rows: t.rows, width: t.width,
+        values: t.values.view_of(), positions: t.positions.view_of(),
+        truncated: t.truncated, model_revision: t.model_revision, space_id: t.space_id
+    }
+}
+
+priv fn axes(role: Role, move positions: Vec<u64>, move values: Vec<f32>) -> Fixture {
+    Fixture {
+        role, rows: positions.len(), width: 2, values: move values,
+        positions: move positions, truncated: false,
+        model_revision: "toy-1", space_id: "axes-v1"
+    }
+}
+
+priv fn axes_query() -> Fixture { axes(.Query, [1, 3], [1.0, 0.0, 0.0, 1.0]) }
+
+test "axes-v1 signed MaxSim preserves negative maxima and unequal lengths" {
+    let q = axes_query()
+    assert maxsim(q.as_view(), axes(.Document, [2, 5], [1.0, 0.0, 0.0, 1.0]).as_view())? == 2.0
+    assert maxsim(q.as_view(), axes(.Document, [2], [1.0, 0.0]).as_view())? == 1.0
+    assert maxsim(q.as_view(), axes(.Document, [2], [-1.0, 0.0]).as_view())? == -1.0
+}
+
+test "a retained row can win twice even after truncation and asymmetric encoding" {
+    let d = axes(.Document, [0, 5], [-1.0, 0.0, 0.6, 0.8])
+    d.truncated = true
+    d.model_revision = "toy-doc"
+    let score = maxsim(axes_query().as_view(), d.as_view())?
+    assert (score - 1.4).abs() < 0.000001
+}
+
+test "reject incompatible identities widths and roles" {
+    let q = axes_query()
+    let d = axes(.Document, [2], [1.0, 0.0])
+    assert (try maxsim(d.as_view(), q.as_view())) is .Err(.WrongRole)
+    assert (try maxsim(q.as_view(), q.as_view())) is .Err(.WrongRole)
+    d.width = 1
+    d.values = [1.0]
+    assert (try maxsim(q.as_view(), d.as_view())) is .Err(.IncompatibleWidth)
+    d.width = 2
+    d.values = [1.0, 0.0]
+    d.space_id = "axes-v2"
+    assert (try maxsim(q.as_view(), d.as_view())) is .Err(.IncompatibleSpace)
+    d.space_id = ""
+    assert (try maxsim(q.as_view(), d.as_view())) is .Err(.MissingIdentity)
+    q.model_revision = ""
+    assert (try maxsim(q.as_view(), d.as_view())) is .Err(.MissingIdentity)
+}
+
+test "reject empty ragged overflowing and misaligned inputs before indexing" {
+    let q = axes_query()
+    let d = axes(.Document, [], [])
+    assert (try maxsim(q.as_view(), d.as_view())) is .Err(.InvalidShape)
+    d.rows = std.u64.MAX
+    assert (try maxsim(q.as_view(), d.as_view())) is .Err(.InvalidShape)
+    d.rows = 1
+    d.width = 0
+    assert (try maxsim(q.as_view(), d.as_view())) is .Err(.InvalidShape)
+    d.width = 2
+    d.values = [1.0]
+    assert (try maxsim(q.as_view(), d.as_view())) is .Err(.InvalidShape)
+    d.values = [1.0, 0.0]
+    assert (try maxsim(q.as_view(), d.as_view())) is .Err(.InvalidPositions)
+    let invalid: Vec<Vec<u64>> = [[2, 2], [5, 2]]
+    for positions in invalid {
+        let bad = axes(.Document, positions.clone(), [1.0, 0.0, 0.0, 1.0])
+        assert (try maxsim(q.as_view(), bad.as_view())) is .Err(.InvalidPositions)
+    }
+}
+
+// Build one-hot rows sequentially, without the scorer's flat index arithmetic.
+priv fn cycle_rows(role: Role, count: u64, width: u64) -> Fixture {
+    let f = axes(role, [], [])
+    f.rows = count
+    f.width = width
+    for row in 0..count {
+        f.positions.push(row)
+        for column in 0..width {
+            f.values.push(if column == row % width { 1.0 } else { 0.0 })
+        }
+    }
+    move f
+}
+
+test "rectangular row strides cover every column and reject trailing components" {
+    for width in 1..9 {
+        for rows in 1..10 {
+            let q = cycle_rows(.Query, rows, width)
+            for count in 1..10 {
+                let d = cycle_rows(.Document, count, width)
+                // Each query row contributes one iff its axis occurs in the document.
+                let expected: f64 = 0.0
+                for row in 0..rows {
+                    if row % width < count { expected += 1.0 }
+                }
+                assert maxsim(q.as_view(), d.as_view())? == expected
+                d.values.push(0.0)
+                assert (try maxsim(q.as_view(), d.as_view())) is .Err(.InvalidShape)
+            }
+        }
+    }
+}
+
+test "check every row and preserve accepted near-unit values without rescaling" {
+    let q = axes_query()
+    for value in [std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY] {
+        let bad = axes(.Document, [0, 1], [1.0, 0.0, value, 0.0])
+        assert (try maxsim(q.as_view(), bad.as_view())) is .Err(.NonFinite)
+    }
+    let d = axes(.Document, [0], [0.0, 0.0])
+    assert (try maxsim(q.as_view(), d.as_view())) is .Err(.NonUnit)
+    d.values = [1.000006, 0.0]
+    assert (try maxsim(q.as_view(), d.as_view())) is .Err(.NonUnit)
+    d.values = [1.000004, 0.0]
+    assert maxsim(q.as_view(), d.as_view())? == d.values[0].to_f64()
+}
+
+test "widen f32 components before multiplication even for identical rows" {
+    let q = axes(.Query, [0], [0.6, 0.8])
+    let d = axes(.Document, [0], [0.6, 0.8])
+    // Exact f32 numerators over 2^24 are 10066330 and 13421773.
+    assert maxsim(q.as_view(), d.as_view())? == 1.0 + 13421773.0 / 281474976710656.0
+}
+
+test "supplied status row breaks the quote tie but a positive score cannot certify acceptance" {
+    let notes = kitchen_notes()
+    assert lexical(QUOTE_QUESTION, 2, notes[0..2])? == [hit("K1", 2), hit("K2", 2)]
+    // Invented evidence only. x = quote, y = accepted, -y = cancelled.
+    let q = axes_query()
+    let cancelled = axes(.Document, [2, 5], [1.0, 0.0, 0.0, -1.0])
+    let accepted = axes(.Document, [2, 5], [1.0, 0.0, 0.0, 1.0])
+    // Maxima on K1 are 1 and 0. The quote masks the negative status.
+    assert maxsim(q.as_view(), cancelled.as_view())? == 1.0
+    assert maxsim(q.as_view(), accepted.as_view())? == 2.0
+    // If clipping loses K2's status row the distinction disappears.
+    let clipped = axes(.Document, [2], [1.0, 0.0])
+    clipped.truncated = true
+    assert maxsim(q.as_view(), clipped.as_view())? == 1.0
+}
+
+priv fn candidate(id: str, d: Fixture) -> Candidate from { id, d } {
+    Candidate { id, document: d.as_view() }
+}
+
+test "rerank promotes last before truncation and cannot recover an excluded document" {
+    let q = axes_query()
+    let negative = axes(.Document, [0], [-1.0, 0.0])
+    let partial = axes(.Document, [0], [1.0, 0.0])
+    let both = axes(.Document, [0, 1], [1.0, 0.0, 0.0, 1.0])
+    let pool = [candidate("a", negative), candidate("b", partial), candidate("c", both)]
+    let first = rerank(q.as_view(), 1, pool)?
+    assert first.len() == 1 && first[0].id == "c" && first[0].score == 2.0
+    let narrow = rerank(q.as_view(), 1, pool[0..2])?
+    assert narrow[0].id == "b" && narrow[0].score == 1.0
+    let all = rerank(q.as_view(), std.u64.MAX, pool)?
+    assert all.len() == 3 && all[0].id == "c" && all[1].id == "b"
+    assert all[2].id == "a" && all[2].score == -1.0
+    assert rerank(q.as_view(), 1, [])?.is_empty()
+}
+
+test "rerank orders all-negative ties by opaque ID and retains zero" {
+    let q = axes(.Query, [0], [1.0, 0.0])
+    let opposite = axes(.Document, [0], [-1.0, 0.0])
+    let oblique = axes(.Document, [0], [-0.5, 0.8660254])
+    let orthogonal = axes(.Document, [0], [0.0, 1.0])
+    let pool = [candidate("p2", oblique), candidate("a", opposite), candidate("p10", oblique), candidate("z", orthogonal)]
+    let hits = rerank(q.as_view(), 3, pool[0..3])?
+    assert hits[0].id == "p10" && hits[0].score == -0.5
+    assert hits[1].id == "p2" && hits[2].id == "a" && hits[2].score == -1.0
+    let first = rerank(q.as_view(), 1, pool)?
+    assert first[0].id == "z" && first[0].score == 0.0
+}
+
+test "a sub-F32 score gap survives sorting and the cutoff in either input order" {
+    // Each small coordinate is exactly 2^-14. Rounding the dot to F32
+    // would erase 2^-28 and let p1 win by ID.
+    let q = axes(.Query, [0], [1.0, 0.00006103515625])
+    let flat = axes(.Document, [0], [1.0, 0.0])
+    let raised = axes(.Document, [0], [1.0, 0.00006103515625])
+    let a = candidate("p1", flat)
+    let b = candidate("p2", raised)
+    let hits = rerank(q.as_view(), 2, [a, b])?
+    assert hits[0].id == "p2" && hits[0].score == 1.0 + 1.0 / 268435456.0
+    assert hits[1].id == "p1" && hits[1].score == 1.0
+    assert hits[0].score.to_f32() == hits[1].score.to_f32()
+    assert rerank(q.as_view(), 1, [a, b])?[0].id == "p2"
+    assert rerank(q.as_view(), 1, [b, a])?[0].id == "p2"
+    assert rerank(q.as_view(), 1, [b, candidate("p1", raised)])?[0].id == "p1"
+}
+
+test "rerank rejects invalid candidates even beyond the display limit" {
+    let q = axes_query()
+    let d = axes(.Document, [2], [1.0, 0.0])
+    let ok = candidate("p", d)
+    assert try { let _ = rerank(q.as_view(), 0, [])?; false } catch { InputError.ZeroLimit => true, _ => ? }
+    assert try { let _ = rerank(d.as_view(), 1, [])?; false } catch { VectorError.WrongRole => true, _ => ? }
+    assert try { let _ = rerank(q.as_view(), 1, [ok.clone(), candidate("p", d)])?; false } catch { InputError.DuplicateId => true, _ => ? }
+    assert try { let _ = rerank(q.as_view(), 1, [ok.clone(), candidate("", d)])?; false } catch { InputError.EmptyId => true, _ => ? }
+    let bad = axes(.Document, [2], [-1.0, 0.0])
+    bad.space_id = "other"
+    assert try { let _ = rerank(q.as_view(), 1, [ok.clone(), candidate("bad", bad)])?; false } catch { VectorError.IncompatibleSpace => true, _ => ? }
+    bad.space_id = "axes-v1"
+    bad.values = [std.f32.NAN, 0.0]
+    assert try { let _ = rerank(q.as_view(), 1, [ok.clone(), candidate("bad", bad)])?; false } catch { VectorError.NonFinite => true, _ => ? }
+    assert rerank(q.as_view(), 1, [ok])?[0].id == "p"
+}
+
+priv fn rank_batch(q: Fixture, ids: [str], docs: [Fixture]) -> Vec<MaxSimHit> fails { InputError, VectorError } {
+    let pool: Vec<Candidate> = []
+    for i in 0..ids.len() {
+        pool.push(candidate(ids[i], docs[i]))
+    }
+    rerank(q.as_view(), 1, pool)?
+}
+
+test "a dynamic borrowed pool returns owned IDs after the inputs are dropped" {
+    let hits = rank_batch(axes_query(), ["a", "b"], [
+        axes(.Document, [0], [-1.0, 0.0]), axes(.Document, [0], [1.0, 0.0])
+    ])?
+    assert hits[0].id == "b" && hits[0].score == 1.0
+}
+
+test "separate ID buffers compare by bytes across both rankers" {
+    let prefix = "long-opaque-passage-identifier-é-"
+    let left = "${prefix}1"
+    let right = "${prefix}2"
+    let again = "${prefix}1"
+    let q = axes_query()
+    let doc = axes(.Document, [1], [1.0, 0.0])
+    let pool = [candidate(right, doc), candidate(left, doc), candidate(again, doc)]
+    let passages = [passage(right, "blue"), passage(left, "blue"), passage(again, "red")]
+    assert rerank(q.as_view(), 1, pool[0..2])?[0].id == left
+    assert lexical("blue", 1, passages[0..2])?[0].id == left
+    assert try { let _ = rerank(q.as_view(), 1, pool)?; false }
+        catch { InputError.DuplicateId => true, _ => ? }
+    assert (try lexical("blue", 1, passages)) is .Err(.DuplicateId)
+}
+
+// Directions run counterclockwise from +x, so the opposite is two steps away.
+priv fn directions(role: Role, rows: [u64]) -> Fixture {
+    let points: [[f32; 2]; 4] = [[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0]]
+    let values: Vec<f32> = []
+    let positions: Vec<u64> = []
+    for i in 0..rows.len() {
+        positions.push(2*i + 1)
+        values.push(points[rows[i]][0])
+        values.push(points[rows[i]][1])
+    }
+    axes(role, move positions, move values)
+}
+
+// A direction contributes +1 when present, -1 only if every available
+// direction is its opposite, and zero if the best option is perpendicular.
+priv fn direction_score(query: [u64], document: [u64]) -> f64 {
+    let total = 0.0
+    for q in query {
+        let present = false
+        let opposite = true
+        for d in document {
+            if d == q { present = true }
+            if d != (q + 2) % 4 { opposite = false }
+        }
+        if present { total += 1.0 }
+        else if opposite { total -= 1.0 }
+    }
+    total
+}
+
+test "all ordered one and two row axis pairs agree with every ranking prefix" {
+    let sequences: Vec<Vec<u64>> = []
+    for i in 0..4 {
+        sequences.push([i])
+        for j in 0..4 { sequences.push([i, j]) }
+    }
+    let ids = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j",
+               "k", "l", "m", "n", "o", "p", "q", "r", "s", "t"]
+    assert sequences.len() == ids.len()
+    let docs: Vec<Fixture> = []
+    for rows in sequences { docs.push(directions(.Document, rows)) }
+    let pool: Vec<Candidate> = []
+    for i in 0..docs.len() {
+        let index = docs.len() - 1 - i
+        pool.push(candidate(ids[index], docs[index]))
+    }
+    for rows in sequences {
+        let q = directions(.Query, rows)
+        let scores: Vec<f64> = []
+        for i in 0..docs.len() {
+            let expected = direction_score(rows, sequences[i])
+            assert maxsim(q.as_view(), docs[i].as_view())? == expected
+            scores.push(expected)
+        }
+        // Visit score buckets in order, using the original alphabetic IDs.
+        let order: Vec<u64> = []
+        for value in [2.0f64, 1.0, 0.0, -1.0, -2.0] {
+            for i in 0..scores.len() {
+                if scores[i] == value { order.push(i) }
+            }
+        }
+        assert order.len() == 20
+        for limit in 1..=20 {
+            let hits = rerank(q.as_view(), limit, pool)?
+            assert hits.len() == limit
+            for i in 0..limit {
+                assert hits[i].id == ids[order[i]]
+                assert hits[i].score == scores[order[i]]
+            }
+        }
+    }
+}
+
+test "finite score order keeps zero ties byte-exact after rejected rows" {
+    let zero: f64 = 0.0
+    assert zero.cmp(-0.0) == .Equal
+    let q = axes(.Query, [0], [1.0, 0.0])
+    let up = axes(.Document, [0], [0.0, 1.0])
+    let down = axes(.Document, [0], [-0.0, -1.0])
+    let neg = axes(.Document, [0], [-1.0, 0.0])
+    let pos = axes(.Document, [0], [1.0, 0.0])
+    let split = "e${std.text.from_scalar(0x301)}"
+    let pool = [candidate("a", neg), candidate("é", up), candidate(split, down), candidate("z", pos)]
+    for value in [std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY] {
+        let bad = axes(.Document, [0], [value, 0.0])
+        assert try { let _ = rerank(q.as_view(), 1, [candidate("z", pos), candidate("bad", bad)])?; false }
+            catch { VectorError.NonFinite => true, _ => ? }
+    }
+    let hits = rerank(q.as_view(), 4, pool)?
+    assert hits.len() == 4
+    assert hits[0].id == "z" && hits[0].score == 1.0
+    assert hits[1].id == split && hits[1].score == 0.0
+    assert hits[2].id == "é" && hits[2].score == 0.0
+    assert hits[3].id == "a" && hits[3].score == -1.0
+    assert rerank(q.as_view(), 2, pool)?[1].id == split
+}

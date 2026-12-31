@@ -1,0 +1,105 @@
+namespace ranking
+
+// Fixed before inspecting the ferry judgments. One vote per passage.
+priv fn frequencies(query: str, corpus: [Passage]) -> Map<str, u64> {
+    let words = terms(query)
+    let counts: Map<str, u64> = Map.new()
+    for p in corpus {
+        let present = terms(p.text)
+        for word in words.items_view() {
+            if present.contains(word) {
+                let count = counts.get(word) ?? 0
+                counts.insert(word.clone(), count + 1)
+            }
+        }
+    }
+    move counts
+}
+
+priv fn minority_query(query: str, corpus: [Passage]) -> str {
+    let words = terms(query)
+    let counts = frequencies(query, corpus)
+    let kept: Vec<str> = []
+    for word in words.items_view() {
+        let n = counts.get(word) ?? 0
+        if n < corpus.len() - n { kept.push(word.clone()) }
+    }
+    std.text.join(kept, " ")
+}
+
+priv fn minority_ranks(corpus: [Passage], cases: [Judgment]) -> Vec<u64> fails { InputError } {
+    let reduced: Vec<Judgment> = []
+    for item in cases {
+        reduced.push(Judgment { question: minority_query(item.question, corpus), source: item.source.clone() })
+    }
+    ranks_at_five(corpus, reduced)?
+}
+
+test "observed ranks for independently labeled ferry questions and garden comparison" {
+    assert minority_ranks(garden(), judgments())? == [0, 0, 2, 0, 0, 1, 1, 0, 0, 1]
+    assert minority_ranks(ferry(), ferry_questions())? == [1, 0, 1, 1, 4, 2, 0, 1, 2, 0, 2, 2]
+}
+
+test "minority filtering offers candidates on the four unanswered ferry questions" {
+    let corpus = ferry()
+    let filtered: Vec<u64> = []
+    for q in unanswered() {
+        filtered.push(lexical(minority_query(q, corpus), 5, corpus)?.len())
+    }
+    assert filtered == [3, 5, 2, 4]
+}
+
+test "narrowing scope loses an exact match without carrying frequencies across calls" {
+    let corpus = ferry()
+    let sizes: Vec<u64> = [3, 2, 1, 3]
+    for size in sizes {
+        let exact = lexical("beacon", 5, corpus[2..2 + size])?
+        assert exact == [hit("F03", 1)]
+        let current = corpus[2..2 + size]
+        let filtered = lexical(minority_query("beacon", current), 5, current)?
+        if size == 3 { assert filtered == [hit("F03", 1)] }
+        else { assert filtered.is_empty() }
+    }
+    assert lexical("beacon", 5, corpus[0..2])?.is_empty()
+    let absent = corpus[0..2]
+    assert lexical(minority_query("beacon", absent), 5, absent)?.is_empty()
+}
+
+priv fn support(corpus: [Passage], cases: [Judgment]) -> Vec<str> {
+    let overlaps: Vec<str> = []
+    for item in cases {
+        for p in corpus {
+            if p.id != item.source { continue }
+            let matched: Vec<str> = []
+            let words = terms(item.question)
+            let present = terms(p.text)
+            for w in words.items_view() {
+                if present.contains(w) { matched.push(w.clone()) }
+            }
+            matched.sort()
+            overlaps.push(std.text.join(matched, " "))
+        }
+    }
+    move overlaps
+}
+
+test "judged source overlap separates function words from topic evidence" {
+    assert support(garden(), judgments()) == [
+        "is the", "", "should", "the", "the", "a for it to", "for water", "the", "", "be the"
+    ]
+    let actual = support(ferry(), ferry_questions())
+    assert actual == [
+        "alder boat first on quay the weekdays", "a", "the when", "be bicycles crossing on one",
+        "where", "and are", "the", "built heron patient the", "is the", "a on", "the to", "if is the"
+    ]
+}
+
+priv fn terms(text: str) -> Set<str> {
+    let lower = fold_terms(text)
+    let words: Set<str> = Set.new()
+    let offset: u64 = 0
+    while next_word(lower, mut offset) is .Some(word) {
+        let _ = words.insert(word.to_owned())
+    }
+    move words
+}

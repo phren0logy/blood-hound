@@ -1,0 +1,103 @@
+namespace ranking
+
+@derive(Copy, Eq)
+pub enum Role { Query, Document }
+
+@derive(Copy, Eq)
+pub enum VectorError {
+    WrongRole, InvalidShape, InvalidPositions, MissingIdentity,
+    NonFinite, NonUnit, IncompatibleSpace, IncompatibleWidth
+}
+
+priv fn validate(t: TokenView, role: Role) fails { VectorError } {
+    if t.role != role { fail .WrongRole }
+    if t.space_id.is_empty() || t.model_revision.is_empty() { fail .MissingIdentity }
+    if t.rows == 0 || t.width == 0 || t.rows > std.u64.MAX / t.width ||
+        t.rows * t.width != t.values.len() { fail .InvalidShape }
+    if t.positions.len() != t.rows { fail .InvalidPositions }
+    for i in 0..t.rows {
+        if i > 0 && t.positions[i] <= t.positions[i - 1] { fail .InvalidPositions }
+        let squared: f64 = 0.0
+        for j in 0..t.width {
+            let value = t.values[i * t.width + j]
+            if !value.is_finite() { fail .NonFinite }
+            let x = value.to_f64()
+            squared += x * x
+        }
+        if (squared - 1.0).abs() > 0.00001 { fail .NonUnit }
+    }
+}
+
+/// Validate and score borrowed producer storage without materializing vectors.
+pub fn maxsim(query: TokenView, document: TokenView) -> f64 fails { VectorError } {
+    validate(query, .Query)?
+    validate_document(query, document)?
+    score_rows(query, document)
+}
+
+priv fn validate_document(query: TokenView, document: TokenView) fails { VectorError } {
+    validate(document, .Document)?
+    if query.space_id != document.space_id { fail .IncompatibleSpace }
+    if query.width != document.width { fail .IncompatibleWidth }
+}
+
+priv fn score_rows(query: TokenView, document: TokenView) -> f64 {
+    let score: f64 = 0.0
+    for i in 0..query.rows {
+        let best = std.f64.NEG_INFINITY
+        for j in 0..document.rows {
+            let dot: f64 = 0.0
+            for k in 0..query.width {
+                dot += query.values[i * query.width + k].to_f64() *
+                    document.values[j * query.width + k].to_f64()
+            }
+            if dot > best { best = dot }
+        }
+        score += best
+    }
+    score
+}
+
+/// The backing matrix and metadata must remain live during scoring.
+pub struct TokenView {
+    pub role: Role
+    pub rows: u64
+    pub width: u64
+    pub values: [f32]
+    pub positions: [u64]
+    pub truncated: bool
+    pub model_revision: view str
+    pub space_id: view str
+}
+
+/// One authorized passage. The caller bounds the pool and keeps storage live.
+pub struct Candidate {
+    pub id: view str
+    pub document: TokenView
+}
+
+/// Signed late-interaction score. Zero and negative matches remain eligible.
+pub struct MaxSimHit {
+    pub id: str
+    pub score: f64
+}
+
+/// Validate the entire pool before scoring. The limit applies only to output.
+pub fn rerank(query: TokenView, limit: u64, candidates: [Candidate]) -> Vec<MaxSimHit> fails { InputError, VectorError } {
+    if limit == 0 { fail .ZeroLimit }
+    validate(query, .Query)?
+    let ids: Set<view str> = Set.with_capacity(candidates.len())
+    for c in candidates {
+        accept_id(mut ids, c.id)?
+        validate_document(query, c.document)?
+    }
+    let hits: Vec<MaxSimHit> = Vec.with_capacity(candidates.len())
+    for c in candidates {
+        hits.push(MaxSimHit { id: c.id.to_owned(), score: score_rows(query, c.document) })
+    }
+    hits.sort_by { a, b =>
+        match b.score.cmp(a.score) { .Equal => a.id.cmp(b.id), order => order }
+    }
+    if hits.len() > limit { hits.truncate(limit) }
+    move hits
+}

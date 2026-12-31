@@ -1,0 +1,110 @@
+namespace embeddings
+
+/// Temporary inventory. Only text weights survive loading.
+priv struct Source {
+    priv base: Tensors
+    priv projection: Tensors
+    priv layers: u64
+    priv rotary: u64
+}
+
+priv fn pinned_stack(move base: Vec<u8>, move projection: Vec<u8>) -> Stack fails { TensorError, MatrixError } {
+    prepare(Source {
+        base: Tensors.open(move base, base_specs(), 1048576)?,
+        projection: Tensors.open(move projection, projection_specs(), 1048576)?,
+        layers: 12, rotary: 64
+    },100663296)?
+}
+
+priv fn weight(t: Tensors, name: str, rank: u64, limit: u64) -> Matrix fails { TensorError, MatrixError } {
+    let entry = t.spans.get_view(name) ?? { fail .Missing }
+    if entry.dtype != "F32" { fail .Dtype }
+    let dims = entry.shape.view_of()
+    if dims.len() != rank || rank < 1 || rank > 3 { fail .Shape }
+    if rank == 3 && dims[1] != 1 { fail .Shape }
+    let rows: u64 = if rank == 1 { 1 } else { dims[0] }
+    let width = dims[rank - 1]
+    let bytes = t.file[entry.start..entry.end]
+    if bytes.len() > limit { fail .OverBudget }
+    let values: Vec<f32> = Vec.from_fn(bytes.len() / 4) { i =>
+        std.f32.from_bits(std.bytes.load_u32_le(bytes, i * 4))
+    }
+    Matrix.from_vec(rows, width, move values, limit)?
+}
+
+priv fn read_layer(base: Tensors, i: u64, rotary: u64, delta_layer: bool, limit: u64) -> Layer fails { TensorError, MatrixError } {
+    let layer = "language_model.layers.$i"
+    let pre = weight(base, "$layer.input_layernorm.weight", 1, limit)?
+    let mlp = Mlp {
+        post: weight(base, "$layer.post_attention_layernorm.weight", 1, limit)?,
+        gate: weight(base, "$layer.mlp.gate_proj.weight", 2, limit)?,
+        up: weight(base, "$layer.mlp.up_proj.weight", 2, limit)?,
+        down: weight(base, "$layer.mlp.down_proj.weight", 2, limit)?
+    }
+    if delta_layer {
+        let a = "$layer.linear_attn"
+        let delta = DeltaLayer {
+            pre: move pre, mlp: move mlp,
+            input: DeltaInput {
+                qkv: weight(base, "$a.in_proj_qkv.weight", 2, limit)?,
+                convolution: weight(base, "$a.conv1d.weight", 3, limit)?,
+                a: weight(base, "$a.in_proj_a.weight", 2, limit)?,
+                b: weight(base, "$a.in_proj_b.weight", 2, limit)?,
+                log_rate: weight(base, "$a.A_log", 1, limit)?,
+                bias: weight(base, "$a.dt_bias", 1, limit)?
+            },
+            z: weight(base, "$a.in_proj_z.weight", 2, limit)?,
+            gain: weight(base, "$a.norm.weight", 1, limit)?,
+            output: weight(base, "$a.out_proj.weight", 2, limit)?
+        }
+        return .Delta(move delta)
+    }
+    let a = "$layer.self_attn"
+    let full = FullLayer {
+        pre: move pre, mlp: move mlp, rotary_width: rotary,
+        query_gate: weight(base, "$a.q_proj.weight", 2, limit)?,
+        key: weight(base, "$a.k_proj.weight", 2, limit)?,
+        value: weight(base, "$a.v_proj.weight", 2, limit)?,
+        query_norm: weight(base, "$a.q_norm.weight", 1, limit)?,
+        key_norm: weight(base, "$a.k_norm.weight", 1, limit)?,
+        output: weight(base, "$a.o_proj.weight", 2, limit)?
+    }
+    .Full(move full)
+}
+
+priv enum Layer { Delta(DeltaLayer), Full(FullLayer) }
+
+priv struct Stack {
+    priv base: Tensors
+    priv layers: Vec<Layer>
+    priv gain: Matrix
+    priv projection: Matrix
+}
+
+priv fn prepare(move source: Source, limit: u64) -> Stack fails { TensorError, MatrixError } {
+    let layers: Vec<Layer> = []
+    for i in 0..source.layers { layers.push(read_layer(source.base,i,source.rotary,i%2 == 0,limit)?) }
+    let gain = weight(source.base,"language_model.norm.weight",1,limit)?
+    let projection = weight(source.projection,"linear.weight",2,limit)?
+    let name = "language_model.embed_tokens.weight"
+    let table = source.base.spans.get_view(name) ?? { fail .Missing }
+    let data = source.base.file[table.start..table.end].to_vec()
+    let spans: Map<str,Entry> = Map.new()
+    spans.insert(name,Entry { start: 0, end: data.len(), shape: table.shape.clone(), dtype: table.dtype.clone() })
+    Stack { base: Tensors { file: move data, spans: move spans }, layers: move layers, gain: move gain, projection: move projection }
+}
+
+priv fn run_layer(stack: Stack, i: u64, input: Matrix, limit: u64) -> Matrix needs { std.tasks.Tasks } fails { MatrixError, GateError } {
+    match stack.layers[i] {
+        .Delta(layer) => apply_delta(layer,input,limit)?,
+        .Full(layer) => apply_layer(layer,input,limit)?
+    }
+}
+
+priv fn run_stack(stack: Stack, ids: [u64], move info: Metadata, limit: u64) -> Embedding needs { std.tasks.Tasks } fails { TensorError, MatrixError, GateError, EmbeddingError, ProjectionError } {
+    check_selection(info, ids.len())?
+    let hidden = token_rows(stack.base, ids, limit)?
+    for i in 0..stack.layers.len() { hidden = run_layer(stack, i, hidden, limit)? }
+    let norm = rms(hidden, stack.gain, limit)?
+    project(norm, stack.projection, move info, limit)?
+}

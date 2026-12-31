@@ -1,0 +1,6 @@
+Package {
+    name: "tags_workflow"
+    version: "0.1.0"
+    entry: "tags_workflow.main"
+    caps: [.Clock, .Fs, .Process, .Env, .Net, .Stdio]
+}

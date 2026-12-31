@@ -1,0 +1,76 @@
+namespace ranking
+
+// The ranking pass uses question text only. Keep every hit to audit cutoff ties.
+pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, InputError } {
+    let args = std.os.args()
+    if args.len() == 1 && args[0] == "expand" { expansion(false)?; return }
+    if args.len() == 1 && args[0] == "rotate" { expansion(true)?; return }
+    if args.len() == 1 && args[0] == "grade" { report(.Baseline)?; return }
+    if args.len() == 1 && args[0] == "filter" { report(.Filter)?; return }
+    if args.len() == 1 && args[0] == "weight" { report(.Weight)?; return }
+    if args.len() == 1 && args[0] == "alternatives" { report(.Alternatives)?; return }
+    assert args.is_empty()
+    let corpus = reserve_sources()
+    let questions = reserve_questions()
+    for i in 0..questions.len() {
+        let hits = lexical(questions[i].question, corpus.len(), corpus)?
+        let row = "Q${i + 1}"
+        for h in hits { row.push(" ${h.id}=${h.score}") }
+        std.sys.Stdio.write_out("$row\n")?
+    }
+}
+
+// Run only after freezing the complete question-only output.
+@derive(Copy)
+priv enum Method { Baseline, Filter, Weight, Alternatives }
+
+priv fn report(method: Method) needs { std.sys.Stdio } fails { std.sys.IoError, InputError } {
+    let corpus = reserve_sources()
+    let questions = reserve_questions()
+    let first: u64 = 0
+    let shared: u64 = 0
+    let correct_shared: u64 = 0
+    let lost_shared: u64 = 0
+    let boundary: u64 = 0
+    let lost_boundary: u64 = 0
+    let won_boundary: u64 = 0
+    let five: u64 = 0
+    let absent: u64 = 0
+    let empty: u64 = 0
+    std.sys.Stdio.write_out("question,label,rank,first,first_score,leaders,cutoff_tie,hits\n")?
+    for i in 0..questions.len() {
+        let item = questions[i]
+        let hits = match method {
+            .Baseline => lexical(item.question, corpus.len(), corpus)?,
+            .Filter => lexical(reduced_query(item.question), corpus.len(), corpus)?,
+            .Weight => weighted_hits(item.question, corpus)?,
+            .Alternatives => alternatives(item.question, corpus)?
+        }
+        let rank: u64 = 0
+        let leaders: u64 = 0
+        for j in 0..hits.len() {
+            if hits[j].id == item.source { rank = j + 1 }
+            if hits[j].score == hits[0].score { leaders += 1 }
+        }
+        if rank == 1 { first += 1 }
+        if rank > 0 && rank <= 5 { five += 1 }
+        if rank == 0 { absent += 1 }
+        if hits.is_empty() { empty += 1 }
+        if leaders > 1 {
+            shared += 1
+            if rank == 1 { correct_shared += 1 }
+            if rank > 1 && rank <= leaders { lost_shared += 1 }
+        }
+        let cutoff = hits.len() > 5 && hits[4].score == hits[5].score
+        if cutoff {
+            boundary += 1
+            if rank > 0 && hits[rank - 1].score == hits[4].score {
+                if rank <= 5 { won_boundary += 1 } else { lost_boundary += 1 }
+            }
+        }
+        let id = if hits.is_empty() { "-" } else { hits[0].id.clone() }
+        let score: u64 = if hits.is_empty() { 0 } else { hits[0].score }
+        std.sys.Stdio.write_out("Q${i + 1},${item.source},$rank,$id,$score,$leaders,$cutoff,${hits.len()}\n")?
+    }
+    std.sys.Stdio.eprintln("first=$first five=$five shared=$shared correct_shared=$correct_shared lost_shared=$lost_shared boundary=$boundary won_boundary=$won_boundary lost_boundary=$lost_boundary absent=$absent empty=$empty")
+}

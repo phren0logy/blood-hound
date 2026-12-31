@@ -1,0 +1,428 @@
+namespace picker
+
+priv fn carrying(query: str = "") -> State { State { active: true, folder: "/home", query: query.clone(), pending: true } }
+
+// What a screen does: settle the act, then paint.
+priv fn step(mut p: State, move msg: Act, mut b: Option<tags.Browser>) needs { std.sys.Fs } {
+    let _ = act(mut p, move msg)
+    assert settle(mut p, mut b)
+    painted(mut p, true)
+}
+
+test "one chosen tag is written only after its review is on screen, and can be cancelled" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/db")?
+        std.sys.Fs.make_dir_all("/home")?
+        seed("create 0 draft marrow profile note-7\ncreate-tag 1 0 radio/field\ncreate-tag 3 0 rations\nrename 5 radio/field radio/kit\n")?
+        let store = std.sys.Fs.read("/db/catalogue.fibril")?
+        let b = tags.browser("/db", [])
+        let p = carrying()
+        assert settle(mut p, mut b)
+        assert carriable(p) == .Some("radio/kit")
+        step(mut p, .Carry, mut b)
+        let .Some(o) = p.file.clone() else { assert false; return }
+        assert (p.preview ?? "").contains("tag radio/field\nradio/field is renamed radio/kit\n") && (p.preview ?? "").contains(o.path)
+        assert !(p.preview ?? "").contains("rations") && !(p.preview ?? "").contains("note-7")
+        // Escape goes back to the same list and nothing exists yet.
+        step(mut p, .Dismiss, mut b)
+        assert p.file.is_none() && p.preview.is_none() && !p.closed && carriable(p) == .Some("radio/kit")
+        step(mut p, .Approve, mut b)
+        assert !std.sys.Fs.exists(o.path)?
+        // Both keys can arrive before the review is painted.
+        let _ = act(mut p, .Carry)
+        assert settle(mut p, mut b) && p.file.is_some()
+        let _ = act(mut p, .Approve)
+        assert settle(mut p, mut b) && p.file.is_some() && !std.sys.Fs.exists(o.path)?
+        painted(mut p, true)
+        step(mut p, .Approve, mut b)
+        assert notice(p) is .Some((done, help)) && done == "Tag file written" && help.contains(o.path)
+        let file = std.sys.Fs.read_text(o.path)?
+        assert file.contains("radio/kit") && !file.contains("rations") && !file.contains("note-7") && !file.contains("marrow")
+        // A second write of the same review leaves the first file alone.
+        step(mut p, .Accept, mut b)
+        step(mut p, .Carry, mut b)
+        step(mut p, .Approve, mut b)
+        assert notice(p) is .Some((again, _)) && again == "No file was written"
+        assert std.sys.Fs.read_text(o.path)? == file && std.sys.Fs.read("/db/catalogue.fibril")? == store
+    }
+}
+
+test "a changed catalogue closes the review and needs a fresh one" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/db")?
+        std.sys.Fs.make_dir_all("/home")?
+        seed("create 0 file local - one\ncreate-tag 1 0 radio/field\n")?
+        let b = tags.browser("/db", [])
+        let p = carrying()
+        assert settle(mut p, mut b)
+        step(mut p, .Carry, mut b)
+        let .Some(old) = p.file.clone() else { assert false; return }
+        seed_more("alias 3 radio/field walkie\n")?
+        // The approval arrives before the screen has noticed.
+        step(mut p, .Approve, mut b)
+        assert !std.sys.Fs.exists(old.path)? && p.file.is_none()
+        assert notice(p) is .Some((stale, _)) && stale == "Tags or notes changed"
+        step(mut p, .Approve, mut b)
+        step(mut p, .Accept, mut b)
+        step(mut p, .Carry, mut b)
+        let .Some(now) = p.file.clone() else { assert false; return }
+        assert now.path != old.path && now.review == "tag radio/field\nradio/field is also called walkie"
+        // An older approval cannot be used with the newer catalogue.
+        let .Some(session) = std.mem.take(mut b) else { assert false; return }
+        let (outcome, refused) = tags.approve(mut session, old)
+        assert outcome == .Refused && refused.status == "No file was written" && refused.help.contains("review it again")
+        b = .Some(move session)
+        step(mut p, .Approve, mut b)
+        assert std.sys.Fs.read_text(now.path)?.contains("walkie") && !std.sys.Fs.exists(old.path)?
+        // While waiting, the review goes away without a key.
+        step(mut p, .Accept, mut b)
+        step(mut p, .Carry, mut b)
+        assert p.file.is_some()
+        seed_more("alias 4 radio/field cb\n")?
+        assert expire(mut p, mut b) && p.file.is_none() && p.preview.is_none()
+    }
+}
+
+test "only a listed tag can be carried, and only with somewhere to write" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/db")?
+        std.sys.Fs.make_dir_all("/home")?
+        seed("create 0 file local - one\ncreate-tag 1 0 radio\n")?
+        let b = tags.browser("/db", [])
+        let p = carrying("#radio")
+        assert settle(mut p, mut b)
+        step(mut p, .Carry, mut b)
+        assert p.file.is_none() && p.results.is_some()
+        let off = State { active: true, pending: true }
+        assert settle(mut off, mut b)
+        step(mut off, .Carry, mut b)
+        assert off.file.is_none() && off.results.is_some()
+        let lost = carrying()
+        lost.folder = "/gone"
+        assert settle(mut lost, mut b)
+        step(mut lost, .Carry, mut b)
+        assert notice(lost) is .Some((none, _)) && none == "No file was written"
+    }
+}
+
+// A second device draws its own writer number.
+priv layer OtherDevice: std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } { std.rand.stream_bytes(99, n) }
+}
+
+priv fn desk(line: str, input: str = "") -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno, tags.StoreFailure, std.Malformed } {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        for word in line.split(" ") { std.sys.Env.Test.push_arg(word) }
+        std.sys.Stdio.Capture.feed_text(input)
+        assert tags.run_cli()? == 0
+        std.sys.Stdio.Capture.stdout_text()?
+    }
+}
+
+// Another device's catalogue, and the file it sends for its tag `radio/field`.
+priv fn arrives(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.os.Errno, tags.StoreFailure, std.Malformed } {
+    std.sys.Fs.make_dir_all("/other")?
+    provide { OtherDevice } {
+        let _ = desk("--init /other")?
+        let _ = desk("--store /other", "create 0 draft marrow profile secret-7\ncreate-tag 1 0 radio/field\ncreate-tag 3 0 rations\nquit\n")?
+        let code = desk("--share /other radio/field")?.trim().split("code ")[1].clone()
+        let _ = desk("--send /other $code /home/$name radio/field")?
+    }
+    std.sys.Fs.read_text("/home/$name")?
+}
+
+test "a tag file is listed, reviewed and accepted only as it was shown" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/db")?
+        std.sys.Fs.make_dir_all("/home")?
+        seed("create 0 file local - mine\ncreate-tag 1 0 home\n")?
+        std.sys.write_text("/home/letter.txt", "private")?
+        let store = std.sys.Fs.read("/db/catalogue.fibril")?
+        let b = tags.browser("/db", [])
+        let p = carrying()
+        assert settle(mut p, mut b)
+        step(mut p, .Files, mut b)
+        assert notice(p) is .Some((none, help)) && none == "No tag files here" && help.contains("/home")
+        step(mut p, .Dismiss, mut b)
+        assert !p.closed && carriable(p) == .Some("home")
+        let sent = arrives("fibril-tags-one.txt")?
+        std.sys.write_text("/home/fibril-tags-two.txt", "$sent ")?
+        step(mut p, .Files, mut b)
+        let .Some(r) = p.results.clone() else { assert false; return }
+        assert [row.title.clone() for row in r.rows] == ["fibril-tags-one.txt", "fibril-tags-two.txt"]
+        step(mut p, .Accept, mut b)
+        assert (p.preview ?? "").contains("new tag radio/field\n") && !(p.preview ?? "").contains("rations")
+        // Back to the files, then to the tags, with nothing saved.
+        step(mut p, .Dismiss, mut b)
+        assert p.listing && p.file.is_none() && p.preview.is_none()
+        // A file that is not exactly what Hound wrote opens nothing.
+        step(mut p, .Down, mut b)
+        step(mut p, .Accept, mut b)
+        assert notice(p) is .Some((bad, _)) && bad == "Nothing was saved" && p.file.is_none()
+        step(mut p, .Files, mut b)
+        let _ = act(mut p, .Accept)
+        assert settle(mut p, mut b)
+        let _ = act(mut p, .Approve)
+        assert settle(mut p, mut b) && p.file.is_some() && std.sys.Fs.read("/db/catalogue.fibril")? == store
+        // The file is swapped after its review.
+        painted(mut p, true)
+        std.sys.write_text("/home/fibril-tags-one.txt", sent.replace("radio/field", "radio/other"))?
+        step(mut p, .Approve, mut b)
+        assert notice(p) is .Some((swapped, why)) && swapped == "Nothing was saved" && why.contains("review it again")
+        assert std.sys.Fs.read("/db/catalogue.fibril")? == store
+        std.sys.write_text("/home/fibril-tags-one.txt", sent)?
+        // The catalogue changes after the review.
+        step(mut p, .Files, mut b)
+        step(mut p, .Accept, mut b)
+        seed_more("alias 3 home house\n")?
+        let edited = std.sys.Fs.read("/db/catalogue.fibril")?
+        step(mut p, .Approve, mut b)
+        assert p.file.is_none() && std.sys.Fs.read("/db/catalogue.fibril")? == edited
+        step(mut p, .Files, mut b)
+        step(mut p, .Accept, mut b)
+        step(mut p, .Approve, mut b)
+        assert notice(p) is .Some((saved, _)) && saved == "Tags saved"
+        step(mut p, .Accept, mut b)
+        let .Some(tags) = p.results.clone() else { assert false; return }
+        assert [row.title.clone() for row in tags.rows] == ["#home", "#radio/field"]
+        let _ = act(mut p, .Changed("#radio/field"))
+        step(mut p, .Accept, mut b)
+        assert notice(p) is .Some((empty, _)) && empty == "Nothing has that tag"
+        assert std.sys.Fs.read_text("/home/fibril-tags-one.txt")? == sent
+    }
+}
+
+test "accepting tags closes the notes that were open" {
+    provide { std.sys.MemFs } {
+        for dir in ["/db", "/home", "/notes"] { std.sys.Fs.make_dir_all(dir)? }
+        seed("create 0 file local - mine\ncreate-tag 1 0 home\n")?
+        std.sys.write_text("/notes/a.md", "# Sink\nmove sink\n")?
+        let _ = arrives("fibril-tags-one.txt")?
+        let b = tags.browser("/db", ["/notes", "0", "a.md"])
+        let p = carrying()
+        p.notes = true
+        assert settle(mut p, mut b)
+        step(mut p, .Files, mut b)
+        step(mut p, .Accept, mut b)
+        assert p.notes
+        step(mut p, .Approve, mut b)
+        assert !p.notes && notice(p) is .Some((saved, help)) && saved == "Tags saved" && help.contains("notes are closed")
+    }
+}
+
+// Open as another program would, for one job.
+priv fn opened(args: [str], mut b: Option<tags.Browser>) -> Option<State> needs { std.sys.Fs } {
+    let p = State { folder: "/home" }
+    if configure(mut p, args) != .Some(args.len()) { return .None }
+    b = tags.browser(args[0], [])
+    if !start_job(mut p, mut b) { return .None }
+    painted(mut p, true)
+    .Some(move p)
+}
+
+// The ID of a draft as its own program looks it up.
+priv fn draft_id(account: str, key: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.os.Errno, tags.StoreFailure, std.Malformed, std.json.Bad } {
+    let reply = cli("--api", "{\"version\":1,\"op\":\"lookup\",\"app\":\"marrow\",\"account\":\"$account\",\"keys\":[\"$key\"]}")?
+    std.json.Cursor.new(reply).field("objects")?.index(0)?.field("id")?.as_str()?
+}
+
+test "a job carries one tag of one draft and answers with the file" {
+    provide { std.sys.MemFs } {
+        for dir in ["/db", "/home"] { std.sys.Fs.make_dir_all(dir)? }
+        seed("create 0 draft marrow profile note-7\ncreate 1 file local - secret\ncreate-tag 2 0 radio/field\ncreate-tag 4 1 rations\n")?
+        let draft = draft_id("profile", "note-7")?
+        let file = draft.replace(":1", ":2")
+        let store = std.sys.Fs.read("/db/catalogue.fibril")?
+        let b: Option<tags.Browser> = .None
+        // Only a draft that is here can be opened.
+        assert opened(["/db", "--carry", "0:101"], mut b).is_none() && opened(["/db", "--carry", file], mut b).is_none()
+        // Its only tag is on review at once. Escape writes nothing.
+        let .Some(no) = opened(["/db", "--carry", draft.clone()], mut b) else { assert false; return }
+        assert (no.preview ?? "").contains("tag radio/field\n") && !(no.preview ?? "").contains("rations") && !(no.preview ?? "").contains("note-7")
+        step(mut no, .Dismiss, mut b)
+        assert no.closed && no.reply == "cancelled" && std.sys.Fs.list("/home")?.is_empty()
+        // Leaving the window closes the review. One key brings it back.
+        let .Some(p) = opened(["/db", "--carry", draft.clone()], mut b) else { assert false; return }
+        blur(mut p)
+        step(mut p, .Approve, mut b)
+        assert !p.closed && notice(p) is .Some((left, _)) && left == "The review was closed"
+        step(mut p, .Changed("rations"), mut b)
+        step(mut p, .Files, mut b)
+        assert p.file.is_none() && p.query.is_empty()
+        step(mut p, .Accept, mut b)
+        let .Some(f) = p.file.clone() else { assert false; return }
+        step(mut p, .Approve, mut b)
+        assert p.closed && p.reply == f.path
+        let text = std.sys.Fs.read_text(f.path)?
+        assert text.contains("radio/field") && !text.contains("rations") && !text.contains("note-7") && !text.contains("marrow") && !text.contains("secret")
+        assert std.sys.Fs.read("/db/catalogue.fibril")? == store
+        // The same file is already there, so a second job writes nothing.
+        let .Some(again) = opened(["/db", "--carry", draft.clone()], mut b) else { assert false; return }
+        step(mut again, .Approve, mut b)
+        assert !again.closed && again.reply == "cancelled" && std.sys.Fs.read_text(f.path)? == text
+    }
+}
+
+test "a job lists only the draft's own tags when there are several, and says when there are none" {
+    provide { std.sys.MemFs } {
+        for dir in ["/db", "/home"] { std.sys.Fs.make_dir_all(dir)? }
+        seed("create 0 draft marrow profile a\ncreate 1 draft marrow profile b\ncreate-tag 2 0 zebra\ncreate-tag 4 0 amber\ncreate-tag 6 1 other\nremove 8 1 other\n")?
+        let b: Option<tags.Browser> = .None
+        let .Some(p) = opened(["/db", "--carry", draft_id("profile", "a")?], mut b) else { assert false; return }
+        let .Some(r) = p.results.clone() else { assert false; return }
+        assert [row.title.clone() for row in r.rows] == ["#amber", "#zebra"] && p.file.is_none()
+        step(mut p, .Down, mut b)
+        step(mut p, .Accept, mut b)
+        assert (p.preview ?? "").contains("tag zebra\n")
+        step(mut p, .Dismiss, mut b)
+        assert !p.closed && p.file.is_none() && p.results.is_some() && p.cursor == 1
+        seed_more("remove 9 0 zebra\n")?
+        step(mut p, .Accept, mut b)
+        assert p.file.is_none() && notice(p) is .Some((_, help)) && help == "Review it again to continue."
+        step(mut p, .Accept, mut b)
+        assert (p.preview ?? "").contains("tag amber\n")
+        let .Some(bare) = opened(["/db", "--carry", draft_id("profile", "b")?], mut b) else { assert false; return }
+        assert notice(bare) is .Some((none, _)) && none == "This draft has no tags"
+        step(mut bare, .Approve, mut b)
+        step(mut bare, .Dismiss, mut b)
+        assert bare.closed && bare.reply == "cancelled" && std.sys.Fs.list("/home")?.is_empty()
+    }
+}
+
+test "a job reviews the named file wherever it is, and keeps local edits on replay" {
+    provide { std.sys.MemFs } {
+        for dir in ["/db", "/home", "/released"] { std.sys.Fs.make_dir_all(dir)? }
+        seed("create 0 file local - mine\ncreate-tag 1 0 home\n")?
+        let sent = arrives("fibril-tags-one.txt")?
+        std.sys.write_text("/released/any name", sent)?
+        let store = std.sys.Fs.read("/db/catalogue.fibril")?
+        let b: Option<tags.Browser> = .None
+        assert opened(["/db", "--receive", "released/any name"], mut b).is_none()
+        let args = ["/db", "--receive", "/released/any name"]
+        let .Some(no) = opened(args, mut b) else { assert false; return }
+        assert (no.preview ?? "").contains("new tag radio/field\n")
+        step(mut no, .Dismiss, mut b)
+        assert no.closed && no.reply == "cancelled" && std.sys.Fs.read("/db/catalogue.fibril")? == store
+        // The same for one released into the home folder under a name of its own. It is
+        // still there afterwards, unsaved, and the ordinary list leaves it out.
+        let digest = std.enc.hex_32(std.hash.blake3(std.bytes.of_str(sent)))
+        std.sys.write_text("/home/radio-01.tags", sent)?
+        let .Some(named) = opened(["/db", "--receive", "/home/radio-01.tags", digest], mut b) else { assert false; return }
+        assert (named.preview ?? "").starts_with("Nothing is saved yet.") && (named.preview ?? "").contains("/home/radio-01.tags") && escape(named) == "Close"
+        step(mut named, .Dismiss, mut b)
+        assert named.closed && named.reply == "cancelled" && std.sys.Fs.read("/db/catalogue.fibril")? == store
+        assert std.sys.Fs.read_text("/home/radio-01.tags")? == sent
+        assert [row.title.clone() for row in tags.tag_files("/home").rows] == ["fibril-tags-one.txt"]
+        // A file swapped during its review saves nothing. The new one is reviewed here.
+        let .Some(p) = opened(args, mut b) else { assert false; return }
+        std.sys.write_text("/released/any name", sent.replace("radio/field", "radio/other"))?
+        step(mut p, .Approve, mut b)
+        assert !p.closed && p.reply == "cancelled" && std.sys.Fs.read("/db/catalogue.fibril")? == store
+        std.sys.write_text("/released/any name", sent)?
+        step(mut p, .Accept, mut b)
+        // So does a change to the tags here.
+        seed_more("alias 3 home house\n")?
+        let edited = std.sys.Fs.read("/db/catalogue.fibril")?
+        step(mut p, .Approve, mut b)
+        assert !p.closed && std.sys.Fs.read("/db/catalogue.fibril")? == edited
+        step(mut p, .Accept, mut b)
+        step(mut p, .Approve, mut b)
+        assert p.closed && p.reply == "ok"
+        // Tag something here, then replay the same file.
+        seed_more("alias 5 radio/field walkie\n")?
+        let kept = std.sys.Fs.read("/db/catalogue.fibril")?
+        let .Some(replay) = opened(args, mut b) else { assert false; return }
+        assert (replay.preview ?? "").contains("nothing new")
+        step(mut replay, .Approve, mut b)
+        assert replay.closed && replay.reply == "ok" && std.sys.Fs.read("/db/catalogue.fibril")? == kept
+        std.sys.write_text("/released/any name", "not tags")?
+        let .Some(bad) = opened(args, mut b) else { assert false; return }
+        assert bad.file.is_none() && notice(bad) is .Some((status, _)) && status == "Nothing was saved"
+    }
+}
+
+test "a job answers on standard output with a matching code" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        for (reply, code) in [("cancelled", 2u8), ("unknown", 1), ("ok", 0), ("/home/fibril-tags-a.txt", 0)] {
+            assert finish(State { job: .Some(.Receive("/x", "")), reply: reply.clone() })? == code
+        }
+        assert std.sys.Stdio.Capture.stdout_text()? == "cancelled\nunknown\nok\n/home/fibril-tags-a.txt\n"
+    }
+}
+
+// The new catalogue is in place, but nothing confirms that it will last.
+priv layer StopDirectoryFlush: std.sys.Fs needs { std.sys.Fs } {
+    fn sync_dir_os(_dir: std.path.OsPath) fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .TimedOut, path: "after" }
+    }
+    ..
+}
+
+test "a save that may not have finished is unknown until the file is reviewed again" {
+    provide { std.sys.MemFs } {
+        for dir in ["/db", "/home"] { std.sys.Fs.make_dir_all(dir)? }
+        seed("create 0 file local - mine\n")?
+        let _ = arrives("one")?
+        let b: Option<tags.Browser> = .None
+        let .Some(p) = opened(["/db", "--receive", "/home/one"], mut b) else { assert false; return }
+        provide { StopDirectoryFlush } { step(mut p, .Approve, mut b) }
+        assert !p.closed && p.reply == "unknown" && notice(p) is .Some((status, _)) && status == "The save may not have finished"
+        // Closing now must not claim that nothing was saved.
+        step(mut p, .Accept, mut b)
+        assert (p.preview ?? "").contains("nothing new") && p.reply == "unknown"
+        step(mut p, .Approve, mut b)
+        assert p.closed && p.reply == "ok"
+    }
+}
+
+test "a file swapped before the picker first reads it is never offered for review" {
+    provide { std.sys.MemFs } {
+        for dir in ["/db", "/home"] { std.sys.Fs.make_dir_all(dir)? }
+        seed("create 0 file local - mine\ncreate-tag 1 0 home\n")?
+        let sent = arrives("fibril-tags-one.txt")?
+        let digest = std.enc.hex_32(std.hash.blake3(std.bytes.of_str(sent)))
+        // A valid tag file of the same size.
+        let other = sent.replace("radio/field", "radio/other")
+        assert other != sent && other.len() == sent.len()
+        let file = "/home/fibril-tags-one.txt"
+        let store = std.sys.Fs.read("/db/catalogue.fibril")?
+        let b: Option<tags.Browser> = .None
+        for wrong in ["", digest[1..].clone(), "A${digest[1..]}", "${digest}0"] {
+            assert opened(["/db", "--receive", file.clone(), wrong.clone()], mut b).is_none()
+        }
+        std.sys.write_text(file, other)?
+        let args = ["/db", "--receive", file.clone(), digest.clone()]
+        let .Some(p) = opened(args, mut b) else { assert false; return }
+        for again in [true, false, true] {
+            assert p.preview.is_none() && p.file.is_none() && !p.closed
+            assert notice(p) is .Some((none, why)) && none == "Nothing was saved" && why.contains("not the file that was released")
+            step(mut p, if again { .Approve } else { .Accept }, mut b)
+        }
+        // A released file is checked against its digest before its label is read.
+        std.sys.write_text(file, sent.replace("fibril-tags-1\n", "fibril-tags-2\n"))?
+        step(mut p, .Accept, mut b)
+        assert notice(p) is .Some((_, why)) && why.contains("not the file that was released")
+        let .Some(newer) = opened(["/db", "--receive", file.clone()], mut b) else { assert false; return }
+        assert newer.preview.is_none() && notice(newer) is .Some((none, why)) && none == "Nothing was saved" && why.contains("marked as another version")
+        std.sys.write_text(file, other)?
+        // Without a digest the same file can be reviewed by hand.
+        let .Some(manual) = opened(["/db", "--receive", file.clone()], mut b) else { assert false; return }
+        assert (manual.preview ?? "").contains("new tag radio/other\n")
+        // The released file is put back, then swapped again during its review.
+        std.sys.write_text(file, sent)?
+        step(mut p, .Accept, mut b)
+        assert (p.preview ?? "").contains("new tag radio/field\n")
+        std.sys.write_text(file, other)?
+        step(mut p, .Approve, mut b)
+        step(mut p, .Accept, mut b)
+        assert p.preview.is_none() && std.sys.Fs.read("/db/catalogue.fibril")? == store
+        std.sys.Fs.remove(file)?
+        step(mut p, .Accept, mut b)
+        assert p.preview.is_none() && !p.closed && p.reply == "cancelled"
+        std.sys.write_text(file, sent)?
+        step(mut p, .Accept, mut b)
+        assert std.sys.Fs.read("/db/catalogue.fibril")? == store
+        step(mut p, .Approve, mut b)
+        assert p.closed && p.reply == "ok" && std.sys.Fs.read("/db/catalogue.fibril")? != store
+    }
+}

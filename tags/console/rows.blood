@@ -1,0 +1,46 @@
+namespace console
+
+// Names for one page of rows in `width` cells. Shortening the middle can hide the
+// only words that differ. Those rows start where they differ and end with their
+// range. This runs for each frame, so it follows the size of the terminal.
+priv fn row_labels(rows: [tags.Row], width: u64, method: ui.tokens.WidthMethod) -> Vec<str> {
+    let out = [picker.row_label(row) for row in rows]
+    let cut = [shorten(label, width, method) for label in out]
+    let whole = ["${picker.row_label(row)} ${tags.tag_label(row.place)}" for row in rows]
+    for i in 0..rows.len() {
+        let alike = false
+        let start: u64 = 0
+        for j in 0..rows.len() {
+            if i == j || rows[i].item != rows[j].item || cut[i] != cut[j] { continue }
+            alike = true
+            start = std.num.max(start, first_change(whole[i], whole[j]))
+        }
+        if alike { out[i] = "…${whole[i][start..]}" }
+    }
+    out
+}
+
+// What a row shows after its middle is cut.
+priv fn shorten(text: str, width: u64, method: ui.tokens.WidthMethod) -> str {
+    let t = ui.tokens.trim_with(text, 0, text.len(), width, .Middle, method)
+    if t.dots { "${text[..t.head]}…${text[t.tail..]}" } else { text.clone() }
+}
+
+// Where `a` first differs from `b`, or the start of that word if it is close
+// enough to keep the difference in view.
+priv fn first_change(a: str, b: str) -> u64 {
+    let at: u64 = 0
+    while at < a.len() && at < b.len() {
+        let next = std.text.next_grapheme(a, at)
+        if next != std.text.next_grapheme(b, at) || a[at..next] != b[at..next] { break }
+        at = next
+    }
+    let start = at
+    for _ in 0..4 {
+        if start == 0 { break }
+        let before = std.text.prev_grapheme(a, start)
+        if a[before..start] == " " { return start }
+        start = before
+    }
+    at
+}

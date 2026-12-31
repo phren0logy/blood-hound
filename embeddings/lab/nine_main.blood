@@ -1,0 +1,140 @@
+namespace embeddings
+
+// Private, read-only lab. These are the pinned unpadded input IDs used in
+// the independent text probe. Never use this entry to serve arbitrary text.
+priv fn read_rows(fd: std.os.Fd, spans: Map<str,Entry>, name: str, ids: [u64]) -> Matrix needs { std.sys.Fs } fails { std.sys.IoError, TensorError, MatrixError } {
+    let entry = spans.get_view(name) ?? { fail .Missing }
+    let values: Vec<f32> = []
+    for id in ids {
+        if id >= (entry.end-entry.start)/16384 { fail .RowOutOfBounds }
+        let row = read_part(fd,entry.start+id*16384,16384)?
+        for j in 0..4096 { values.push(std.f32.from_bits(std.bytes.load_u32_le(row,4*j))) }
+    }
+    Matrix.from_vec(ids.len(),4096,move values,ENCODE_BYTES)?
+}
+
+@derive(Copy)
+priv enum NineCase { Document, Query, TileQuery, BoundaryQuery }
+
+// The frozen manifest binds the revision, runtime, prompt, positions and
+// all five tensor digests. File names come only from the fixed probe.
+priv fn nine_reference(root: str, sample: NineCase) -> str needs { std.sys.Fs } fails { std.sys.IoError, TensorError } {
+    let (size,pin) = match sample {
+        .BoundaryQuery => (1737u64,"0abb4dc3e815e6c51656346e9a86c7733f0c513ce1c27d513a8dd1225de2865d"),
+        .TileQuery => (1229u64,"2f410602bddc8340c53252bc405e27ba2224e0a2e58ce2f112a53c963892757b"),
+        .Query => (1189u64,"682e03a4dbbe1540595dc19d4318979ad3b3e1897d5458507915be8ee4497e84"),
+        .Document => (1190u64,"d974810ac22114ed4c76e5e5b8a03f9852a97b710765a1177d8086d1d74ebe75")
+    }
+    let path = "$root/manifest.txt"
+    if root.is_empty() || std.sys.Fs.lstat(path)?.len != size { fail .Inventory }
+    let raw = std.sys.Fs.read(path)?
+    if !matches_asset(raw,size,pin) { fail .Inventory }
+    std.text.from_utf8(raw) catch { std.Malformed { .. } => { fail .Inventory } }
+}
+
+priv fn nine_compare(root: str, manifest: str, name: str, actual: Matrix) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, TensorError } {
+    let path = "$root/$name.bin"
+    let count = actual.values().len()
+    if std.sys.Fs.lstat(path)?.len != count*4 { fail .Inventory }
+    let raw = std.sys.Fs.read(path)?
+    let sha = std.text.to_hex(std.crypto.sha256(raw).to_vec())
+    if raw.len() != count*4 || !manifest.contains("\n$name.bin ${actual.rows()} ${actual.width()} $sha\n") { fail .Inventory }
+    let peak: f64 = 0.0
+    for i in 0..count {
+        let expected = std.f32.from_bits(std.bytes.load_u32_le(raw,i*4)).to_f64()
+        let error = (actual.values()[i].to_f64()-expected).abs()
+        if !error.is_finite() || error > 1e-5 + 1e-4*expected.abs() {
+            std.sys.Stdio.eprintln("$name outside tolerance at row=${i/actual.width()} channel=${i%actual.width()} abs_error=$error")
+            fail .Layout
+        }
+        peak = std.num.max(peak,error)
+    }
+    std.sys.Stdio.eprintln("$name coordinates=$count max_abs=$peak")
+}
+
+priv fn nine_tokens(sample: NineCase) -> TokenSequence {
+    match sample {
+        .BoundaryQuery => {
+            // "a!" followed by 62 cycling digits starting at 1.
+            let ids: Vec<u64> = [248077,64,0]
+            for i in 1..63 { ids.push(15 + i%10) }
+            TokenSequence { ids:move ids, positions:Vec.from_fn(65) { i => i }, truncated:false }
+        },
+        .TileQuery => TokenSequence { ids:[248077,64,0,16,17,18,19,20,21], positions:[0,1,2,3,4,5,6,7,8], truncated:false },
+        .Query => TokenSequence { ids:[248077,64,0,16], positions:[0,1,2,3], truncated:false },
+        .Document => TokenSequence { ids:[248078,64,0,16], positions:[0,1,3], truncated:false }
+    }
+}
+
+priv fn probe_nine(fd: std.os.Fd, dense: Matrix, sample: NineCase) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, TensorError, MatrixError, GateError, EmbeddingError, ProjectionError } {
+    let role = if sample is .Document { Role.Document } else { Role.Query }
+    let key = if role is .Query { "q" } else { "d" }
+    let root = std.sys.Env.var("AFFINITY_NINE_REFERENCE")
+    let manifest = match root {
+        .Some(dir) => nine_reference(dir,sample)?,
+        .None => ""
+    }
+    let begin = std.sys.Clock.now()
+    let spans = nine_header(read_part(fd,0,89672)?)?
+    if file_digest(fd,NINE_BYTES)? != NINE_SHA { fail .Inventory }
+    std.sys.Stdio.eprintln("verified_ns=${std.sys.Clock.now()-begin}")
+    let tokens = nine_tokens(sample)
+    let x = read_rows(fd,spans,"language_model.embed_tokens.weight",tokens.ids)?
+    let gain = read_rows(fd,spans,"language_model.norm.weight",[0])?
+    let decoding: u64 = 0
+    let compute: u64 = 0
+    for i in 0..32 {
+        let start = std.sys.Clock.now()
+        let layer = nine_layer(fd,spans,i)?
+        let loaded = std.sys.Clock.now()
+        decoding += loaded-start
+        x = match layer {
+            .Delta(d) => apply_delta(d,x,ENCODE_BYTES)?,
+            .Full(l) => apply_layer(l,x,ENCODE_BYTES)?
+        }
+        compute += std.sys.Clock.now()-loaded
+        if root is .Some(dir) {
+            let depth = i+1
+            if depth == 1 || depth == 4 || depth == 16 || depth == 32 {
+                nine_compare(dir,manifest,"$key$depth",x)?
+            }
+        }
+        assert x.rows() == tokens.ids.len() && x.width() == 4096
+        std.sys.Stdio.eprintln("depth=${i+1} cumulative_cpu_ns=$compute cumulative_read_decode_ns=$decoding")
+    }
+    let rows = tokens.positions.len()
+    let info = Metadata { role, positions:tokens.positions.clone(), truncated:false,
+        model_revision:"e6f9fd05b69356dec68b9b15443d3e963f3d2c09", space_id:"nine-lab-only" }
+    let result = project(rms(x,gain,ENCODE_BYTES)?,dense,move info,ENCODE_BYTES)?
+    assert result.matrix().rows() == rows && result.matrix().width() == 128
+    assert result.metadata().positions == tokens.positions
+    if root is .Some(dir) { nine_compare(dir,manifest,"${key}final",result.matrix())? }
+    let bytes = std.bytes.Bytes.new()
+    for value in result.matrix().values() { bytes.push_u32_le(value.to_bits()) }
+    let hash = std.text.to_hex(std.crypto.sha256(bytes.view_of()).to_vec())
+    std.sys.Stdio.eprintln("final_sha256=$hash peak_rss=${std.perf.peak_rss_bytes() ?? 0}")
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, TensorError, MatrixError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let sample = if args.is_empty() { NineCase.Document }
+            else if args.len() == 1 && args[0] == "query" { NineCase.Query }
+            else if args.len() == 1 && args[0] == "tile-query" { NineCase.TileQuery }
+            else if args.len() == 1 && args[0] == "boundary-query" { NineCase.BoundaryQuery }
+            else { return 2 }
+        let home = std.sys.Env.var("HOME") ?? { return 2 }
+        let root = "$home/.cache/blood-affinity/e6f9fd05b69356dec68b9b15443d3e963f3d2c09"
+        let path = "$root/1_Dense/model.safetensors"
+        if std.sys.Fs.lstat(path)?.len != 2097240 { return 3 }
+        let raw = std.sys.Fs.read(path)?
+        if !matches_asset(raw,2097240,"5e1106abb8169f64742e1b37ce27a63bfcf1772bd26413bdaa58fd26675418bb") { return 3 }
+        let t = Tensors.open(move raw,[tensor("linear.weight",[128,4096])],80)?
+        let dense = weight(t,"linear.weight",2,2097152)?
+        let fd = std.sys.Fs.open("$root/model.safetensors",.ReadNonBlockNoFollow)?
+        let result: Option<()> = try probe_nine(fd,dense,sample)
+        std.sys.Fs.close(move fd)?
+        if result.is_none() { return 4 }
+        0
+    }
+}

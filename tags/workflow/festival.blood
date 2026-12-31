@@ -1,0 +1,57 @@
+namespace tags_workflow
+
+// Invented R01..R25 from blood-avidity 71e9a10689a0b51f15cf7eb77fc34c70de22c713,
+// avidity/reserve_tests.blood (MIT, Andrew Nanton). Each file is one passage.
+priv fn festival() -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let notes: Vec<str> = [
+        "Foot passengers holding Marram Sound passes board the festival ferry at Pier 3 in Caddow Harbour, with the first sailing leaving at 7:15 each morning.",
+        "Vehicles heavier than 3.5 tonnes may cross to Ossel Island only on the flat barge that runs at high tide on Tuesdays and Wednesdays before the gates open.",
+        "If winds in the Skerry Channel exceed 40 knots, all boat crossings are suspended and ticket holders are sheltered in the Caddow school gymnasium until the harbourmaster clears departures.",
+        "Wristbands are collected from the blue kiosk beside the lighthouse steps, where each attendee must show the booking code and a photo ID.",
+        "Tents may be pitched in Bracken Meadow from noon on Thursday, but the dune strip to the west is closed to campers to protect nesting terns.",
+        "Campervans are limited to 60 reserved bays on the old airstrip, and none of them has an electrical hookup.",
+        "Free drinking water comes from five copper taps along the sheep track, supplied by a desalination unit parked behind the chapel ruins.",
+        "Food stalls and bars accept only the tap-to-pay shell token, which can be topped up at the green hut and refunded within 30 days of the closing night.",
+        "Performers' instruments travel in climate-sealed crates on the 5:40 cargo launch and are signed over to stage managers at the Net Loft.",
+        "Visiting musicians sleep in the converted herring cottages at Gull Row, with keys handed out by the artist liaison, Perrin Vale.",
+        "The Tidal Stage must finish all amplified sound by 11 pm under the island council permit, while the underground Cellar Stage may continue until 3 am.",
+        "Power for both main stages comes from a solar array on the boathouse roof, backed by two generators burning recycled cooking oil.",
+        "The medical tent stands next to the red windsock, and serious casualties are flown to the mainland hospital by helicopter from the cricket pitch.",
+        "Children who become separated from their adults are taken to the yellow yurt behind the merchandise stall, where volunteers wait with them until a guardian arrives.",
+        "Lost belongings are logged at the post office counter during the festival and afterwards sent to the Caddow library, where they are held for six weeks.",
+        "Volunteers earn a free weekend pass and two hot meals a day in exchange for three shifts of five hours each.",
+        "Glass bottles, drones and fire pits are banned across the whole site, and stewards confiscate them at the arrival jetty.",
+        "Wheelchair users can book a ride on the electric buggy that links the jetty, the accessible viewing deck and the adapted toilets.",
+        "Rubbish is sorted into three colours of sack and shipped off the island every Monday on the returning supply barge.",
+        "Mobile reception is patchy, so staff coordinate on handheld radios, with channel 4 reserved for emergencies.",
+        "The overnight shuttle tractor carries tired revellers from the Cellar Stage to Bracken Meadow every twenty minutes between midnight and 3:30 am.",
+        "Dogs are not admitted to Marram Sound apart from registered assistance animals, which receive their own tag at check-in.",
+        "Lockers with phone charging sockets are rented by the day from the lifeboat shed for four pounds.",
+        "Passes can be transferred to another person through the ticket portal until ten days before opening, after which the name on the booking is fixed.",
+        "Merchants must deliver their stock to the Caddow warehouse by the Monday before the festival so it can be inspected and loaded onto pallets.",
+    ]
+    let tmp = std.r#test.TempDir.with_prefix("fibril-festival")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let input = "collection ${tmp.path()}\n"
+    for i in 0..notes.len() {
+        std.sys.write_text(std.path.join(tmp.path(), "$i.md"), notes[i])?
+        input.push("create $i file festival - source-$i\nallow $i $i.md\n")
+    }
+    input.push("search-all What happens to attendees when gales stop the boats from sailing?\nmore\nmore\nmore\nquit\n")
+    let pages = session(input)?.split("Tagged 0 · Passages ")
+    if pages.len() != 4 { return false }
+    let order: Vec<u64> = [13,14,21,5,1,12,15,2,22,23,24,25,4,6,7,8,9,10,11,17,18,19,3]
+    for page_no in 1..4 {
+        let rows = pages[page_no].split("  Passage ")
+        let count: u64 = if page_no == 3 { 23 } else { page_no * 10 }
+        let offset = (page_no - 1) * 10
+        if rows.len() != count - offset + 1 { return false }
+        if rows[0].contains("Equal lexical score beyond cutoff") != (page_no < 3) { return false }
+        for j in offset..count {
+            let score: u64 = if j < 4 { 3 } else if j < 17 { 2 } else { 1 }
+            let prefix = notes[order[j]-1][..24]
+            if !rows[j-offset+1].starts_with("${j+1} · lexical $score · $prefix") { return false }
+        }
+    }
+    pages[3].contains("no more matches")
+}

@@ -1,0 +1,6 @@
+Package {
+    name: "embeddings_workflow"
+    version: "0.1.0"
+    entry: "embeddings_workflow.main"
+    caps: [.Process, .Env, .Stdio]
+}

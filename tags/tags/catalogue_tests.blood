@@ -1,0 +1,161 @@
+namespace tags
+
+test "offline demo keeps unavailable references and excludes homework" {
+    assert demo() == "#0 file [home/kitchen]\n#1 url [home/kitchen]\n#2 draft [home/kitchen]"
+}
+
+test "identity includes owner account and kind and duplicate creates are harmless" {
+    let c = Catalogue {}
+    assert command(mut c, "create 0 draft notes alice doc") == "created #0"
+    assert command(mut c, "create 1 draft notes alice doc") == "existing #0"
+    assert command(mut c, "create 1 draft notes bob doc") == "created #1"
+    assert command(mut c, "create 2 draft other alice doc") == "created #2"
+    assert command(mut c, "create 3 app notes alice doc") == "created #3"
+    assert command(mut c, "create-tag 4 0 work") == "ok"
+    assert command(mut c, "get 1") == "#1 draft notes bob doc []"
+    assert command(mut c, "find work") == "#0 draft [work]"
+}
+
+test "aliases resolve canonical descendants and results are unique in ID order" {
+    let c = Catalogue {}
+    let _ = command(mut c, "create 0 file fs - a")
+    let _ = command(mut c, "create 1 file fs - b")
+    let _ = command(mut c, "create-tag 2 1 home/b")
+    let _ = command(mut c, "create-tag 4 0 home")
+    let _ = command(mut c, "create-tag 6 0 home/a")
+    assert command(mut c, "alias 8 home house") == "ok"
+    assert command(mut c, "assign 9 0 house") == "unchanged"
+    assert command(mut c, "find house") == "#0 file [home, home/a]\n#1 file [home/b]"
+    assert command(mut c, "find Home") == "no matches"
+    assert command(mut c, "remove 9 0 house") == "ok"
+    assert command(mut c, "get 0") == "#0 file fs - a [home/a]"
+    let before = c.clone()
+    assert command(mut c, "alias 10 home/b house") == "error: name collision"
+    assert command(mut c, "alias 10 home/a home") == "error: name collision"
+    assert c == before
+}
+
+test "malformed edits never create orphan tags or advance revisions" {
+    let c = Catalogue {}
+    let _ = command(mut c, "create 0 url web - https://example.invalid")
+    let before = c.clone()
+    for line in ["assign 1 0 /x", "assign 1 0 x/", "assign 1 0 a//b", "assign 1 9 x",
+                 "create 1 bad fs - a", "assign -1 0 x", "find", "find /"] {
+        assert command(mut c, line).starts_with("error:")
+        assert c == before
+    }
+    c.revision = std.u32.MAX
+    assert command(mut c, "assign 4294967295 0 x") == "error: revision exhausted"
+    assert c.tags.is_empty()
+}
+
+// Enumerate histories (including repeated actions), then run each against
+// two independent membership flags and an expected revision counter.
+@derive(Copy)
+priv struct Histories {
+    drop_remove: bool = false
+}
+
+impl verify.Model<str, str> for Histories {
+    fn init(_m: Self, mut out: Vec<str>) { out.push("") }
+    fn actions(_m: Self, s: str, mut out: Vec<str>) {
+        if s.len() < 4 {
+            for action in ["a", "b", "A", "B", "s", "c"] { out.push(action.clone()) }
+        }
+    }
+    fn step(_m: Self, s: str, action: str) -> Option<str> { .Some("$s$action") }
+    fn check(m: Self, s: str, mut broken: Vec<verify.FailureId>) {
+        if !history_matches(s, m.drop_remove) {
+            broken.push(verify.FailureId.invariant("catalogue", .Custom("membership or revision")))
+        }
+    }
+}
+
+// The oracle tracks two booleans, independent of the catalogue's tag IDs.
+// The negative control simulates a command handler losing removal requests.
+priv fn history_matches(path: str, drop_remove: bool) -> bool {
+    let session = Session {}
+    if submit(mut session, "create 0 app tasks - item") != "created #0" { return false }
+    let a = false
+    let b = false
+    let rev: u32 = 1
+    for op in path.chars() {
+        let before = session.catalogue.clone()
+        if op == 's' || op == 'c' {
+            if op == 's' {
+                if submit(mut session, "assign 0 0 stale") != "error: stale revision" { return false }
+            } else {
+                if !submit(mut session, "preview create-tag $rev 0 extra").starts_with("pending:") { return false }
+                let search = Search {}
+                if cancel(mut search, mut session) != "cancelled edit" { return false }
+            }
+            if session.catalogue != before || !session.pending.is_empty() { return false }
+            continue
+        }
+        let first = op == 'a' || op == 'A'
+        let add = op == 'a' || op == 'b'
+        let tag = if first { "alpha" } else { "beta" }
+        let verb = if add && resolve(session.catalogue, tag).is_none() { "create-tag" } else if add { "assign" } else { "remove" }
+        let was = if first { a } else { b }
+        if add || !drop_remove { let _ = submit(mut session, "$verb $rev 0 $tag") }
+        if was != add { rev += if verb == "create-tag" { 2 } else { 1 } } else if session.catalogue != before { return false }
+        if first { a = add } else { b = add }
+        let c = session.catalogue
+        let count: u64 = if a && b { 2 } else if a || b { 1 } else { 0 }
+        if c.revision != rev || c.objects[0].tags.len() != count { return false }
+        if c.journal.replica.entry_count() != rev.to_u64() { return false }
+        if find_objects(c, "alpha").is_empty() == a || find_objects(c, "beta").is_empty() == b { return false }
+    }
+    true
+}
+
+test "verify every four-step assignment history including stale edits and cancellation" {
+    let result = verify.spec<Histories, str, str>(Histories {}).try_explore(.{})
+    result.verdict.assert_proved()
+    assert result.space.is_exhausted()
+    assert result.space.states_len() == 1555
+    assert result.space.generated_edges() == 1554
+}
+
+test "catalogue proof catches a dropped removal and refuses a truncated search" {
+    let mutant = verify.spec<Histories, str, str>(Histories { drop_remove: true })
+    let verdict = mutant.try_explore(.{}).verdict
+    assert verdict is .Violated { .. }
+    if verdict is .Violated { id, .. } {
+        assert id.op == "catalogue"
+        assert id.kind == verify.FailureKind.Custom("membership or revision")
+    }
+    assert !history_matches("aA", true)
+    let normal = verify.spec<Histories, str, str>(Histories {})
+    let cut = normal.try_explore(.{ max_states: .Some(3) })
+    assert cut.verdict is .Bounded { .. }
+    assert !cut.space.is_exhausted()
+}
+
+test "confirmation keeps the selected object and refuses an intervening edit" {
+    let s = Session {}
+    let _ = submit(mut s, "create 0 draft editor alice a")
+    let _ = submit(mut s, "create 1 draft editor alice b")
+    assert submit(mut s, "preview create-tag 2 0 work").starts_with("pending:")
+    assert submit(mut s, "get 1") == "#1 draft editor alice b []"
+    assert submit(mut s, "confirm") == "ok"
+    assert submit(mut s, "find work") == "#0 draft [work]"
+    let _ = submit(mut s, "preview remove 4 0 work")
+    let _ = submit(mut s, "create-tag 4 1 other")
+    let before = s.catalogue.clone()
+    assert submit(mut s, "confirm") == "error: stale revision"
+    assert submit(mut s, "confirm") == "error: no pending edit"
+    assert s.catalogue == before
+}
+
+test "seeded catalogue histories preserve membership" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let actions: Vec<str> = ["a", "b", "A", "B", "s", "c"]
+    let path = ""
+    for _ in 0..12 { path.push(actions[rng.below(actions.len())]) }
+    assert history_matches(path, false)
+}
+
+priv fn submit(mut session: Session, line: str) -> str {
+    session_command(mut session, line) catch { Refusal { reason } => reason }
+}

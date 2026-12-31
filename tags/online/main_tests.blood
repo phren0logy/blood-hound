@@ -1,0 +1,120 @@
+namespace online
+
+priv const URL: str = "https://rank.example/v2/rerank"
+priv const INPUT: str = "where \"now\"?\np2 library desk\np10 bicycle shed\np3 café\n"
+
+test "one online request carries only the query, text and model" {
+    provide { http.Client.Stub(.empty()) } {
+        // Extra fields are normal in these replies.
+        http.ClientStubCtrl.on_post("/v2/rerank", 200, r#"{"id":"x","results":[{"index":2,"relevance_score":0.9},{"index":0,"relevance_score":0.25,"document":{"text":"library desk"}},{"index":1,"relevance_score":0.25}],"meta":{}}"#)
+        // Equal scores follow the ID order the picker checks.
+        assert search(Target { url: URL, model: "m1", key: "secret" }, INPUT)? == "p3 0.9\np10 0.25\np2 0.25\n"
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1 && sent[0].url == URL && sent[0].method == .Post
+        // The picker's own limit is 60 seconds, so it must not be shortened here.
+        assert sent[0].timeout.headers_ms == 60000 && sent[0].timeout.total_ms == 60000 && sent[0].timeout.idle_ms == 60000
+        assert sent[0].headers.get("authorization") == .Some("Bearer secret")
+        assert sent[0].body is .Json { data } && data == r#"{"model":"m1","query":"where \"now\"?","documents":["library desk","bicycle shed","café"]}"#
+    }
+}
+
+test "a missing, repeated, foreign or unreadable online score refuses the whole reply" {
+    for body in [r#"{"results":[{"index":0,"relevance_score":1}]}"#,
+        r#"{"results":[{"index":0,"relevance_score":1},{"index":0,"relevance_score":1},{"index":1,"relevance_score":1}]}"#,
+        r#"{"results":[{"index":0,"relevance_score":1},{"index":1,"relevance_score":1},{"index":3,"relevance_score":1}]}"#,
+        r#"{"results":[{"index":0,"relevance_score":1},{"index":1,"relevance_score":1},{"index":2,"relevance_score":1e999}]}"#,
+        r#"{"data":[]}"#, "busy"] {
+        provide { http.Client.Stub(.empty()) } {
+            http.ClientStubCtrl.on_post("/v2/rerank", 200, body)
+            assert (try search(Target { url: URL, model: "m1" }, INPUT)) is .Err(.Reply)
+        }
+    }
+}
+
+test "a redirect, refusal or server error sends one request and is not retried" {
+    for status in [201u16, 307, 401, 429, 503] {
+        provide { http.Client.Stub(.empty()) } {
+            http.ClientStubCtrl.on_post("/v2/rerank", status, "{}")
+            assert (try search(Target { url: URL, model: "m1" }, INPUT)) == .Err(.Status(status))
+            assert http.ClientStubCtrl.request_count() == 1
+        }
+    }
+}
+
+test "a bad address, model, key or input sends nothing" {
+    provide { http.Client.Stub(.empty()) } {
+        for url in ["http://rank.example/v2/rerank", "https://a@rank.example/v2/rerank", "rank.example"] {
+            assert (try search(Target { url: url.clone(), model: "m1" }, INPUT)) is .Err(.Address)
+        }
+        assert (try search(Target { url: URL, model: "" }, INPUT)) is .Err(.Address)
+        assert (try search(Target { url: URL, model: "m1", key: "a\nb" }, INPUT)) is .Err(.Address)
+        for raw in ["", "q\n", "q\np1 a", "q\np1 \n", "q\np1 a\np1 b\n", "\np1 a\n", "q\r\np1 a\n",
+            "q\np1 a\np2 a\np3 a\np4 a\np5 a\np6 a\np7 a\np8 a\np9 a\n"] {
+            assert (try search(Target { url: URL, model: "m1" }, raw)) is .Err(.Input)
+        }
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+priv const EMBED: str = "https://embed.example/v1/embeddings"
+
+test "plain embeddings travel in one request and rank by direction, not length or order" {
+    provide { http.Client.Stub(.empty()) } {
+        // The query is index 0. p2 points away, p10 is nearest, p3 is between.
+        http.ClientStubCtrl.on_post("/v1/embeddings", 200, r#"{"object":"list","data":[{"index":3,"embedding":[3,4]},{"index":0,"embedding":[2,0]},{"index":2,"embedding":[0.5,0]},{"index":1,"embedding":[-9,0]}],"model":"m1"}"#)
+        let rows = search(Target { format: .Embeddings, url: EMBED, model: "m1", key: "secret" }, INPUT)?
+        assert rows.starts_with("p10 1") && rows.contains("\np3 0.6") && rows.ends_with("\np2 -1.0\n")
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1 && sent[0].headers.get("authorization") == .Some("Bearer secret")
+        assert sent[0].body is .Json { data } && data == r#"{"model":"m1","input":["where \"now\"?","library desk","bicycle shed","café"]}"#
+    }
+}
+
+test "embeddings with roles send the query, then the passages, and read signed bytes" {
+    provide { http.Client.Stub(.empty()) } {
+        // f4A is [127, -128]. gX8 is [-127, 127].
+        let query = r#"{"data":[{"index":0,"embedding":"f4A="}]}"#
+        http.ClientStubCtrl.on_post("/v1/embeddings", 200, query)
+        let to = Target { format: .EmbeddingsRoles, url: EMBED, model: "m1" }
+        assert (try search(to, INPUT)) is .Err(.Reply)
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 2
+        assert sent[0].body is .Json { data } && data == r#"{"model":"m1","input":["where \"now\"?"],"input_type":"query"}"#
+        assert sent[1].body is .Json { data } && data == r#"{"model":"m1","input":["library desk","bicycle shed","café"],"input_type":"document"}"#
+        http.ClientStubCtrl.clear_requests()
+        assert search(to, "q\np1 a\n")?.starts_with("p1 1.0")
+        assert numbers(std.json.Cursor.new(std.bytes.of_str("\"gX8=\"")), true)?[0] < 0.0
+        assert (try numbers(std.json.Cursor.new(std.bytes.of_str("\"gX8=\"")), false)) is .Err(.Reply)
+    }
+}
+
+test "a refused query embedding stops the passages from being sent" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/embeddings", 401, "{}")
+        assert (try search(Target { format: .EmbeddingsRoles, url: EMBED, model: "m1" }, INPUT)) == .Err(.Status(401))
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "Gemini embeddings use its own address, key header, prefixes and reply" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/v1beta/models/g1:batchEmbedContents", 200, r#"{"embeddings":[{"values":[1,0]},{"values":[0,1]}]}"#)
+        let to = Target { format: .Gemini, url: "https://gemini.example/v1beta/models/g1:batchEmbedContents", model: "models/g1", key: "secret" }
+        assert search(to, "find\np1 note\n")? == "p1 0.0\n"
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1 && sent[0].headers.get("x-goog-api-key") == .Some("secret") && !sent[0].headers.contains("authorization")
+        assert sent[0].body is .Json { data } && data == r#"{"requests":[{"model":"models/g1","content":{"parts":[{"text":"task: search result | query: find"}]}},{"model":"models/g1","content":{"parts":[{"text":"title: none | text: note"}]}}]}"#
+    }
+}
+
+test "a missing, repeated, empty, uneven or unusable vector refuses the whole reply" {
+    let good = r#"{"index":0,"embedding":[1,0]}"#
+    for second in ["", good.clone(), r#"{"index":2,"embedding":[1,0]}"#, r#"{"index":1,"embedding":[]}"#, r#"{"index":1,"embedding":[1,0,0]}"#,
+        r#"{"index":1,"embedding":[0,0]}"#, r#"{"index":1,"embedding":[1e999,0]}"#, r#"{"index":1,"embedding":"AAAA"}"#, r#"{"embedding":[1,0]}"#] {
+        provide { http.Client.Stub(.empty()) } {
+            let comma = if second.is_empty() { "" } else { "," }
+            http.ClientStubCtrl.on_post("/v1/embeddings", 200, "{\"data\":[$good$comma$second]}")
+            assert (try search(Target { format: .Embeddings, url: EMBED, model: "m1" }, "q\np1 a\n")) is .Err(.Reply)
+        }
+    }
+}

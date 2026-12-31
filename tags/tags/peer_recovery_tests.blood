@@ -1,0 +1,174 @@
+namespace tags
+
+// Each peer freezes its own create and first assignment before receiving.
+// Reopening must preserve the intervening local edit even when the first
+// publish returned an uncertain outcome. A duplicate must be a full no-op.
+priv fn initial_peer(writer: u64) -> Catalogue {
+    let c = offline(writer)
+    let _ = command(mut c, "create 0 draft marrow profile-$writer key-$writer")
+    let _ = command(mut c, "create-tag 1 0 shared-$writer")
+    let _ = command(mut c, "create-tag 3 0 private-$writer")
+    c
+}
+
+priv fn receive_retry(path: str, batch: circulation.Batch, after: bool, blind: bool) -> bool needs { std.sys.Fs } {
+    let .Some(trial) = open_store(path) else { return false }
+    if deliver(mut trial, batch) != .Some(3) { return false }
+    if after {
+        provide { StopDirectoryFlush } {
+            if publish(path, trial) != .Uncertain { return false }
+        }
+    } else {
+        provide { StopRename } {
+            if publish(path, trial) != .Refused { return false }
+        }
+    }
+    let .Some(local) = open_store(path) else { return false }
+    let revision: u32 = if after { 8 } else { 5 }
+    if local.revision != revision || command(mut local, "create-tag $revision 0 later-$path") != "ok" { return false }
+    if publish(path, local) != .Saved { return false }
+
+    let .Some(latest) = open_store(path) else { return false }
+    let expected: u64 = if after { 0 } else { 3 }
+    if deliver(mut latest, batch) != .Some(expected) { return false }
+    // Negative control simulates replacing the new state with a stale image.
+    if blind { latest = move trial }
+    if publish(path, latest) != .Saved { return false }
+    let .Some(again) = open_store(path) else { return false }
+    deliver(mut again, batch) == .Some(0) && again == latest
+}
+
+priv fn peer_ok(writer: u64, remote: u64, received: bool) -> bool needs { std.sys.Fs } {
+    let .Some(c) = open_store("$writer") else { return false }
+    if !received { return c == initial_peer(writer) }
+    if c.revision != 10 || c.objects.len() != 2 || c.tags.len() != 4 { return false }
+    let raw = encode_store(c)
+    if raw.contains("profile-$remote") || raw.contains("key-$remote") ||
+        raw.contains("private-$remote") || raw.contains("later-$remote") { return false }
+    c.objects[0].id == "$writer:1" && c.objects[1].id == "$remote:1" &&
+        command(mut c, "get 0") == "#0 draft marrow profile-$writer key-$writer [shared-$writer, private-$writer, later-$writer]" &&
+        command(mut c, "get 1") == "#1 draft (unbound) [shared-$remote]"
+}
+
+priv fn exchange_cuts(path: str) -> bool {
+    provide { std.sys.MemFs } {
+        let a = initial_peer(7)
+        let b = initial_peer(8)
+        let .Some(left) = prepare_export(a, ["7:1", "7:2", "7:3"]) else { return false }
+        let .Some(right) = prepare_export(b, ["8:1", "8:2", "8:3"]) else { return false }
+        if publish("7", a) != .Saved || publish("8", b) != .Saved { return false }
+        for event in path.chars() {
+            if event == 'a' || event == 'A' {
+                if !receive_retry("7", right.batch, event == 'A', false) { return false }
+            } else {
+                if !receive_retry("8", left.batch, event == 'B', false) { return false }
+            }
+        }
+        peer_ok(7, 8, path.contains("a") || path.contains("A")) &&
+            peer_ok(8, 7, path.contains("b") || path.contains("B"))
+    }
+}
+
+@derive(Copy)
+priv struct ExchangeCuts {}
+
+impl verify.Model<str, str> for ExchangeCuts {
+    fn init(_m: Self, mut out: Vec<str>) { out.push("") }
+    fn actions(_m: Self, path: str, mut out: Vec<str>) {
+        if !path.contains("a") && !path.contains("A") { out.push("a"); out.push("A") }
+        if !path.contains("b") && !path.contains("B") { out.push("b"); out.push("B") }
+    }
+    fn step(_m: Self, path: str, event: str) -> Option<str> { .Some("$path$event") }
+    fn check(_m: Self, path: str, mut broken: Vec<verify.FailureId>) {
+        if !exchange_cuts(path) {
+            broken.push(verify.FailureId.invariant("selected retry", .Custom("lost edit or private metadata")))
+        }
+    }
+}
+
+test "verify two peer selected recovery across interrupted publication and receiver edits" {
+    let proof = verify.spec<ExchangeCuts, str, str>(ExchangeCuts {}).try_explore(.{})
+    proof.verdict.assert_proved()
+    assert proof.space.is_exhausted()
+    assert proof.space.states_len() == 13
+    assert proof.space.generated_edges() == 12
+}
+
+test "blind retry after uncertain publication loses the receiver edit" {
+    assert exchange_cuts("A")
+    provide { std.sys.MemFs } {
+        let .Some(right) = prepare_export(initial_peer(8), ["8:1", "8:2", "8:3"]) else { assert false; return }
+        assert publish("7", initial_peer(7)) == .Saved
+        assert receive_retry("7", right.batch, true, true)
+        let .Some(lost) = open_store("7") else { assert false; return }
+        assert lost.revision == 8 && find_objects(lost, "later-7").is_empty()
+        assert find_objects(lost, "shared-8") == [1]
+        assert !peer_ok(7, 8, true)
+    }
+}
+
+// Trusted local approval. Rebuild from the sender's current journal, never
+// from an old mask or the destination's private history.
+@derive(std.Json, Eq)
+priv struct Approval {
+    sender: u64
+    destination: u64
+    ids: Vec<str> = []
+    digests: Vec<str> = []
+}
+
+priv fn reviewed(sender: Catalogue, destination: u64, frozen: Export) -> Approval {
+    let a = Approval { sender: sender.journal.replica.writer_id(), destination }
+    for op in frozen.review {
+        a.ids.push(op.id.clone())
+        a.digests.push(std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(std.json.encode(op)))))
+    }
+    a
+}
+
+priv fn rebuild(sender: Catalogue, destination: u64, a: Approval) -> Option<circulation.Batch> {
+    if a.sender == destination || a.ids.is_empty() { return .None }
+    let .Some(frozen) = prepare_export(sender, a.ids) else { return .None }
+    if reviewed(sender, destination, frozen) != a { return .None }
+    .Some(frozen.batch.clone())
+}
+
+test "lost reply rebuilds only approved metadata after both peers edit and reopen" {
+    provide { std.sys.MemFs } {
+        let left = initial_peer(7)
+        let right = initial_peer(8)
+        let .Some(frozen) = prepare_export(left, ["7:1", "7:2", "7:3"]) else { assert false; return }
+        let raw = std.json.encode(reviewed(left, 8, frozen))
+        assert !raw.contains("shared-7") && !raw.contains("private-7") && !raw.contains("profile-7")
+        std.sys.write_text("approval", raw)?
+        assert deliver(mut right, frozen.batch) == .Some(3)
+        assert command(mut right, "create-tag 8 0 later-8") == "ok"
+        assert command(mut left, "create-tag 5 0 hidden") == "ok"
+        assert publish("sender", left) == .Saved && publish("receiver", right) == .Saved
+        let .Some(s) = open_store("sender") else { assert false; return }
+        let .Some(r) = open_store("receiver") else { assert false; return }
+        let a = std.json.decode<Approval>(std.sys.Fs.read_text("approval")?)?
+        let .Some(retry) = rebuild(s, 8, a) else { assert false; return }
+        assert deliver(mut r, retry) == .Some(0) && r == right
+        // Replay the very same approval after rollback, without filtering
+        // against what the previously reopened destination had received.
+        let missing = initial_peer(8)
+        assert deliver(mut missing, retry) == .Some(3)
+        assert command(mut missing, "get 1") == "#1 draft (unbound) [shared-7]"
+        assert !encode_store(missing).contains("hidden") && !encode_store(missing).contains("private-7")
+        assert rebuild(s, 9, a).is_none()
+        assert rebuild(offline(7), 8, a).is_none()
+        let changed = a.clone()
+        changed.sender = 9
+        assert rebuild(s, 8, changed).is_none()
+        changed = a.clone()
+        changed.ids = ["7:1", "7:2", "7:4"]
+        assert rebuild(s, 8, changed).is_none()
+        changed.ids = ["7:2", "7:1", "7:3"]
+        assert rebuild(s, 8, changed).is_none()
+        changed = a.clone()
+        changed.digests[1] = "changed"
+        assert rebuild(s, 8, changed).is_none()
+        assert open_store("receiver") == .Some(right)
+    }
+}

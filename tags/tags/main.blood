@@ -1,0 +1,215 @@
+namespace tags
+
+// Match an exact tag or one of its descendants at a path boundary.
+priv fn matches(tag: str, query: str) -> bool {
+    !query.is_empty() && (tag == query || tag.starts_with("$query/"))
+}
+
+test "parent tags include descendants at a slash boundary" {
+    assert matches("home", "home")
+    assert matches("home/kitchen/quotes", "home")
+    assert !matches("homework", "home")
+    assert !matches("home", "home/kitchen")
+    assert !matches("home", "")
+}
+
+priv const HELP: str = "create REV file|url|draft|app NAMESPACE ACCOUNT KEY\ncreate-tag REV ID TAG | assign REV ID TAG | remove REV ID TAG | alias REV TAG ALIAS\nrename REV TAG NAME | merge REV TAG SURVIVOR\nget ID | find PATH | demo | kitchen | rerank-demo | help | quit\npreview EDIT | confirm | cancel\ncollection ABSOLUTE_DIR | allow ID RELATIVE.md | revoke [ID]\nsearch TAG QUERY | search-all QUERY | start TAG QUERY | start-all QUERY | finish GENERATION | abort | more | show NUMBER\nexit status 0: every command accepted; 5: at least one refused, though other edits may be saved"
+
+priv fn catalogue_command(mut c: Catalogue, line: str) -> str fails { Refusal } {
+    let args = line.trim().split(" ").filter { word => !word.is_empty() }
+    if args.is_empty() { return HELP }
+    if args[0] == "help" { return HELP }
+    if args[0] == "get" {
+        if args.len() != 2 { fail Refusal { reason: "error: expected object ID" } }
+        let .Some(i) = object_id(c, args[1]) else { fail Refusal { reason: "error: unknown object" } }
+        return describe(c, i, true)
+    }
+    if args[0] == "find" {
+        if args.len() != 2 || !valid(args[1]) { fail Refusal { reason: "error: invalid query" } }
+        let rows: Vec<str> = []
+        for i in find_objects(c, args[1]) { rows.push(describe(c, i)) }
+        if rows.is_empty() { return "no matches" }
+        return std.text.join(rows, "\n")
+    }
+    edit(mut c, args)?
+}
+
+// Edit text for fixtures and demos, which show a refusal like any other reply.
+priv fn command(mut c: Catalogue, line: str) -> str {
+    catalogue_command(mut c, line) catch { Refusal { reason } => reason }
+}
+
+priv fn example_catalogue() -> Catalogue {
+    let c = Catalogue {}
+    for line in [
+        "create 0 file local - unavailable-contractor.pdf",
+        "create 1 url web - https://supplier.invalid",
+        "create 2 draft editor alice saved-draft",
+        "create 3 app tasks alice exercise",
+        "create-tag 4 0 home/kitchen",
+        "assign 6 1 home/kitchen",
+        "assign 7 2 home/kitchen",
+        "create-tag 8 3 homework",
+    ] {
+        let _ = command(mut c, line)
+    }
+    c
+}
+
+priv fn demo() -> str {
+    let c = example_catalogue()
+    command(mut c, "find home")
+}
+
+// The command did nothing the user asked for. The reason is the whole reply.
+priv struct Refusal { reason: str }
+
+@derive(Copy)
+pub struct StoreFailure {}
+
+priv fn save(path: str, c: Catalogue) needs { std.sys.Stdio, std.sys.Fs } fails { StoreFailure } {
+    match publish(path, c) {
+        .Saved => return,
+        .Refused => std.sys.Stdio.eprintln("save failed before replacement; reopen the catalogue"),
+        .Uncertain => std.sys.Stdio.eprintln("directory flush failed; reopen and check the revision before retrying"),
+    }
+    fail StoreFailure {}
+}
+
+// Keep the lock out of stdin waits, stdout writes and source reads.
+priv fn dispatch(mut search: Search, mut session: Session, line: str, path: str) -> str needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, StoreFailure, Refusal } {
+    if path.is_empty() || line == "cancel" || line == "abort" || line == "revoke" || line.starts_with("revoke ") {
+        return search_command(mut search, mut session, line)?
+    }
+    let verb = line.split(" ")[0]
+    let writes: Vec<str> = ["create", "create-tag", "assign", "remove", "alias", "rename", "merge", "confirm"]
+    if !writes.contains(verb) {
+        let .Some(latest) = open_store(path) else { fail StoreFailure {} }
+        session.catalogue = move latest
+        return search_command(mut search, mut session, line)?
+    }
+    let .Some(lock) = std.sys.Fs.try_lock_path(path)? else { fail Refusal { reason: "catalogue busy" } }
+    defer std.sys.Fs.Lock.release(move lock)
+    let .Some(latest) = open_store(path) else { fail StoreFailure {} }
+    session.catalogue = move latest
+    let before = session.catalogue.revision
+    let result = session_command(mut session, line)?
+    if session.catalogue.revision != before { save(path, session.catalogue)? }
+    result
+}
+
+priv fn respond(mut search: Search, mut session: Session, bytes: std.bytes.Bytes, path: str) -> bool needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, StoreFailure } {
+    let line = bytes.to_str() ?? {
+        revoke(mut search)
+        session.refused = true
+        std.sys.Stdio.write_out("error: invalid UTF-8 · collection revoked\n")?
+        return true
+    }
+    if line.trim() == "quit" { return false }
+    let result = dispatch(mut search, mut session, line.trim(), path) catch {
+        Refusal { reason } => { session.refused = true; reason },
+        _ => ?,
+    }
+    std.sys.Stdio.write_out("$result\nrev ${session.catalogue.revision}\n")?
+    true
+}
+
+// A script reads this instead of the reply text. Recovery cannot clear it.
+priv fn outcome(session: Session) -> u8 { if session.refused { 5 } else { 0 } }
+
+priv fn interact(move c: Catalogue, path: str) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, StoreFailure } {
+    let search = Search {}
+    let session = Session { catalogue: move c }
+    let chunk = std.bytes.Bytes.new()
+    let line = std.bytes.Bytes.new()
+    let mode = if path.is_empty() { "in-memory session" } else { "local catalogue" }
+    std.sys.Stdio.write_out("Hound tags · $mode · $ENGINE\n$HELP\nrev ${session.catalogue.revision}\n")?
+    loop {
+        chunk.clear()
+        if std.sys.Stdio.read_in(mut chunk)? == 0 { break }
+        for b in chunk.view_of() {
+            if b == 10 {
+                if !respond(mut search, mut session, line, path)? { return outcome(session) }
+                line.clear()
+            } else { line.push_byte(b) }
+        }
+    }
+    if !line.is_empty() { let _ = respond(mut search, mut session, line, path)? }
+    outcome(session)
+}
+
+pub fn run_cli() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Env }
+    fails { std.os.Errno, std.sys.IoError, StoreFailure } {
+    let args = std.os.args()
+    if args.len() > 0 && args[0] == "--api" {
+        // An unreadable or oversized request is an empty one, which is invalid.
+        let input: Option<std.bytes.Bytes> = if args.len() == 2 { try std.sys.Stdio.read_all_bytes(MAX_REQUEST) } else { .None }
+        let raw = if input is .Some(bytes) { bytes.to_str() ?? "" } else { "" }
+        let reply = if args.len() == 2 { editor_call(args[1], raw) } else { Reply { code: "invalid_request" } }
+        std.sys.Stdio.write_out("${std.json.encode(reply)}\n")?
+        return if reply.code == "ok" { 0 } else { 1 }
+    }
+    if args.is_empty() {
+        return interact(offline(std.rand.below(18446744073709551615)?), "")?
+    }
+    let carried = match args[0] {
+        "--share" => args.len() > 2,
+        "--send" => args.len() > 4,
+        "--receive" => args.len() == 2,
+        "--accept" => args.len() == 3,
+        _ => false,
+    }
+    if carried && directory(args[1]) { return carry(args)? }
+    if args.len() != 2 || (args[0] != "--init" && args[0] != "--store") || !directory(args[1]) {
+        std.sys.Stdio.eprintln("usage: tags [--init DIR | --store DIR | --api DIR | --share DIR TAG... | --send DIR CODE NEW_FILE TAG... | --receive DIR | --accept DIR CODE] (existing absolute directory without symbolic links)")
+        return 2
+    }
+    let path = std.path.join(args[1], "catalogue.fibril")
+    if args[0] == "--init" {
+        match create_store(args[1]) {
+            .Created => return 0,
+            .Busy => return 3,
+            .Exists => { std.sys.Stdio.eprintln("catalogue already exists"); return 4 },
+            .Refused => std.sys.Stdio.eprintln("the catalogue was not created"),
+            .Uncertain => std.sys.Stdio.eprintln("directory flush failed; reopen the catalogue before retrying"),
+        }
+        fail StoreFailure {}
+    }
+    let .Some(c) = open_store(path) else {
+        std.sys.Stdio.eprintln("missing, unreadable or invalid catalogue; no changes made")
+        return 4
+    }
+    interact(move c, path)?
+}
+
+priv struct Session {
+    catalogue: Catalogue = Catalogue {}
+    pending: Vec<str> = []
+    refused: bool = false
+}
+
+priv fn session_command(mut session: Session, line: str) -> str fails { Refusal } {
+    if line == "demo" { return demo() }
+    if line == "exchange" { return exchange_demo() }
+    if line == "history" {
+        let lines = session.catalogue.journal.replica.lines(DOCUMENT)
+        if lines.is_empty() { return "no operations" }
+        return std.text.join(lines, "\n")
+    }
+    if line == "confirm" {
+        if session.pending.is_empty() { fail Refusal { reason: "error: no pending edit" } }
+        let frozen = std.mem.take(mut session.pending)
+        return edit(mut session.catalogue, frozen)?
+    }
+    if line.starts_with("preview ") {
+        if !session.pending.is_empty() { fail Refusal { reason: "error: confirm or cancel pending edit" } }
+        let args = line[8..].trim().split(" ").filter { word => !word.is_empty() }
+        let trial = session.catalogue.clone()
+        let result = edit(mut trial, args)?
+        if trial.revision == session.catalogue.revision { return result }
+        let summary = "pending: ${std.text.join(args, " ")} -> $result"
+        session.pending = move args
+        return summary
+    }
+    catalogue_command(mut session.catalogue, line)?
+}

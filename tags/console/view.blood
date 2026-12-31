@@ -1,0 +1,190 @@
+namespace console
+
+priv fn color(rgb: u32) -> ui.tokens.PackedColor { ui.tokens.PackedColor.hex(rgb) }
+
+// `part` hundredths of `b` over `a`.
+priv fn mix(a: u32, b: u32, part: u32) -> u32 {
+    let out = 0u32
+    for shift in [16u32, 8, 0] {
+        out = out | (((a >> shift & 255) * (100 - part) + (b >> shift & 255) * part) / 100) << shift
+    }
+    out
+}
+
+@derive(Copy)
+priv struct Pens { mode: picker.Layout, paper: ui.tokens.PackedColor, ink: ui.tokens.PackedColor, quiet: ui.tokens.PackedColor, mark: ui.tokens.PackedColor, field: ui.tokens.PackedColor, bar: ui.tokens.PackedColor, picked: ui.tokens.PackedColor }
+
+priv fn pens(p: picker.State) -> Pens {
+    let c = p.look.palette
+    let mode = picker.layout(p)
+    let press = mode == .Press
+    Pens {
+        mode, paper: color(c.bg), ink: color(c.ink), quiet: color(mix(c.bg, c.ink, 70)), mark: color(c.accent),
+        field: color(mix(c.bg, c.ink, 10)),
+        // Press reverses the selected row.
+        bar: color(if press { c.ink } else { c.selection }), picked: color(if press { c.bg } else { c.ink }),
+    }
+}
+
+priv fn draw(p: picker.State, mut s: Screen, mut v: tui.View<picker.Act>) {
+    let c = pens(p)
+    let pad = if s.cols >= 60 { 2u8 } else { 1u8 }
+    v.col(tui.Box { width: .Fill, height: .Fill, background: c.paper, padding: tui.Insets.xy(pad, 1), clip: true }) { mut v =>
+        if !fits(s) {
+            v.text("Make this terminal at least 40 × 18", tui.TextOptions { foreground: c.mark, wrap: true })
+            v.text("Esc  Close", tui.TextOptions { foreground: c.quiet })
+            return
+        }
+        let heading = if p.source is .Some(src) { "Add a tag to saved draft #${src.handle}" } else if p.job is .Some(job) { if job is .Carry { "Carry a tag to another device" } else { "Review a tag file" } } else { "Find tagged items and passages" }
+        v.row(tui.Box { gap: 2 }) { mut v =>
+            v.text(picker.layout_name(c.mode), tui.TextOptions { foreground: c.mark, bold: true })
+            v.text(heading, tui.TextOptions { foreground: c.ink, bold: true, underline: c.mode == .Press })
+        }
+        let hint = if p.source.is_some() { "Tag name or alias" } else { "#tag, words, or #tag words" }
+        let room = s.cols - pad.to_u16() * 2
+        s.field.sync_scroll(room - 2, 1)
+        if p.job.is_none() { tui.text_input(mut v, "query", mut s.field, hint, tui.TextInputOptions { foreground: c.ink, background: c.field, placeholder_color: c.quiet, padding: tui.Insets.x(1) }) }
+        if p.source is .Some(src) { draw_choices(p, src, c, mut v) } else { draw_search(p, mut s, c, room, mut v) }
+        v.spacer(.Fill, .Fill)
+        let look = if p.look.unsaved { "Layout not saved  ·  Ctrl+L Layout" } else { "Ctrl+L Layout  ·  F2 Use for all" }
+        v.text(look, tui.TextOptions { foreground: c.quiet })
+    }
+}
+
+// The marker says which row the action key would use, in every layout: ○ is
+// only suggested and ● is selected. Sonar adds each other row's distance.
+priv fn draw_row(p: picker.State, j: u64, marker: str, id: str, label: str, c: Pens, mut v: tui.View<picker.Act>) {
+    let here = j == p.cursor
+    let mark = if here { marker } else if c.mode != .Sonar { "" } else if j < p.cursor { "-${p.cursor - j}" } else { "+${j - p.cursor}" }
+    let ink = if here { c.picked } else { c.ink }
+    let side = if here { c.picked } else { c.quiet }
+    v.row(tui.Box { width: .Fill, height: tui.Sizing.fixed(1), background: if here { c.bar } else { c.paper }, padding: tui.Insets.x(1), clip: true }) { mut v =>
+        v.text(mark, tui.TextOptions { foreground: side, width: tui.Sizing.fixed(5) })
+        if !id.is_empty() { v.text(id, tui.TextOptions { foreground: side, width: tui.Sizing.fixed(7) }) }
+        // Long names may differ only at the end, so shorten the middle.
+        v.text_untrusted(label, tui.TextOptions { foreground: ink, bold: here, width: .Fill, cut: .Middle })
+    }
+}
+
+// Nothing is listed. Say why, and what to do next.
+priv fn draw_notice(title: str, help: str, keys: str, c: Pens, mut v: tui.View<picker.Act>) {
+    v.text(title, tui.TextOptions { foreground: c.mark, bold: true, wrap: true, width: .Fill })
+    if !help.is_empty() { v.text(help, tui.TextOptions { foreground: c.ink, wrap: true, width: .Fill }) }
+    v.spacer(.Fill, tui.Sizing.fixed(1))
+    v.text(keys, tui.TextOptions { foreground: c.quiet, wrap: true, width: .Fill })
+}
+
+priv fn draw_choices(p: picker.State, source: tags.Selection, c: Pens, mut v: tui.View<picker.Act>) {
+    let count = p.matches.len()
+    let armed = p.selection == .Selected
+    if picker.notice(p) is .Some((title, help)) { draw_notice(title, help, "Esc Cancel", c, mut v); return }
+    let status = if !armed { "${p.cursor + 1} of $count · check name, then ↓ to select" }
+        else { "Ctrl+S  Attach ${tags.tag_label(source.choices[p.matches[p.cursor]].name)}" }
+    // The status shows the whole name even when its row is shortened.
+    v.text_untrusted(status, tui.TextOptions { foreground: c.mark, bold: true, wrap: true, width: .Fill })
+    v.spacer(.Fill, tui.Sizing.fixed(1))
+    let start = p.cursor / picker.PAGE * picker.PAGE
+    for j in start..start+picker.PAGE {
+        if j < count { draw_row(p, j, if armed { "●" } else { "○" }, "", picker.choice_label(p, source, j), c, mut v) }
+    }
+    v.spacer(.Fill, tui.Sizing.fixed(1))
+    v.text(if armed { "↑ ↓ Move  ·  PgUp/PgDn Jump  ·  Esc Cancel" } else { "↓ Select  ·  PgUp/PgDn Jump  ·  Esc Cancel" }, tui.TextOptions { foreground: c.quiet, wrap: true, width: .Fill })
+}
+
+priv fn draw_search(p: picker.State, mut s: Screen, c: Pens, room: u16, mut v: tui.View<picker.Act>) {
+    let quiet = tui.TextOptions { foreground: c.quiet, wrap: true, width: .Fill }
+    let mark = tui.TextOptions { foreground: c.mark, bold: true, wrap: true, width: .Fill }
+    if p.file.is_none() && (!p.worker.is_empty() || p.service.is_some()) {
+        let name = match p.method { .Local => "Local", .Online => "Online", .Hybrid => "Local + online" }
+        if p.running { v.text("$name search…  Esc Cancel", mark); return }
+        let title = if p.method == .Local { "Local model" } else { name }
+        let more = if !p.worker.is_empty() && p.service.is_some() { "  ·  Ctrl+T Change" } else { "" }
+        v.text("Ctrl+G $title: #tag words, up to 8 passages$more", quiet)
+        if p.method != .Local && p.service is .Some(service) {
+            v.text_untrusted("Sends those words and passages to ${service.host}", mark)
+        }
+    }
+    let .Some(r) = p.results else {
+        v.text("Enter Search  ·  ${if p.notes { "Ctrl+R Close notes  ·  " } else { "" }}Esc ${picker.escape(p)}", quiet)
+        return
+    }
+    if picker.notice(p) is .Some((title, help)) {
+        draw_notice(title, help, "Enter ${if p.job.is_some() { "Review" } else { "Search" }}${if picker.receivable(p) { "  ·  Ctrl+O Tag files" } else { "" }}  ·  Esc ${picker.escape(p)}", c, mut v)
+        return
+    }
+    let side = mapped(p, s)
+    if p.preview is .Some(text) {
+        let half = wide(s) && c.mode == .Relay
+        // Press keeps lines short enough to read.
+        let width = if half { room - room / 2 - 3 } else if side { room - 37 } else if c.mode == .Press && room > 72 { 72 } else { room }
+        let last = lines(text, width.to_u64()) - 1
+        if s.line > last { s.line = last }
+        v.text(if p.file is .Some(f) { "Ctrl+G ${picker.approval(f)}  ·  ↑ ↓ Scroll  ·  Esc ${picker.escape(p)}" } else { "↑ ↓ Scroll  ·  Esc Back to results" }, mark)
+        v.spacer(.Fill, tui.Sizing.fixed(1))
+        v.row(tui.Box { width: .Fill, height: .Fill, gap: 3, clip: true }) { mut v =>
+            // Relay keeps the list beside the passage. It moves only after Esc.
+            if half {
+                v.col(tui.Box { width: tui.Sizing.fixed(room / 2) }) { mut v => draw_results(p, r, c, room / 2, mut v) }
+            }
+            v.scroll("passage", tui.Scroll { width: tui.Sizing.fixed(width), height: .Fill, offset_y: s.line }) { mut v =>
+                v.text_untrusted(text, tui.TextOptions { foreground: c.ink, wrap: true, width: .Fill })
+            }
+            if side { draw_map(p, c, mut v) }
+        }
+        return
+    }
+    v.text(r.status, mark)
+    v.spacer(.Fill, tui.Sizing.fixed(1))
+    v.row(tui.Box { width: .Fill, gap: 3 }) { mut v =>
+        v.col(tui.Box { width: .Fill }) { mut v => draw_results(p, r, c, if side { room - 37 } else { room }, mut v) }
+        if side { draw_map(p, c, mut v) }
+    }
+    v.spacer(.Fill, tui.Sizing.fixed(1))
+    let rank = if p.cursor < r.passages { "  ·  ${r.rows[p.cursor].rank}" } else { "" }
+    v.text("${p.cursor + 1} / ${r.rows.len()}$rank  ·  ↑ ↓ Move  ·  PgUp/PgDn Jump${if p.job.is_some() { "  ·  Enter Review" } else if picker.carriable(p).is_some() { "  ·  Ctrl+S Carry tag" } else { "" }}${if picker.receivable(p) { "  ·  Ctrl+O Tag files" } else { "" }}  ·  Esc ${picker.escape(p)}", quiet)
+}
+
+priv fn lines(text: str, width: u64) -> u32 {
+    let at: u64 = 0
+    let count: u32 = 0
+    while at < text.len() {
+        let next = ui.tokens.wrap_break(text, at, text.len(), width).next
+        if next <= at { break }
+        at = next
+        count += 1
+    }
+    if count == 0 { 1 } else { count }
+}
+
+priv fn draw_results(p: picker.State, r: tags.Results, c: Pens, width: u16, mut v: tui.View<picker.Act>) {
+    let start = p.cursor / picker.PAGE * picker.PAGE
+    let page = r.rows[start..std.num.min(start + picker.PAGE, r.rows.len())]
+    // draw_row gives its label what the padding, mark and number leave.
+    let labels = row_labels(page, width.to_u64() - 14, v.width_method)
+    for i in 0..page.len() { draw_row(p, start + i, "●", picker.row_id(page[i]), labels[i], c, mut v) }
+}
+
+// What the empty map says about the list next to it.
+priv fn beside(p: picker.State) -> str {
+    if p.listing { return "From your other device" }
+    if p.file.is_some() { return "Only this tag is carried" }
+    if p.job.is_none() { return "No further tags from here" }
+    if p.results is .Some(r) && !r.rows.is_empty() { "Choose one tag to carry" } else { "" }
+}
+
+// Where the highlighted row leads. Only names already in the catalogue appear.
+priv fn draw_map(p: picker.State, c: Pens, mut v: tui.View<picker.Act>) {
+    let names = picker.links(p)
+    let count = names.len()
+    v.col(tui.Box { width: tui.Sizing.fixed(34), background: c.field, padding: tui.Insets.xy(1, 0), clip: true }) { mut v =>
+        if count == 0 { v.text(beside(p), tui.TextOptions { foreground: c.quiet }); return }
+        for i in 0..count {
+            v.row(tui.Box { gap: 1 }) { mut v =>
+                v.text(if i + 1 == count { "└─" } else { "├─" }, tui.TextOptions { foreground: c.mark })
+                v.text("${i + 1}", tui.TextOptions { foreground: c.mark, bold: true })
+                v.text_untrusted("#${tags.tag_label(names[i])}", tui.TextOptions { foreground: c.ink, width: .Fill, cut: .Middle })
+            }
+        }
+        v.text(if count == 1 { "Alt+1 Open tag" } else { "Alt+1–$count Open tag" }, tui.TextOptions { foreground: c.quiet })
+    }
+}

@@ -1,0 +1,142 @@
+namespace fibril
+
+@derive(Copy)
+priv enum DeliveryError { Incomplete, InvalidQuestion }
+
+// Caller observations for answerable requests only. A lab rank alone cannot
+// establish delivery. A refusal has no ranking and cannot carry a hit.
+@derive(Copy)
+priv enum Delivery { TopFive, Miss, Refused, Failed }
+
+priv fn delivery_report(expected: [str], outcomes: [(str, Delivery)]) -> str fails { DeliveryError } {
+    if expected.len() != outcomes.len() { fail .Incomplete }
+    let pending: Set<str> = Set.new()
+    for id in expected {
+        if id.is_empty() || !pending.insert(id.clone()) { fail .InvalidQuestion }
+    }
+    let hits: u64 = 0
+    let refused: u64 = 0
+    let failed: u64 = 0
+    for entry in outcomes {
+        let (id, outcome) = entry
+        if !pending.remove(id) { fail .InvalidQuestion }
+        match outcome {
+            .TopFive => { hits += 1 },
+            .Miss => {},
+            .Refused => { refused += 1 },
+            .Failed => { failed += 1 }
+        }
+    }
+    let total = expected.len()
+    let accepted = total - refused
+    let all = if total == 0 { "undefined" } else { "$hits/$total" }
+    let eligible = if accepted == 0 { "undefined" } else { "$hits/$accepted" }
+    "delivered_five all=$all accepted=$eligible refused=$refused failed=$failed\n"
+}
+
+test "refused requests cannot disappear from delivered recall or receive fallback credit" {
+    // Fibril's 4096-byte fixture delivers one row. One extra byte refuses
+    // the model request even though a separate word lookup can still hit.
+    let ids = ["exact", "extra"]
+    let events: Vec<(str, Delivery)> = [("extra", .Refused), ("exact", .TopFive)]
+    let report = "delivered_five all=1/2 accepted=1/1 refused=1 failed=0\n"
+    assert delivery_report(ids, events)? == report
+    assert (try delivery_report(ids, events[1..])) is .Err(.Incomplete)
+    assert (try delivery_report(ids, [("extra", .Refused), ("extra", .TopFive)])) is .Err(.InvalidQuestion)
+    assert (try delivery_report(ids, [("control", .TopFive), ("exact", .TopFive)])) is .Err(.InvalidQuestion)
+    assert (try delivery_report(["exact", "exact"], events)) is .Err(.InvalidQuestion)
+    assert delivery_report(ids, events)? == report
+}
+
+test "accepted misses and absent denominators remain distinct" {
+    assert delivery_report(["a", "b"], [("a", .Miss), ("b", .Refused)])? ==
+        "delivered_five all=0/2 accepted=0/1 refused=1 failed=0\n"
+    assert delivery_report(["a"], [("a", .Refused)])? ==
+        "delivered_five all=0/1 accepted=undefined refused=1 failed=0\n"
+    assert delivery_report([], [])? == "delivered_five all=undefined accepted=undefined refused=0 failed=0\n"
+}
+
+test "picker delivery counts only the preview belonging to the accepted job" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/db")?
+        assert publish("/db/catalogue.fibril", notes_catalogue()) == .Saved
+        let ids = ["exact", "extra", "invalid", "stale", "revoked", "edited"]
+        let events: Vec<(str, Delivery)> = []
+        let body = "desk ${std.text.repeat("x", 4081)}"
+        let query = "#home café"
+        let grants = ["/db", "1", "b.md"]
+        std.sys.write_text("/db/b.md", body)?
+        let .Some(b) = browser("/db", grants) else { assert false; return }
+        let job = prepare(mut b, query)?
+        assert job.input == "café\np1 $body\n" && job.input.len() == 4096
+        recheck(mut b, job)?
+        let page = finish_job(mut b, move job, .Local, ["p1 1.25\n"])?
+        assert page.passages == 1 && read_passage(mut b, 1) == .Some("b.md · (unheaded) [0..4086] $body")
+        events.push(("exact", .TopFive))
+
+        assert (try prepare(mut b, "#home caféx")) is .Err(.Unsupported)
+        assert read_passage(mut b, 1).is_none()
+        events.push(("extra", .Refused))
+        let invalid = prepare(mut b, query)?
+        assert (try finish_job(mut b, move invalid, .Local, ["p2 1\n"])) is .Err(.InvalidReply)
+        assert read_passage(mut b, 1).is_none()
+        events.push(("invalid", .Failed))
+
+        std.sys.write_text("/db/b.md", "desk drawer\n\nblue shelf")?
+        let .Some(next) = browser("/db", grants) else { assert false; return }
+        let reply = "p1 2\np2 1\n"
+        let stale = prepare(mut next, query)?
+        assert lookup(mut next, "blue").passages == 1
+        assert (try finish_job(mut next, move stale, .Local, [reply.clone()])) is .Err(.Superseded)
+        assert read_passage(mut next, 1) == .Some("b.md · (unheaded) [13..23] blue shelf")
+        events.push(("stale", .Failed))
+        let revoked = prepare(mut next, query)?
+        revoke_notes(mut next)
+        assert (try recheck(mut next, revoked)) is .Err(.Superseded)
+        assert (try finish_job(mut next, move revoked, .Local, [reply.clone()])) is .Err(.Superseded)
+        assert read_passage(mut next, 1).is_none()
+        events.push(("revoked", .Failed))
+
+        let .Some(last) = browser("/db", grants) else { assert false; return }
+        let edited = prepare(mut last, query)?
+        std.sys.write_text("/db/b.md", "replacement")?
+        assert (try finish_job(mut last, move edited, .Local, [reply.clone()])) is .Err(.Changed)
+        assert read_passage(mut last, 1).is_none()
+        assert std.sys.Fs.read_text("/db/b.md")? == "replacement"
+        events.push(("edited", .Failed))
+        assert delivery_report(ids, events)? == "delivered_five all=1/6 accepted=1/5 refused=1 failed=4\n"
+    }
+}
+
+test "picker delivery distinguishes fifth from sixth on a tied first page" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/db")?
+        assert publish("/db/catalogue.fibril", notes_catalogue()) == .Saved
+        std.sys.write_text("/db/b.md", "a\n\nb\n\nc\n\nd\n\ncafé\n\ncafé\n\ng\n\nh")?
+        let .Some(b) = browser("/db", ["/db", "1", "b.md"]) else { assert false; return }
+        let events: Vec<(str, Delivery)> = []
+        // Identical text at different UTF-8 byte ranges must retain its identity.
+        let cases: Vec<(str, str, u64)> = [
+            ("first", "b.md · (unheaded) [12..17] café", 5),
+            ("second", "b.md · (unheaded) [19..24] café", 6)
+        ]
+        for example in cases {
+            let (id, target, expected) = example
+            let job = prepare(mut b, "#home letter")?
+            assert job.input == "letter\np1 a\np2 b\np3 c\np4 d\np5 café\np6 café\np7 g\np8 h\n"
+            let page = finish_job(mut b, move job, .Local, ["p1 3\np2 3\np3 2\np4 2\np5 1\np6 1\np7 0\np8 -1\n"])?
+            assert page.passages == 8
+            let found = false
+            for rank in 1..=6 {
+                let .Some(preview) = read_passage(mut b, rank) else { assert false; return }
+                if preview == target {
+                    assert !found && rank == expected
+                    found = true
+                    events.push((id.clone(), if rank <= 5 { .TopFive } else { .Miss }))
+                }
+            }
+            assert found
+        }
+        assert delivery_report(["first", "second"], events)? == "delivered_five all=1/2 accepted=1/2 refused=0 failed=0\n"
+    }
+}

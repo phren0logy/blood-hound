@@ -1,0 +1,228 @@
+namespace joint
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn score(q: embeddings.Embedding, d: embeddings.Embedding) -> f64 fails { ranking.VectorError } {
+    ranking.maxsim(borrowed(q), borrowed(d))?
+}
+
+test "checked local embeddings score in ranking and reject a different space" {
+    let q = input(.Query, [1, 3], [1.0, 0.0, 0.0, 1.0], "axes-v1", 2, "toy-1")?
+    let both = input(.Document, [2, 5], [1.0, 0.0, 0.0, 1.0], "axes-v1", 2, "toy-1")?
+    let x = input(.Document, [2], [1.0, 0.0], "axes-v1", 2, "toy-1")?
+    let negative = input(.Document, [2], [-1.0, 0.0], "axes-v1", 2, "toy-1")?
+    let other = input(.Document, [2], [1.0, 0.0], "axes-v2", 2, "toy-1")?
+    assert score(q, both)? == 2.0
+    assert score(q, x)? == 1.0
+    assert score(q, negative)? == -1.0
+    assert (try score(q, other)) is .Err(.IncompatibleSpace)
+}
+
+test "signed row maxima distinguish query direction and preserve negative ties" {
+    let q = input(.Query, [0, 2, 5], [
+        0.5, 0.5, 0.5, 0.5,
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, -1.0
+    ], "invented-4d-a", 4, "rq-1")?
+    let rows: Vec<f32> = [
+        0.5, -0.5, -0.5, 0.5,
+        -0.5, 0.5, 0.5, 0.5,
+        0.0, 0.0, 0.0, 1.0
+    ]
+    let d = input(.Document, [1, 3, 4], rows.clone(), "invented-4d-a", 4, "rd-7")?
+    // Dot rows (0, .5, .5), (.5, -.5, 0), (-.5, -.5, -1).
+    assert score(q, d)? == 0.5
+    let last = input(.Query, [5], [0.0, 0.0, 0.0, -1.0], "invented-4d-a", 4, "rq-1")?
+    assert score(last, d)? == -0.5
+    for revision in ["rd-7", "rq-1"] {
+        let other = input(.Document, [1, 3, 4], rows.clone(), "invented-4d-b", 4, revision)?
+        assert (try score(q, other)) is .Err(.IncompatibleSpace)
+    }
+}
+
+// A byte alphabet without merges keeps each ASCII character in its own row.
+priv fn alphabet() -> Vec<u8> {
+    let entries: Vec<str> = []
+    for id in 0..256 {
+        let code = if id < 94 { id + 33 }
+            else if id < 106 { id + 67 }
+            else { id + 68 }
+        let symbol = std.json.encode(std.text.from_scalar(code.to_u32()))
+        entries.push("$symbol:$id")
+    }
+    let vocab = std.text.join(entries, ",")
+    std.bytes.of_str("{\"added_tokens\":[],\"model\":{\"type\":\"BPE\",\"vocab\":{$vocab},\"merges\":[]}}")
+}
+
+test "a masked punctuation row cannot win MaxSim after projection" {
+    let tokenizer = embeddings.Late.load(alphabet())?
+    let q = tokenizer.encode(.Query, "x")?
+    let d = tokenizer.encode(.Document, "x!y")?
+    assert q.positions == [0, 1]
+    assert d.positions == [0, 1, 3]
+    let identity = embeddings.Matrix.from_vec(2, 2, [1.0, 0.0, 0.0, 1.0], 16)?
+    let query = embeddings.project(identity, identity, embeddings.Metadata {
+        role: .Query, positions: move q.positions, truncated: q.truncated,
+        model_revision: "q-1", space_id: "rerank-toy-v1"
+    }, 32)?
+    // Only the excluded exclamation mark points along the positive x axis.
+    let hidden = embeddings.Matrix.from_vec(4, 2, [-2.0, 0.0, -1.0, 0.0, 3.0, 0.0, -4.0, 0.0], 32)?
+    let doc = embeddings.project(hidden, identity, embeddings.Metadata {
+        role: .Document, positions: move d.positions, truncated: d.truncated,
+        model_revision: "d-1", space_id: "rerank-toy-v1"
+    }, 40)?
+    assert score(query, doc)? == -1.0
+    let unmasked = embeddings.project(hidden, identity, embeddings.Metadata {
+        role: .Document, positions: [0, 1, 2, 3], truncated: false,
+        model_revision: "d-1", space_id: "rerank-toy-v1"
+    }, 48)?
+    assert score(query, unmasked)? == 1.0
+
+    let partial = tokenizer.encode(.Document, "x")?
+    let both = tokenizer.encode(.Document, "xy")?
+    let partial_rows = embeddings.Matrix.from_vec(2, 2, [1.0, 0.0, 1.0, 0.0], 16)?
+    let match_rows = embeddings.Matrix.from_vec(3, 2, [1.0, 0.0, 0.0, 1.0, 1.0, 0.0], 24)?
+    let one = embeddings.project(partial_rows, identity, embeddings.Metadata {
+        role: .Document, positions: move partial.positions, truncated: partial.truncated,
+        model_revision: "d-1", space_id: "rerank-toy-v1"
+    }, 32)?
+    let two = embeddings.project(match_rows, identity, embeddings.Metadata {
+        role: .Document, positions: move both.positions, truncated: both.truncated,
+        model_revision: "d-1", space_id: "rerank-toy-v1"
+    }, 40)?
+    let other = embeddings.project(partial_rows, identity, embeddings.Metadata {
+        role: .Document, positions: [0, 1], truncated: false,
+        model_revision: "d-1", space_id: "rerank-toy-v2"
+    }, 32)?
+    let pool = [
+        ranking.Candidate { id: "a", document: borrowed(doc) },
+        ranking.Candidate { id: "b", document: borrowed(one) },
+        ranking.Candidate { id: "c", document: borrowed(two) },
+        ranking.Candidate { id: "d", document: borrowed(other) }
+    ]
+    let first = ranking.rerank(borrowed(query), 1, pool[0..3])?
+    assert first.len() == 1 && first[0].id == "c" && first[0].score == 2.0
+    let all = ranking.rerank(borrowed(query), 3, pool[0..3])?
+    assert all[1].id == "b" && all[1].score == 1.0
+    assert all[2].id == "a" && all[2].score == -1.0
+    assert try { let _ = ranking.rerank(borrowed(query), 1, pool)?; false }
+        catch { ranking.VectorError.IncompatibleSpace => true, _ => ? }
+}
+
+test "supplied miniature layer rows choose different best tokens for opposite axes" {
+    // Frozen oracle components from Affinity 1149f7c, rounded to f32.
+    let d = input(.Document, [0, 1], [
+        0.8739756977905854, 0.48596962834261476,
+        0.9536608773614651, -0.3008835837830981
+    ], "mini-layer-v1", 2, "toy-layer-1")?
+    let positive = input(.Query, [0, 1], [1.0, 0.0, 0.0, 1.0], "mini-layer-v1", 2, "toy-layer-1")?
+    let negative = input(.Query, [0, 1], [-1.0, 0.0, 0.0, -1.0], "mini-layer-v1", 2, "toy-layer-1")?
+    // max(x) + max(y), then -min(x) - min(y). Each sum rounds two unit components.
+    assert (score(positive, d)? - 1.4396305057040799).abs() < 0.00000012
+    assert (score(negative, d)? + 0.5730921140074873).abs() < 0.00000012
+}
+
+test "the joint tokenizer composes accents but keeps post-Unicode-9 letters separate" {
+    let tokenizer = embeddings.Late.load(alphabet())?
+    let decomposed = "cafe"
+    std.text.push_scalar(mut decomposed, 0x301)
+    let pair = ""
+    std.text.push_scalar(mut pair, 0x11935)
+    std.text.push_scalar(mut pair, 0x11930)
+    for role in [embeddings.Role.Query, embeddings.Role.Document] {
+        let a = tokenizer.encode(role, "café")?
+        let b = tokenizer.encode(role, decomposed)?
+        assert a.ids == b.ids && a.positions == b.positions
+        // U+11938 and this canonical composition arrived in Unicode 13.
+        let old = tokenizer.encode(role, pair)?
+        let newer = tokenizer.encode(role, std.text.from_scalar(0x11938))?
+        assert old.ids.len() == 9 && newer.ids.len() == 5
+    }
+}
+
+test "identical embeddings keep distinct passage IDs across cutoffs and removal" {
+    let docs = [
+        ranking.Passage { id: "p10", text: "é" },
+        ranking.Passage { id: "p2", text: "e${std.text.from_scalar(0x301)}" },
+        ranking.Passage { id: "a", text: "x" }
+    ]
+    // Synthetic unit rows. Both spellings cover both query axes, x only the first.
+    let q = input(.Query, [0, 1], [1.0, 0.0, 0.0, 1.0], "axes-v1", 2, "q")?
+    let rows = [
+        input(.Document, [0, 1], [1.0, 0.0, 0.0, 1.0], "axes-v1", 2, "d")?,
+        input(.Document, [0, 1], [1.0, 0.0, 0.0, 1.0], "axes-v1", 2, "d")?,
+        input(.Document, [0], [1.0, 0.0], "axes-v1", 2, "d")?
+    ]
+    let ids = ["p10", "p2", "a"]
+    let scores = [2.0f64, 2.0, 1.0]
+    for order in [[0u64, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+        let full: Vec<ranking.Candidate> = []
+        let remaining: Vec<ranking.Candidate> = []
+        for i in order {
+            full.push(paired(docs[i], rows[i]))
+            if docs[i].id != "p10" { remaining.push(paired(docs[i], rows[i])) }
+        }
+        for limit in 1..=3 {
+            let hits = ranking.rerank(borrowed(q), limit, full)?
+            assert hits.len() == limit
+            for i in 0..limit { assert hits[i].id == ids[i] && hits[i].score == scores[i] }
+            let retry = ranking.rerank(borrowed(q), limit, remaining)?
+            assert retry.len() == if limit == 1 { 1 } else { 2 }
+            assert retry[0].id == "p2" && retry[0].score == 2.0
+            if limit > 1 { assert retry[1].id == "a" && retry[1].score == 1.0 }
+        }
+    }
+}
+
+test "a scoped worker pool keeps all eight negative hits on a lexical miss" {
+    let q = input(.Query, [0, 1], [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0], "axes-v1", 4, "q")?
+    let one = input(.Document, [0], [-0.5, 0.5, 0.5, 0.5], "axes-v1", 4, "d")?
+    let two = input(.Document, [0], [-1.0, 0.0, 0.0, 0.0], "axes-v1", 4, "d")?
+    let docs: Vec<ranking.Passage> = []
+    for id in ["p9", "p8", "p7", "p6", "p5", "p4", "p2", "p10"] {
+        docs.push(ranking.Passage { id: id.clone(), text: "pond" })
+    }
+    assert ranking.lexical("ducks", 8, docs)?.is_empty()
+    let pool: Vec<ranking.Candidate> = []
+    for i in 0..docs.len() {
+        if docs[i].id == "p10" || docs[i].id == "p2" { pool.push(paired(docs[i], one)) }
+        else { pool.push(paired(docs[i], two)) }
+    }
+    let order = ["p10", "p2", "p4", "p5", "p6", "p7", "p8", "p9"]
+    let hits = ranking.rerank(borrowed(q), 8, pool)?
+    assert hits.len() == 8
+    for i in 0..hits.len() {
+        assert hits[i].id == order[i]
+        assert hits[i].score == if i < 2 { -1.0 } else { -2.0 }
+    }
+}
+
+// Synthetic final rows only. The capture owner verifies which positions
+// survived masking. The ranker can check only the supplied layout and norms.
+test "three retained 128-wide rows score three and reject a zero row" {
+    let values: Vec<f32> = Vec.filled(3 * 128, 0.0)
+    for row in 0..3 { values[row * 128] = 1.0 }
+    let q = input(.Query, [0, 1, 2], values.clone(), "synthetic-finals", 128, "q")?
+    let d = input(.Document, [0, 1, 3], values.clone(), "synthetic-finals", 128, "d")?
+    assert score(q, d)? == 3.0
+    let other = input(.Document, [0, 1, 2], values.clone(), "synthetic-finals", 128, "d")?
+    assert score(q, other)? == 3.0
+
+    // Bypass producer checks deliberately to exercise the consumer.
+    for row in 0..3 {
+        let damaged = values.clone()
+        damaged[row * 128] = 0.0
+        let bad_doc = borrowed(d)
+        bad_doc.values = damaged.view_of()
+        assert (try ranking.maxsim(borrowed(q), bad_doc)) is .Err(.NonUnit)
+        let bad_query = borrowed(q)
+        bad_query.values = damaged.view_of()
+        assert (try ranking.maxsim(bad_query, borrowed(d))) is .Err(.NonUnit)
+        let pool = [
+            ranking.Candidate { id: "p1", document: borrowed(d) },
+            ranking.Candidate { id: "p2", document: bad_doc }
+        ]
+        assert try { let _ = ranking.rerank(borrowed(q), 1, pool)?; false }
+            catch { ranking.VectorError.NonUnit => true, _ => ? }
+    }
+    assert score(q, d)? == 3.0
+}

@@ -1,0 +1,58 @@
+namespace embeddings
+
+test "three tokens mix three value channels per head with weights one two four" {
+    provide { std.tasks.PoolTasks } {
+        // Width 4 halves each dot product, so a = 2 ln 2 against key entry e gives weight 2^e.
+        // Every key column permutes 0,1,2 over the tokens, so weights are 1,2,4 over 7.
+        let a: f32 = 1.3862943611198906
+        let q = Matrix.from_vec(3, 16, [
+            a,0.0,0.0,0.0, 0.0,a,0.0,0.0, 0.0,0.0,a,0.0, 0.0,0.0,0.0,a,
+            0.0,0.0,0.0,a, 0.0,0.0,a,0.0, a,0.0,0.0,0.0, 0.0,a,0.0,0.0,
+            0.0,a,0.0,0.0, 0.0,0.0,0.0,a, 0.0,a,0.0,0.0, a,0.0,0.0,0.0
+        ], 192)?
+        let k = Matrix.from_vec(3, 8, [
+            0.0,2.0,1.0,0.0, 2.0,1.0,0.0,1.0,
+            1.0,0.0,2.0,2.0, 1.0,0.0,1.0,2.0,
+            2.0,1.0,0.0,1.0, 0.0,2.0,2.0,0.0
+        ], 96)?
+        let v = Matrix.from_vec(3, 6, [
+            7.0,0.0,-7.0, 0.0,21.0,7.0,
+            0.0,7.0,14.0, -7.0,0.0,14.0,
+            14.0,-7.0,0.0, 7.0,7.0,0.0
+        ], 72)?
+        // For token weights x,y,z over 7, the value heads reduce by hand to
+        // (x+2z, y-z, 2y-x) and (z-y, 3x+z, x+2y). Query heads 0,1 share the first.
+        // First entry: column (0,1,2) gives x,y,z = 1,2,4, hence (9,-2,3).
+        let expected: Vec<f64> = [
+            9.0,-2.0,3.0, 8.0,-1.0,-2.0, 2.0,7.0,5.0, -3.0,7.0,10.0,
+            5.0,2.0,7.0, 4.0,3.0,6.0, -1.0,13.0,8.0, 3.0,10.0,4.0,
+            8.0,-1.0,-2.0, 5.0,2.0,7.0, 3.0,10.0,4.0, -1.0,13.0,8.0
+        ]
+        let out = full_attention(q, k, v, 4, 168)?
+        assert out.rows() == 3 && out.width() == 12
+        // Rounding a moves score gaps by at most 2^-24. With value range 21 that
+        // shifts a mean by under 3.2e-7. Rounding outputs below 16 adds under 4.8e-7.
+        // f64 error is far below the remaining margin.
+        for i in 0..expected.len() {
+            assert (out.values()[i].to_f64() - expected[i]).abs() < 0.000001
+        }
+    }
+}
+
+test "weighted channel blocks and scalar tails agree with one channel at a time" {
+    provide { std.tasks.PoolTasks } {
+        let q = Matrix.from_vec(7,1,[-1.0,2.0,0.25,-3.0,0.0,1.0,0.5],28)?
+        let k = Matrix.from_vec(7,1,[0.5,0.0,-1.0,2.0,1.0,-0.25,1.5],28)?
+        for width in [5u64,15,16,17,33] {
+            let v = Matrix.from_vec(7,width,Vec.from_fn(7*width) { i => (i*17%31).to_f32()/7.0 - 2.0 },28*width)?
+            let mixed = full_attention(q,k,v,1,28*width+56)?
+            for c in 0..width {
+                let column = Matrix.from_vec(7,1,Vec.from_fn(7) { i => v.values()[i*width+c] },28)?
+                let scalar = full_attention(q,k,column,1,84)?
+                for i in 0..7 {
+                    assert mixed.values()[i*width+c].to_bits() == scalar.values()[i].to_bits()
+                }
+            }
+        }
+    }
+}

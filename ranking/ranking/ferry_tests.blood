@@ -1,0 +1,45 @@
+namespace ranking
+
+// Independent relevance labels frozen before comparing retrieval rules.
+priv fn ferry() -> Vec<Passage> {
+    [
+        passage("F01", "The first boat leaves Alder Quay at 6:40 on weekdays so that bakery staff can reach the north shore before their ovens are lit."),
+        passage("F02", "An adult single ticket costs three crowns and can be bought on board with coins or a bank card."),
+        passage("F03", "When fog hides the red beacon on Gull Rock from the wheelhouse, the skipper suspends all sailings until it can be seen again."),
+        passage("F04", "Bicycles travel free, but no more than eight may be racked on the foredeck during any one crossing."),
+        passage("F05", "Passengers using wheelchairs board by the hinged ramp at the east end of the landing, where a deckhand will steady the chair."),
+        passage("F06", "Dogs are welcome if kept on a short lead and away from the engine hatch."),
+        passage("F07", "Umbrellas, gloves and other forgotten belongings are held for thirty days at the tobacconist's kiosk beside the south pier."),
+        passage("F08", "The vessel, named Patient Heron, was built from larch by apprentices at the Coldbrook yard in 1987."),
+        passage("F09", "Each January the boat is hauled out for two weeks of hull repairs, and a minibus carries travellers the long way round by Sedge Bridge."),
+        passage("F10", "Households on Wick Island that have no road connection receive a yearly pass at half the usual price."),
+        passage("F11", "Anyone who wishes to help with mooring lines must first complete a Saturday safety course run by the harbour warden."),
+        passage("F12", "A brass bell rung twice from the far landing tells the crew that someone is waiting after the last timetabled run, and they will return once if the tide allows.")
+    ]
+}
+
+priv fn ferry_questions() -> Vec<Judgment> {
+    [
+        Judgment { question: "What time does the first boat leave Alder Quay on weekdays?", source: "F01" },
+        Judgment { question: "How much would a grown-up pay to go across one way?", source: "F02" },
+        Judgment { question: "What makes the captain stop running when the weather closes in?", source: "F03" },
+        Judgment { question: "How many bicycles can be carried on one crossing?", source: "F04" },
+        Judgment { question: "Where should someone who can't manage steps get on?", source: "F05" },
+        Judgment { question: "May I bring my spaniel along, and are there any conditions?", source: "F06" },
+        Judgment { question: "I left my brolly on the seat; where might I get it back?", source: "F07" },
+        Judgment { question: "Who built the Patient Heron?", source: "F08" },
+        Judgment { question: "How do people get over the water while the craft is being fixed in winter?", source: "F09" },
+        Judgment { question: "Do islanders cut off from any highway get a discount on an annual ticket?", source: "F10" },
+        Judgment { question: "What training do I need before volunteering to handle the ropes?", source: "F11" },
+        Judgment { question: "If I miss the final sailing, is there any way to call the boat back?", source: "F12" }
+    ]
+}
+
+priv fn unanswered() -> Vec<str> {
+    [
+        "Is there a reduced fare for schoolchildren?",
+        "What is the largest number of passengers the Patient Heron may carry?",
+        "How long does one crossing take?",
+        "Can a motorcycle be taken aboard?"
+    ]
+}

@@ -1,0 +1,104 @@
+namespace retrieval
+
+/// Supply current vectors for every allowed occurrence. Extra IDs are ignored.
+/// Include semantic places through depth, including every tie at the boundary.
+pub struct Semantic {
+    pub query: ranking.TokenView
+    pub documents: [ranking.Candidate]
+    pub depth: u64
+}
+
+@derive(Copy, Eq)
+pub enum Error { MissingDocument, Truncated }
+
+pub struct Match {
+    pub passage: ranking.Passage
+    pub word_rank: Option<u64>
+    pub semantic_rank: Option<u64>
+}
+
+pub struct Selection {
+    pub matches: Vec<Match>
+    pub omitted_for_budget: bool
+}
+
+priv fn words(query: str, allowed: [ranking.Passage]) -> Map<str, u64> fails { ranking.InputError } {
+    let hits = ranking.lexical(query, std.u64.MAX, allowed)?
+    let places: Map<str, u64> = Map.new()
+    let rank: u64 = 0
+    for i in 0..hits.len() {
+        if i == 0 || hits[i].score != hits[i - 1].score { rank = i + 1 }
+        places.insert(hits[i].id.clone(), rank)
+    }
+    move places
+}
+
+priv fn meaning(input: Semantic, allowed: [ranking.Passage]) -> Map<str, u64>
+    fails { ranking.InputError, ranking.VectorError, Error } {
+    if input.depth == 0 { fail .ZeroLimit }
+    if input.query.truncated { fail .Truncated }
+    let allowed_ids: Set<str> = Set.new()
+    for p in allowed { let _ = allowed_ids.insert(p.id.clone()) }
+    let pool: Vec<ranking.Candidate> = []
+    for c in input.documents {
+        if !allowed_ids.contains(c.id) { continue }
+        if c.document.truncated { fail .Truncated }
+        pool.push(c.clone())
+    }
+    let hits = ranking.rerank(input.query, std.u64.MAX, pool)?
+    // Both rankers reject duplicate IDs, so equal lengths imply full coverage.
+    if hits.len() != allowed.len() { fail .MissingDocument }
+    let places: Map<str, u64> = Map.new()
+    let rank: u64 = 0
+    for i in 0..hits.len() {
+        if i == 0 || hits[i].score != hits[i - 1].score { rank = i + 1 }
+        if rank > input.depth { break }
+        places.insert(hits[i].id.clone(), rank)
+    }
+    move places
+}
+
+@derive(Copy)
+priv struct Order {
+    index: u64
+    best: u64
+    other: u64
+}
+
+/// Only the caller's current allowed passages can enter either ranking.
+/// Prefer the best place on either list, then the other place, then occurrence ID.
+pub fn search(query: str, allowed: [ranking.Passage], semantic: Option<Semantic>, text_bytes: u64) -> Selection
+    fails { ranking.InputError, ranking.VectorError, Error } {
+    let lexical = words(query, allowed)?
+    let model = match semantic {
+        .Some(input) => meaning(input, allowed)?,
+        .None => Map.new<str, u64>()
+    }
+    let order: Vec<Order> = []
+    for i in 0..allowed.len() {
+        let a = lexical.lookup(allowed[i].id) ?? std.u64.MAX
+        let b = model.lookup(allowed[i].id) ?? std.u64.MAX
+        if a == std.u64.MAX && b == std.u64.MAX { continue }
+        order.push(Order { index: i, best: std.num.min(a, b), other: std.num.max(a, b) })
+    }
+    order.sort_by { a, b =>
+        if a.best != b.best { a.best.cmp(b.best) }
+        else if a.other != b.other { a.other.cmp(b.other) }
+        else { allowed[a.index].id.cmp(allowed[b.index].id) }
+    }
+    let matches: Vec<Match> = []
+    let remaining = text_bytes
+    let omitted_for_budget = false
+    for row in order {
+        let p = allowed[row.index]
+        if p.text.len() > remaining {
+            omitted_for_budget = true
+            continue
+        }
+        remaining -= p.text.len()
+        matches.push(Match {
+            passage: p.clone(), word_rank: lexical.lookup(p.id), semantic_rank: model.lookup(p.id)
+        })
+    }
+    Selection { matches: move matches, omitted_for_budget }
+}

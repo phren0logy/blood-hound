@@ -1,0 +1,24 @@
+namespace embeddings
+
+test "CPU loader rejects missing or corrupt assets before parsing" {
+    let empty: Vec<u8> = []
+    assert try { let _ = LateCpu.load([],[],empty)?; false } catch { AssetError.WrongDense => true, _ => ? }
+    let corrupt: Vec<u8> = Vec.filled(524376,0)
+    assert try { let _ = LateCpu.load([],move corrupt,empty)?; false } catch { AssetError.WrongDense => true, _ => ? }
+    let abc = std.bytes.of_str("abc")
+    let digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert matches_asset(abc,3,digest)
+    assert !matches_asset(abc,4,digest)
+    assert !matches_asset(std.bytes.of_str("abd"),3,digest)
+}
+
+test "CPU rejects unsupported text before model lookup" {
+    provide { std.tasks.PoolTasks } {
+        let model = LateCpu { stack: toy_stack(1,0.0,1.0)?, tokenizer: tiny_late()? }
+        assert try { let _ = model.encode(.Query,"")?; false } catch { TokenError.EmptyInput => true, _ => ? }
+        assert try { let _ = model.encode(.Document,"!")?; false } catch { TokenError.EmptyInput => true, _ => ? }
+        assert try { let _ = model.encode(.Query,"x[D] y")?; false } catch { TokenError.SpecialToken => true, _ => ? }
+        assert try { let _ = model.encode(.Document,"é[D] ")?; false } catch { TokenError.SpecialToken => true, _ => ? }
+        assert try { let _ = model.encode(.Query,"a")?; false } catch { MatrixError.RowOutOfBounds => true, _ => ? }
+    }
+}

@@ -1,0 +1,177 @@
+namespace tags
+
+// Local evidence only. Offsets are half-open byte ranges in the original UTF-8.
+@derive(Eq)
+priv struct Section {
+    heading: str
+    start: u64
+    end: u64
+    text: str
+}
+
+@derive(Eq)
+priv struct Heading {
+    title: str
+    at: u64
+}
+
+@derive(Eq)
+priv struct Note {
+    object: str
+    relative: str
+    digest: str
+    identity: Option<std.sys.FileId> = .None
+    lifecycle: str
+    headings: Vec<Heading> = []
+    sections: Vec<Section> = []
+}
+
+// Accept a deliberately small front matter grammar. Ambiguous notes never
+// supply current evidence. Ordinary notes require no project-specific syntax.
+priv fn markdown(object: str, relative: str, raw: str, proposal_root: bool = false) -> Note {
+    let note = Note {
+        object: object.clone(), relative: relative.clone(),
+        digest: std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(raw))),
+        lifecycle: "Review"
+    }
+    let path = std.text.ascii_lower_str(relative)
+    if proposal_root || path.contains("conflict") || "/$path".contains("/proposals/") || raw.starts_with("﻿") { return note }
+    // The preview appends these labels to original text. Never attribute
+    // an authored copy of a reader annotation to the resolver.
+    for label in ["· Link ", "· Duplicate heading", "· More links unchecked"] {
+        if raw.contains(label) || relative.contains(label) { return note }
+    }
+    let lines = raw.split("\n")
+    if fenced(lines) { return note }
+    let .Some((lifecycle, first)) = front_matter(lines) else { return note }
+    note.lifecycle = move lifecycle
+    if note.lifecycle == "Current" { collect(mut note, raw, lines, first) }
+    note
+}
+
+// Check before collecting any headings, including ones before a fence.
+// Front matter must open on the first line.
+priv fn fenced(lines: Vec<str>) -> bool {
+    let leading = true
+    for i in 0..lines.len() {
+        let text = lines[i].trim()
+        if text.is_empty() { continue }
+        if leading && i > 0 && text == "---" { return true }
+        leading = false
+        if text.starts_with("```") || text.starts_with("~~~") { return true }
+    }
+    false
+}
+
+// The lifecycle and the first body line. None leaves the note in Review.
+priv fn front_matter(lines: Vec<str>) -> Option<(str, u64)> {
+    if lines.is_empty() || lines[0].trim() != "---" { return .Some(("Current", 0)) }
+    let keys: Vec<str> = []
+    let status = ""
+    let first: u64 = 0
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if line.starts_with("---") && line.trim() == "---" { first = i + 1; break }
+        let split = line.find(": ") ?? { return .None }
+        let key = line[..split].clone()
+        if keys.len() >= 64 || keys.contains(key) || !front_key(key) { return .None }
+        let value = line[split+2..].trim()
+        if value.is_empty() || !std.text.is_ascii_alnum(value.byte(0)) || value.contains(": ") { return .None }
+        let field = std.text.ascii_lower_str(key)
+        if field == "type" && std.text.ascii_lower_str(value.split("#")[0].trim()) == "proposal" { return .None }
+        if field == "status" {
+            if key != "status" { return .None }
+            status = value.clone()
+        }
+        keys.push(move key)
+    }
+    if first == 0 || keys.is_empty() { return .None }
+    match status {
+        "superseded" | "deprecated" => .Some(("Superseded", first)),
+        "" | "stable" | "current" | "approved" => .Some(("Current", first)),
+        _ => .None,
+    }
+}
+
+priv fn front_key(key: str) -> bool {
+    for b in std.bytes.of_str(key) {
+        if !std.text.is_ascii_alnum(b) && b != 45 && b != 95 { return false }
+    }
+    !key.is_empty()
+}
+
+// Each section keeps its exact byte range in the original note.
+priv fn collect(mut note: Note, raw: str, lines: Vec<str>, first: u64) {
+    let heading = "(unheaded)"
+    let offset: u64 = 0
+    let begin_at: u64 = 0
+    let end_at: u64 = 0
+    for i in 0..lines.len() {
+        let line = lines[i]
+        let start = offset
+        offset += line.len() + 1
+        let text = line.trim()
+        if i < first { continue }
+        let level: u64 = 0
+        while level < text.len() && text.byte(level) == 35 { level += 1 }
+        let title = level > 0 && level <= 6 && level < text.len() && text.byte(level) == 32
+        if !title && !text.is_empty() {
+            let at = start + (line.find(text) ?? 0)
+            if end_at == 0 { begin_at = at }
+            end_at = at + text.len()
+            if i+1 < lines.len() { continue }
+        }
+        if end_at != 0 {
+            note.sections.push(Section {
+                heading: heading.clone(), start: begin_at, end: end_at, text: raw[begin_at..end_at].clone()
+            })
+            end_at = 0
+        }
+        if title {
+            heading = text[level..].trim()
+            note.headings.push(Heading { title: heading.clone(), at: start + (line.find(text) ?? 0) })
+        }
+    }
+}
+
+priv fn directory(path: str) -> bool needs { std.sys.Fs } {
+    if !path.starts_with("/") || path == "/" || path.contains("//") { return false }
+    let current = ""
+    for part in path[1..].clone().split("/") {
+        if part.is_empty() || part == "." || part == ".." { return false }
+        current.push("/$part")
+        let info = std.sys.Fs.lstat(current) ?? { return false }
+        if info.kind != .Dir { return false }
+    }
+    true
+}
+
+priv fn permitted_path(relative: str) -> bool {
+    if !valid(relative) || !relative.ends_with(".md") || relative.contains("\\") { return false }
+    for part in relative.split("/") {
+        if part.starts_with(".") || std.text.ascii_lower_str(part) == "private" { return false }
+    }
+    true
+}
+
+priv fn read_note(root: str, object: str, relative: str, expected: Option<std.sys.FileId> = .None) -> Option<Note> needs { std.sys.Fs } {
+    if !permitted_path(relative) || !directory(root) { return .None }
+    let path = std.path.join(root, relative)
+    let parent = std.path.parent(path) ?? { return .None }
+    if !directory(parent) { return .None }
+    let before = std.sys.Fs.lstat(path) ?? { return .None }
+    if before.kind != .File || before.nlink > 1 { return .None }
+    if expected.is_some() && before.file_id() != expected { return .None }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? { return .None }
+    defer std.sys.Fs.close_quiet(move fd)
+    let opened = std.sys.Fs.stat_fd(fd) ?? { return .None }
+    if opened != before { return .None }
+    let data = std.sys.Fs.read_regular_bounded_fd(fd, 1048576) ?? { return .None }
+    let after = std.sys.Fs.lstat(path) ?? { return .None }
+    if before != after || !directory(parent) { return .None }
+    let raw = data.to_str() ?? { return .None }
+    let location = std.text.ascii_lower_str(root)
+    let note = markdown(object, relative, raw, "$location/".contains("/proposals/"))
+    note.identity = before.file_id()
+    .Some(move note)
+}

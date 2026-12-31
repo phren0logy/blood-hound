@@ -1,0 +1,14 @@
+Package {
+    name: "console"
+    version: "0.1.0"
+    entry: "console.main"
+    caps: [.Process, .Stdio, .Env, .Fs, .Random, .Clock, .Tty, .Scheduler]
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "tags", caps: [.Env, .Fs, .Random, .Stdio] }
+        Dep { name: "picker", caps: [.Process, .Stdio, .Env, .Fs, .Random] }
+        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+    ]
+}

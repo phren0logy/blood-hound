@@ -1,0 +1,192 @@
+namespace joint
+
+// Trusted, complete scorer outputs in display order. Zero rank means absent.
+// Keep the interval of possible ranks under exact score ties.
+priv struct Standing {
+    rows: u64 = 0
+    lead: Option<f64> = .None
+    leaders: u64 = 0
+    rank: u64 = 0
+    low: u64 = 0
+    high: u64 = 0
+    group: u64 = 0
+    previous: f64 = 0.0
+    cutoff: bool = false
+}
+
+priv fn target_at_cutoff(s: Standing) -> bool {
+    s.low > 0 && s.low <= 5 && s.high > 5
+}
+
+priv fn observe(mut s: Standing, score: f64, target: bool) {
+    s.rows += 1
+    if s.rows == 1 { s.lead = .Some(score) }
+    if s.rows == 1 || score != s.previous { s.group = s.rows }
+    if s.group == 1 { s.leaders += 1 }
+    if s.rows == 6 && s.group <= 5 { s.cutoff = true }
+    if target { s.rank = s.rows; s.low = s.group }
+    if s.low == s.group { s.high = s.rows }
+    s.previous = score
+}
+
+priv struct Counts {
+    empty: u64 = 0
+    included: u64 = 0
+    five: u64 = 0
+    displayed: u64 = 0
+    unique: u64 = 0
+    shared: u64 = 0
+    singleton: u64 = 0
+    singleton_wins: u64 = 0
+    competitive: u64 = 0
+    controls_nonempty: u64 = 0
+    controls_rows: u64 = 0
+}
+
+priv fn tally(mut c: Counts, s: Standing, control: bool) {
+    if control {
+        if s.rows > 0 { c.controls_nonempty += 1 }
+        c.controls_rows += s.rows
+        return
+    }
+    if s.rows == 0 { c.empty += 1 }
+    if s.rows == 1 { c.singleton += 1 }
+    if s.rows > 1 { c.competitive += 1 }
+    if s.rank == 0 { return }
+    if s.rows == 1 { c.singleton_wins += 1 }
+    c.included += 1
+    if s.rank <= 5 { c.five += 1 }
+    if s.rank == 1 { c.displayed += 1 }
+    if s.low == 1 {
+        if s.high == 1 { c.unique += 1 } else { c.shared += 1 }
+    }
+}
+
+priv struct Trial {
+    questions: u64 = 0
+    controls: u64 = 0
+    lexical: Counts = Counts {}
+    restricted: Counts = Counts {}
+    full: Counts = Counts {}
+    promoted: u64 = 0
+    demoted: u64 = 0
+    unchanged: u64 = 0
+    absent: u64 = 0
+    both_five: u64 = 0
+    lexical_boundary: u64 = 0
+    full_boundary: u64 = 0
+}
+
+priv struct Row {
+    before: Standing
+    after: Standing
+    full: Standing
+    lexical_order: Standing
+}
+
+// MaxSim is pairwise. Restricting its full order preserves scores and ID ties.
+priv fn judge(mut t: Trial, target: Option<str>, lex: [ranking.Hit], all: [ranking.MaxSimHit]) -> Row {
+    assert !all.is_empty()
+    if target is .Some(id) { assert !id.is_empty() }
+    let label = target ?? ""
+    let control = label.is_empty()
+    let pool: Set<str> = Set.new()
+    let before = Standing {}
+    let order = Standing {}
+    for h in lex {
+        observe(mut order, h.score.to_f64(), h.id == label)
+        if before.rows < 5 {
+            assert pool.insert(h.id.clone())
+            observe(mut before, h.score.to_f64(), h.id == label)
+        }
+    }
+    let after = Standing {}
+    let full = Standing {}
+    for h in all {
+        observe(mut full, h.score, h.id == label)
+        if pool.contains(h.id) { observe(mut after, h.score, h.id == label) }
+    }
+    assert after.rows == before.rows
+    assert (before.rank == 0) == (after.rank == 0)
+    if control { t.controls += 1 }
+    else {
+        assert full.rank > 0
+        t.questions += 1
+        // Use uncut orders for tie intervals. A lexical miss has rank zero.
+        if before.rank > 0 && full.rank <= 5 { t.both_five += 1 }
+        if target_at_cutoff(order) { t.lexical_boundary += 1 }
+        if target_at_cutoff(full) { t.full_boundary += 1 }
+        if before.rank == 0 { t.absent += 1 }
+        else if after.rank < before.rank { t.promoted += 1 }
+        else if after.rank > before.rank { t.demoted += 1 }
+        else { t.unchanged += 1 }
+    }
+    tally(mut t.lexical, before, control)
+    tally(mut t.restricted, after, control)
+    tally(mut t.full, full, control)
+    Row { before: move before, after: move after, full: move full, lexical_order: move order }
+}
+
+priv fn signed(id: str, score: f64) -> ranking.MaxSimHit {
+    ranking.MaxSimHit { id: id.clone(), score }
+}
+
+priv fn summary(name: str, c: Counts) -> str {
+    let conditional = if c.included == 0 { "undefined" } else { "${c.displayed}/${c.included}" }
+    let line = "$name included=${c.included} five=${c.five} displayed=${c.displayed} unique=${c.unique} shared=${c.shared} first_if_included=$conditional"
+    line.push(" empty=${c.empty} singleton=${c.singleton} singleton_wins=${c.singleton_wins} competitive=${c.competitive}")
+    line.push(" controls_nonempty=${c.controls_nonempty} controls_rows=${c.controls_rows}\n")
+    move line
+}
+
+priv fn index_id(mut keys: Map<str, u64>, id: str, index: u64) fails { TrialError } {
+    if id.is_empty() || keys.contains(id) { fail .InvalidQuestion }
+    keys.insert(id.clone(), index)
+}
+
+priv fn detail(id: str, pool: str, s: Standing) -> str {
+    let lead = if s.lead is .Some(score) { "$score" } else { "-" }
+    let decision = if target_at_cutoff(s) {
+        if s.rank <= 5 { "admitted" } else { "excluded" }
+    } else { "-" }
+    "$id,$pool,${s.rows},${s.rank},${s.low},${s.high},${s.cutoff},$lead,${s.leaders},$decision\n"
+}
+
+// A rejected batch returns neither earlier rows nor running totals.
+priv fn grade_batch(batch: [Ranking], labels: [Judgment]) -> str fails { TrialError } {
+    if batch.is_empty() || labels.len() != batch.len() { fail .Incomplete }
+    let t = Trial {}
+    let keys: Map<str, u64> = Map.new()
+    for i in 0..labels.len() { index_id(mut keys, labels[i].id, i)? }
+    let details = "question,order,rows,rank,low,high,cutoff_tie,lead,leaders,cutoff_by_id\n"
+    let report = "question,target,pool,lexical,restricted,full\n"
+    for i in 0..batch.len() {
+        let r = batch[i]
+        let .Some(index) = keys.remove(r.question) else { fail .InvalidQuestion }
+        let target = labels[index].target
+        if target is .Some(id) {
+            let found = false
+            for h in r.full { if id == h.id { found = true } }
+            if !found { fail .UnknownTarget }
+        }
+        let row = judge(mut t, target, r.lexical, r.full)
+        details.push(detail(r.question, "all_lexical", row.lexical_order))
+        details.push(detail(r.question, "lexical", row.before))
+        details.push(detail(r.question, "restricted", row.after))
+        details.push(detail(r.question, "full", row.full))
+        let label = target ?? "-"
+        report.push("${r.question},$label,${row.before.rows},${row.before.rank},${row.after.rank},${row.full.rank}\n")
+    }
+    report.push("questions=${t.questions} controls=${t.controls}\n")
+    report.push(summary("lexical", t.lexical))
+    report.push(summary("restricted", t.restricted))
+    report.push(summary("full", t.full))
+    report.push("up=${t.promoted} down=${t.demoted} unchanged=${t.unchanged} absent=${t.absent}\n")
+    let gained = t.full.five - t.both_five
+    let lost = t.lexical.five - t.both_five
+    let neither = t.questions - t.lexical.five - gained
+    report.push("paired_five both=${t.both_five} gained=$gained lost=$lost neither=$neither\n")
+    report.push("target_tied_across_five lexical=${t.lexical_boundary} full=${t.full_boundary}\n")
+    report.push(details)
+    move report
+}

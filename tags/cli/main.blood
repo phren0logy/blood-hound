@@ -1,0 +1,6 @@
+namespace cli
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Env }
+    fails { std.os.Errno, std.sys.IoError, tags.StoreFailure } {
+    tags.run_cli()?
+}

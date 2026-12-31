@@ -1,0 +1,85 @@
+namespace desktop
+
+priv fn present_picker(p: picker.State, mut sh: ui.Window, mut scene: ui.Scene<picker.Act>) needs { ui.WindowHost } {
+    let kind = scene.step_host_with(p, mut sh, draw)
+    if !(kind is .Idle) || sh.has_pending_submit() {
+        let active = scene.wants_frame()
+        let _ = sh.present(mut scene, kind, active)
+    }
+}
+
+priv fn frame(mut p: picker.State, mut sh: ui.Window, mut scene: ui.Scene<picker.Act>, mut events: Vec<ui.engine.HostEvent>, mut browser: Option<tags.Browser>) needs { ui.WindowHost, std.sys.Fs } {
+    if picker.refresh_look(mut p.look, std.perf.now_ns()) { scene.invalidate() }
+    present_picker(p, mut sh, mut scene)
+    // Each pass reads the open notes again while their text shows.
+    let wait = if picker.reading(p) { 250 } else { 16 }
+    let n = sh.poll_window(wait, mut events.items.slice_mut(0, 128), mut scene, ui.OutlineText {})
+    route_batch(mut p, mut sh, mut scene, events.items.slice(0, n), mut browser)
+}
+
+priv fn route_batch(mut p: picker.State, mut sh: ui.Window, mut scene: ui.Scene<picker.Act>, events: [ui.engine.HostEvent], mut browser: Option<tags.Browser>) needs { ui.WindowHost, std.sys.Fs } {
+    let query = field_id(p)
+    let reading = picker.reading(p)
+    if !picker.expire(mut p, mut browser) { p.closed = true; return }
+    if reading && !picker.reading(p) { scene.invalidate() }
+    // What the last painted frame offered to run.
+    picker.painted(mut p, p.active)
+    for event in events {
+        if p.closed { break }
+        // Modifier bit 1 is Ctrl, or Command on macOS. A held chord acts once.
+        // Otherwise it could send the notes again or step through layouts and tags.
+        if event.kind == ui.engine.EV_KEY && event.mods & 1 != 0 && event.mods & ui.engine.MOD_REPEAT != 0 && single(event.a) { continue }
+        let was_active = p.active
+        let composing = p.selection == .Composing
+        if event.kind == ui.engine.EV_BLUR || (p.active && p.source.is_some() && scene.focused() != query && !clicking(event.kind, scene)) {
+            picker.blur(mut p)
+            scene.invalidate()
+        }
+        if event.kind == ui.engine.EV_PREEDIT { p.running = false }
+        let next = if p.active { after_input(p.selection, event.kind, event.mods) } else { p.selection }
+        if next != p.selection { p.selection = next; scene.invalidate() }
+        // The macOS single-line editor consumes vertical arrows as caret
+        // movement. Reserve only plain list navigation outside composition.
+        if p.active && !composing && p.preview.is_none() && event.kind == ui.engine.EV_KEY &&
+            (event.mods == 0 || event.mods == ui.engine.MOD_REPEAT) && (event.a == ui.engine.HOST_KEY_DOWN || event.a == ui.engine.HOST_KEY_UP) {
+            picker.navigate(mut p, if event.a == ui.engine.HOST_KEY_DOWN { .Down } else { .Up })
+            scene.invalidate()
+            continue
+        }
+        if !sh.route_event_with(event, mut scene, mut p, draw, update) { p.closed = true; break }
+        let changed = p.pending || p.relayout.is_some()
+        if !picker.settle(mut p, mut browser) { p.closed = true; return }
+        if changed { scene.invalidate() }
+        // A click can move field focus without blurring the window.
+        if was_active && p.active && p.source.is_some() && scene.focused() != query && !clicking(event.kind, scene) {
+            picker.blur(mut p)
+            scene.invalidate()
+        }
+        // Mount the field or refresh composition-dependent shortcuts
+        // before the next event, even within a single poll.
+        if was_active != p.active || composing != (p.selection == .Composing) {
+            present_picker(p, mut sh, mut scene)
+            if p.active && p.source.is_some() && scene.focused() != query {
+                p.closed = true
+                break
+            }
+        }
+    }
+}
+
+// A held button keeps the selection until release. Its act then returns the
+// keyboard to the search field. Any other event in between suspends.
+priv fn clicking(kind: u32, scene: ui.Scene<picker.Act>) -> bool {
+    (kind == ui.engine.EV_DOWN || kind == ui.engine.EV_MOVE || kind == ui.engine.EV_UP) && scene.pressed() != ui.Id.none()
+}
+
+// Enter, O, S, T, L and the digits of tag links.
+priv fn single(code: i32) -> bool {
+    code == 13 || code == 111 || code == 115 || code == 116 || code == 108 || code == 76 || (code >= 49 && code < 49 + picker.LINKS.to_i32())
+}
+
+priv fn field_id(p: picker.State) -> ui.Id {
+    let root = ui.key("picker")
+    let row = if p.source.is_some() { root } else { root.child("head") }
+    row.child("entry").child("query")
+}

@@ -1,0 +1,62 @@
+namespace embeddings
+
+priv fn retained(move positions: Vec<u64>) -> Metadata {
+    Metadata {
+        role: .Document, positions: move positions, truncated: true,
+        model_revision: "projection-1", space_id: "toy-plane"
+    }
+}
+
+test "project selected hidden rows in output by input orientation" {
+    // W maps (a,b,c) to (a+c,b-c). Skip the zero row before normalization.
+    let w = Matrix.from_vec(2, 3, [1.0,0.0,1.0, 0.0,1.0,-1.0], 24)?
+    let h = Matrix.from_vec(3, 3, [2.0,5.0,1.0, 0.0,0.0,0.0, -5.0,4.0,1.0], 36)?
+    let e = project(h, w, retained([0,2]), 32)?
+    let expected: Vec<f32> = [0.6,0.8,-0.8,0.6]
+    assert e.matrix().values() == expected.view_of()
+    assert e.matrix().width() == 2 && e.matrix().rows() == 2
+    assert e.metadata().positions == [0,2] && e.metadata().truncated
+    assert e.metadata().role is .Document
+    assert e.metadata().space_id == "toy-plane"
+    assert e.metadata().model_revision == "projection-1"
+}
+
+test "projection rejects an invalid selection budget or late zero without changing inputs" {
+    let w = Matrix.from_vec(1, 2, [1.0,-1.0], 8)?
+    let h = Matrix.from_vec(2, 2, [3.0,4.0, 2.0,2.0], 16)?
+    let other = Matrix.from_vec(1, 1, [1.0], 4)?
+    assert try { let _ = project(h, other, retained([0]), 12)?; false } catch { ProjectionError.WidthMismatch => true, _ => ? }
+    assert try { let _ = project(h, w, retained([]), 12)?; false } catch { MatrixError.InvalidShape => true, _ => ? }
+    assert try { let _ = project(h, w, retained([2,0]), 16)?; false } catch { EmbeddingError.PositionOrder => true, _ => ? }
+    assert try { let _ = project(h, w, retained([0,2]), 16)?; false } catch { MatrixError.RowOutOfBounds => true, _ => ? }
+    assert try { let _ = project(h, w, retained([0,1]), 15)?; false } catch { MatrixError.OverBudget => true, _ => ? }
+    assert try { let _ = project(h, w, retained([0,1]), 16)?; false } catch { ProjectionError.ZeroProjection => true, _ => ? }
+    assert project(h, w, retained([0]), 12)?.matrix().values()[0] == -1.0
+}
+
+test "widen products and normalize before narrowing extreme finite values" {
+    let hi = std.f32.MAX
+    let lo = std.f32.MIN_POSITIVE
+    let h = Matrix.from_vec(2, 2, [hi,0.0, 0.0,-lo], 16)?
+    let w = Matrix.from_vec(2, 2, [hi,0.0, 0.0,lo], 16)?
+    let e = project(h, w, retained([0,1]), 32)?
+    let expected: Vec<f32> = [1.0,0.0,0.0,-1.0]
+    assert e.matrix().values() == expected.view_of()
+}
+
+test "document mask selects contextual states without compacting input positions" {
+    let late = tiny_late()?
+    let pieces: Vec<str> = ["a", "!", "b"]
+    let tokens = late.encode_pieces(.Document, pieces)?
+    let hidden = Matrix.from_vec(tokens.ids.len(), 1, [1.0,-2.0,0.0,3.0], 16)?
+    let weights = Matrix.from_vec(1, 1, [1.0], 4)?
+    let info = Metadata {
+        role: .Document, positions: move tokens.positions, truncated: tokens.truncated,
+        model_revision: "projection-1", space_id: "toy-line"
+    }
+    let e = project(hidden, weights, move info, 20)?
+    let expected: Vec<f32> = [1.0,-1.0,1.0]
+    assert e.matrix().values() == expected.view_of()
+    assert e.metadata().positions == [0,1,3]
+    assert !e.metadata().truncated
+}

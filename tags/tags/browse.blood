@@ -1,0 +1,235 @@
+namespace tags
+
+// A read-only session. A grant belongs to this exact catalogue snapshot.
+pub struct Browser {
+    dir: str
+    catalogue: Catalogue
+    search: Search = Search {}
+    // Whether the last check could read the catalogue at all.
+    pub readable: bool = true
+}
+
+pub struct Results {
+    pub status: str
+    // Refused because something changed since the last request.
+    pub refused: bool = false
+    // What to do next, shown with the status when there are no rows.
+    pub help: str = ""
+    pub rows: Vec<Row> = []
+    // Passages come before any additional tag-only rows.
+    pub passages: u64 = 0
+}
+
+// A tag, an item or a passage of an item. `text` is the passage's own words or
+// the item's tags. `rank` says why a passage is placed where it is. `links` are
+// the tags to visit next: the item's own, or those filed under a listed tag.
+@derive(Eq)
+pub struct Row {
+    pub item: Option<u64> = .None
+    pub title: str
+    pub text: str = ""
+    pub rank: str = ""
+    pub links: Vec<str> = []
+    // Where a passage is, as `file [start..end]`. Two rows can look the same.
+    pub place: str = ""
+}
+
+priv fn item_tags(c: Catalogue, item: u64) -> Vec<str> {
+    let names = [c.tags[t].name.clone() for t in c.objects[item].tags]
+    names.sort()
+    names
+}
+
+priv fn passage_row(c: Catalogue, item: u64, loc: Location, move rank: str) -> Row {
+    let heading = loc.section.heading
+    Row {
+        item: .Some(item), title: if heading == "(unheaded)" { loc.relative.clone() } else { heading.clone() },
+        text: summary(loc.section.text, 80), rank, links: item_tags(c, item),
+        place: "${loc.relative} [${loc.section.start}..${loc.section.end}]"
+    }
+}
+
+// Rows from different notes can share a heading. A narrow screen may cut them
+// before their words differ, so those rows start with the note's own name.
+priv fn name_notes(mut rows: Vec<Row>, previews: [Preview]) {
+    let owners: Map<str, str> = Map.new()
+    let shared: Set<str> = Set.new()
+    for p in previews {
+        let heading = p.location.section.heading
+        let note = owners.get(heading) ?? p.location.relative
+        if note != p.location.relative { let _ = shared.insert(heading.clone()) }
+        owners.insert(heading.clone(), note.clone())
+    }
+    for i in 0..previews.len() {
+        let loc = previews[i].location
+        if rows[i].title != loc.relative && shared.contains(loc.section.heading) { rows[i].title = "${loc.relative} · ${rows[i].title}" }
+    }
+}
+
+// Passages of one section can start with the same words. Those rows start at the
+// last word they share. Rows that still show the same words end with their range.
+priv fn tell_apart(mut rows: Vec<Row>, previews: [Preview]) {
+    let order: Vec<(str, str, u64)> = []
+    for i in 0..previews.len() {
+        let loc = previews[i].location
+        order.push(("${loc.relative}\n${loc.section.heading}", one_line(loc.section.text), i))
+    }
+    // Sorted, the passage that shares the most is always next to it.
+    order.sort()
+    for n in 0..order.len() {
+        let (section, text, i) = order[n]
+        let shared: u64 = 0
+        for near in [n - std.num.min(n, 1), std.num.min(n + 1, order.len() - 1)] {
+            if near == n || order[near].0 != section { continue }
+            if order[near].1 == text { shared = 0; break }
+            shared = std.num.max(shared, common_start(text, order[near].1))
+        }
+        if shared >= 20 { rows[i].text = "…${summary(text[last_word(text, shared)..].clone(), 80)}" }
+    }
+    let shown: Map<(str, str), u64> = Map.new()
+    for (section, _, i) in order {
+        let key = (section.clone(), rows[i].text.clone())
+        let count = shown.get(key) ?? 0
+        shown.insert(move key, count + 1)
+    }
+    for (section, _, i) in order {
+        let loc = previews[i].location
+        if (shown.get((section.clone(), rows[i].text.clone())) ?? 0) > 1 { rows[i].text.push(" [${loc.section.start}..${loc.section.end}]") }
+    }
+}
+
+priv fn common_start(a: str, b: str) -> u64 {
+    let n: u64 = 0
+    while n < a.len() && n < b.len() && std.text.byte(a, n) == std.text.byte(b, n) { n += 1 }
+    n
+}
+
+// Where the word at `at` starts, or twelve characters back in a long one.
+priv fn last_word(text: str, at: u64) -> u64 {
+    let start = text.floor_char_boundary(at)
+    for _ in 0..12 {
+        if start == 0 { break }
+        let before = std.text.prev_grapheme(text, start)
+        if start < text.len() && text[before..start] == " " { break }
+        start = before
+    }
+    start
+}
+
+pub fn browser(dir: str, grants: [str]) -> Option<Browser> needs { std.sys.Fs } {
+    if !directory(dir) { return .None }
+    let .Some(c) = open_store(std.path.join(dir, "catalogue.fibril")) else { return .None }
+    let b = Browser { dir: dir.clone(), catalogue: move c }
+    if grants.len() == 0 { return .Some(move b) }
+    if grants.len() < 3 || grants.len() % 2 == 0 || !directory(grants[0]) { return .None }
+    let info = std.sys.Fs.lstat(grants[0]) ?? { return .None }
+    b.search.root = grants[0].clone()
+    b.search.root_id = info.file_id()
+    let i: u64 = 1
+    while i < grants.len() {
+        let .Some(handle) = object_id(b.catalogue, grants[i]) else { return .None }
+        // A case collision revokes every grant. If it is the last grant, open
+        // for tag browsing without note access. Any other refusal adds nothing.
+        let before = b.search.notes.len()
+        let _ = grant_note(mut b.search, b.catalogue, handle, grants[i+1]) ?? ""
+        if b.search.notes.len() == before { return .None }
+        i += 2
+    }
+    .Some(move b)
+}
+
+// A changed catalogue closes every note and refuses this request. Later ones
+// use the new catalogue, so tags can be browsed again without reopening.
+pub fn current(mut b: Browser) -> bool needs { std.sys.Fs } {
+    if directory(b.dir) && open_store(std.path.join(b.dir, "catalogue.fibril")) is .Some(now) {
+        b.readable = true
+        if now == b.catalogue { return refresh(mut b.search) }
+        b.catalogue = move now
+    } else { b.readable = false }
+    revoke(mut b.search)
+    false
+}
+
+pub fn changed(b: Browser) -> Results {
+    if !b.readable { return Results { refused: true, status: "The catalogue cannot be read", help: "Check that its folder is there and undamaged, then search again." } }
+    let help = if has_notes(b) { "Search again to continue. Reopen to use a changed note." } else { "Search again to browse tags. Reopen to search notes." }
+    Results { refused: true, status: "Tags or notes changed", help }
+}
+
+pub fn has_notes(b: Browser) -> bool { !b.search.notes.is_empty() }
+
+pub fn lookup(mut b: Browser, text: str) -> Results needs { std.sys.Fs } {
+    invalidate(mut b.search)
+    if !current(mut b) { return changed(b) }
+    let query = text.trim()
+    let scope: Scope = .All
+    if query.starts_with("#") {
+        let end = query.find(" ") ?? query.len()
+        let path = query[1..end].clone()
+        if !valid(path) { return Results { status: "Type a tag after #", help: "For example, #home or #home sink." } }
+        scope = .Tagged(move path)
+        query = query[end..].trim()
+    }
+    let result = Results { status: "" }
+    if query.is_empty() && scope is .All {
+        let names = [tag.name.clone() for tag in b.catalogue.tags]
+        names.sort()
+        for name in names {
+            let under = "$name/"
+            result.rows.push(Row { title: "#$name", links: [n.clone() for n in names if n.starts_with(under)] })
+        }
+        result.status = if result.rows.is_empty() { "No tags yet" } else { "Enter  Browse tag · or type #tag words" }
+        result.help = "Create one in Hound, then search again."
+        return result
+    }
+    let tagged = tagged_objects(b.catalogue, scope)
+    if tagged.is_empty() && scope is .Tagged(_) {
+        return Results { status: "Nothing has that tag", help: "Check the spelling and capitals, or clear the search to list every tag." }
+    }
+    let seen: Vec<u64> = []
+    let gap = ("", "")
+    if !query.is_empty() {
+        let .Some(r) = begin(mut b.search, b.catalogue, query, scope, std.u64.MAX) else {
+            return Results { status: "Check the tag and words" }
+        }
+        let hits = rank(r.input)
+        if !current(mut b) { return changed(b) }
+        let empty = r.input.passages.is_empty()
+        let failed = accept_page(mut b.search, b.catalogue, r, hits).is_some()
+        for preview in b.search.previews {
+            let .Some(i) = by_id(b.catalogue, preview.location.object) else { return changed(b) }
+            let rank = if preview.score == 1 { "1 word matches" } else { "${preview.score} words match" }
+            result.rows.push(passage_row(b.catalogue, i, preview.location, rank))
+            seen.push(i)
+        }
+        name_notes(mut result.rows, b.search.previews)
+        tell_apart(mut result.rows, b.search.previews)
+        result.passages = result.rows.len()
+        gap = if failed { ("Search failed", "Search again.") }
+            else if b.search.notes.is_empty() { ("No notes open to search", "Browse a #tag, or reopen with the notes you want.") }
+            else if empty { ("No searchable notes here", "Drafts, proposals and replaced notes are left out.") }
+            else if result.passages == 0 { ("No matching passages", "Try fewer or different words.") }
+            else { ("Enter previews a passage", "") }
+    }
+    for i in tagged {
+        if seen.contains(i) { continue }
+        let names = item_tags(b.catalogue, i)
+        result.rows.push(Row { item: .Some(i), title: b.catalogue.objects[i].kind.clone(), text: std.text.join(names, ", "), links: names.clone() })
+    }
+    let (missing, help) = gap
+    if result.rows.is_empty() { return Results { status: missing, help } }
+    result.status = "Tagged ${tagged.len()} · Passages ${result.passages}"
+    if !missing.is_empty() { result.status.push(" · $missing") }
+    result
+}
+
+pub fn read_passage(mut b: Browser, number: u64) -> Option<str> needs { std.sys.Fs } {
+    if !current(mut b) || number == 0 || number > b.search.previews.len() { return .None }
+    let loc = b.search.previews[number-1].location
+    if !authorized(b.search, loc) { return .None }
+    .Some(reviewed_excerpt(b.search, b.catalogue, loc))
+}
+
+pub fn revoke_notes(mut b: Browser) {
+    revoke(mut b.search)
+}

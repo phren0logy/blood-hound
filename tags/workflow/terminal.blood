@@ -1,0 +1,130 @@
+namespace tags_workflow
+
+// Drives the terminal picker inside a private tmux server. No existing session,
+// configuration or shell profile is read.
+priv struct Tmux { dir: str, out: str }
+
+priv fn tmux(t: Tmux, move args: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("/usr/bin/tmux")
+    cmd.args = ["-S", "${t.dir}/tmux", "-f", "/dev/null"]
+    for a in args { cmd.args.push(a.clone()) }
+    cmd.env = .Some(["HOME=${t.dir}", "PATH=/usr/bin", "LANG=C.UTF-8", "TERM=xterm-256color", "SHELL=/usr/bin/sh"])
+    cmd.timeout_ns = 5000000000
+    std.sys.Process.run(cmd)?.stdout.clone()
+}
+
+priv fn shows(t: Tmux, text: str) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.sys.Nonzero } {
+    let seen = ""
+    for _ in 0..150 {
+        seen = tmux(t, ["capture-pane", "-p", "-t", "trial"])?
+        if seen.contains(text) { return true }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    std.sys.Stdio.eprintln("expected $text, got\n$seen")
+    false
+}
+
+// Standard output goes to a file, so the screen draws on standard error.
+// Without exit-empty off, ending a session stops the server while the next one starts.
+priv fn start(t: Tmux, binary: str, args: str) needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, std.sys.Nonzero } {
+    std.sys.write_text(t.out, "")?
+    let _ = tmux(t, ["new-session", "-d", "-s", "trial", "-x", "100", "-y", "30", "$binary $args >${t.out}; echo exit=$$?; sleep 30", ";", "set-option", "-s", "exit-empty", "off"])?
+}
+
+priv fn keys(t: Tmux, move names: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let args: Vec<str> = ["send-keys", "-t", "trial"]
+    for n in names { args.push(n.clone()) }
+    let _ = tmux(t, move args)?
+}
+
+priv fn terminal_trial(binary: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.sys.Nonzero, std.Malformed } {
+    if !binary.starts_with("/") || binary.contains(" ") { return false }
+    let temp = std.r#test.TempDir.with_prefix("fibril-tty")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let dir = temp.path().clone()
+    let t = Tmux { dir: dir.clone(), out: "$dir/out" }
+    if status("--init", dir)? != .Code(0) { return false }
+    let reg = api(dir, r#"{"version":1,"op":"register","revision":0,"app":"marrow","account":"isolated","key":"tty"}"#)?
+    let id = first_id(reg) ?? { return false }
+    if !session("create 1 file fs - seed\ncreate-tag 2 1 afé/Δ\ncreate-tag 4 1 café/Δ\nquit\n", dir)?.ends_with("rev 6\n") { return false }
+    let catalogue = std.sys.Fs.read("$dir/catalogue.fibril")?
+    defer { let _: Option<str> = try tmux(t, ["kill-server"]) }
+    for mode in ["cancelled", "browse", "ok"] {
+        start(t, binary, if mode == "browse" { dir } else { "$dir $id" })?
+        if mode == "browse" {
+            if !shows(t, "Find tagged items")? { return false }
+            if !carries(t)? { return false }
+            keys(t, ["#café/Δ", "Enter"])?
+            if !shows(t, "file · afé/Δ, café/Δ")? { return false }
+            keys(t, ["C-l"])?
+            if !shows(t, "Press")? { return false }
+            keys(t, ["Escape"])?
+            if !shows(t, "Enter Search")? { return false }
+            keys(t, ["Escape"])?
+        } else {
+            if !shows(t, "1 of 2")? { return false }
+            // Neither Enter nor the attach key accepts a suggestion.
+            keys(t, ["café", "Enter", "C-s"])?
+            if !shows(t, "1 of 1")? { return false }
+            if mode == "ok" {
+                keys(t, ["Down"])?
+                if !shows(t, "Ctrl+S  Attach café/Δ")? { return false }
+                keys(t, ["C-s"])?
+            } else { keys(t, ["Escape"])? }
+        }
+        let (code, reply): (u8, str) = if mode == "ok" { (0u8, "ok\n") } else if mode == "browse" { (0, "") } else { (2, "cancelled\n") }
+        if !shows(t, "exit=$code")? { return false }
+        if std.sys.Fs.read_text(t.out)? != reply { std.sys.Stdio.eprintln("wrong reply for $mode"); return false }
+        if mode != "ok" && std.sys.Fs.read("$dir/catalogue.fibril")? != catalogue { std.sys.Stdio.eprintln("$mode changed the catalogue"); return false }
+        let _ = tmux(t, ["kill-session", "-t", "trial"])?
+        std.sys.Stdio.eprintln("ok: terminal $mode")
+    }
+    if !multilingual(t, binary)? { return false }
+    std.sys.Stdio.eprintln("ok: terminal multilingual search")
+    session("get 0\nquit\n", dir)?.ends_with("[café/Δ]\nrev 7\n")
+}
+
+// Cancel once, then write the first listed tag to a file.
+priv fn carries(t: Tmux) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.sys.Nonzero } {
+    keys(t, ["Enter"])?
+    if !shows(t, "Ctrl+S Carry tag")? { return false }
+    keys(t, ["C-s"])?
+    if !shows(t, "Ctrl+G Write this file")? { return false }
+    keys(t, ["Escape"])?
+    if !shows(t, "Ctrl+S Carry tag")? || carried_file(t.dir)?.is_some() { return false }
+    keys(t, ["C-s"])?
+    if !shows(t, "Ctrl+G Write this file")? { return false }
+    keys(t, ["C-g"])?
+    if !shows(t, "Tag file written")? || carried_file(t.dir)?.is_none() { return false }
+    keys(t, ["C-o"])?
+    if !shows(t, "Review a file")? { return false }
+    keys(t, ["Enter"])?
+    if !shows(t, "Ctrl+G Accept these tags")? || !shows(t, "nothing new")? { return false }
+    keys(t, ["Escape"])?
+    if !shows(t, "Review a file")? { return false }
+    keys(t, ["Escape"])?
+    shows(t, "Ctrl+S Carry tag")?
+}
+
+// Folding shortens ẞ and the Kelvin sign and lengthens Ⱥ. The second and third
+// passages tie, and the second one is chosen.
+priv fn multilingual(t: Tmux, binary: str) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, std.sys.Nonzero } {
+    let note = "# Straẞe\n\nẞ CAFÉ—ΟΔΟΣ ПРУД\n\n\u{212a} 東京 «CAFÉ» Ⱥ\n\nẞ ПРУД ΟΔΟΣ\n\nⱾ cafe 東京駅"
+    std.sys.write_text("${t.dir}/two.md", note)?
+    start(t, binary, "${t.dir} --notes ${t.dir} 1 two.md")?
+    if !shows(t, "Find tagged items")? { return false }
+    keys(t, ["#café/Δ café οδος пруд 東京 café", "Enter"])?
+    if !shows(t, "Passages 3")? { return false }
+    keys(t, ["Down", "Enter"])?
+    if !shows(t, "[43..66]")? || !shows(t, "«CAFÉ» Ⱥ")? { return false }
+    std.sys.write_text("${t.dir}/two.md", note.replace("cafe", "cave"))?
+    if !shows(t, "Tags or notes changed")? { return false }
+    if tmux(t, ["capture-pane", "-p", "-t", "trial"])?.contains("«CAFÉ»") { return false }
+    keys(t, ["Escape"])?
+    // The message above also offers Enter. Only the start screen offers Close.
+    if !shows(t, "Esc Close")? { return false }
+    keys(t, ["Escape"])?
+    if !shows(t, "exit=0")? { return false }
+    let _ = tmux(t, ["kill-session", "-t", "trial"])?
+    true
+}

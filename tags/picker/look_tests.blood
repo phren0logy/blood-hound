@@ -1,0 +1,94 @@
+namespace picker
+
+test "each task keeps its own layout until one is used for all" {
+    let l = Layouts {}
+    assert l.choose == .Relay && l.browse == .Sonar && l.read == .Press
+    l = l.change(.Browse, .Next)
+    assert l == Layouts { browse: .Press }
+    l = l.change(.Browse, .Next).change(.Choose, .Next)
+    assert l == Layouts { choose: .Sonar, browse: .Relay }
+    assert l.change(.Read, .All) == Layouts { choose: .Press, browse: .Press, read: .Press }
+}
+
+test "a layout change is remembered without undoing another window" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/db")?
+        let one = open_look("/db")
+        let two = open_look("/db")
+        assert one.layouts == Layouts {} && !std.sys.Fs.exists("/db/layouts.json")?
+        relayout(mut one, .Browse, .Next)
+        relayout(mut two, .Choose, .Next)
+        assert !one.unsaved && !two.unsaved
+        let both = Layouts { choose: .Sonar, browse: .Press }
+        assert read_layouts("/db/layouts.json") == .Some(both)
+        // The other window follows at its next half-second check, not before.
+        assert !refresh_look(mut one, 1) && one.layouts != both
+        assert refresh_look(mut one, 500000001) && one.layouts == both
+        assert open_look("/db").layouts == both
+        relayout(mut two, .Read, .All)
+        assert open_look("/db").layouts == Layouts { choose: .Press, browse: .Press, read: .Press }
+    }
+}
+
+test "a layout that cannot be saved still shows and never replaces the file" {
+    let damaged: Vec<str> = ["", "{", r#"{"choose":"Relay","browse":"Tiles","read":"Press"}"#, "[]"]
+    for text in damaged {
+        provide { std.sys.MemFs, std.sys.Env.Test } {
+            std.sys.Fs.make_dir_all("/db")?
+            std.sys.write_text("/db/layouts.json", text)?
+            let look = open_look("/db")
+            assert look.layouts == Layouts {}
+            relayout(mut look, .Browse, .Next)
+            assert look.unsaved && look.layouts.browse == .Press
+            assert std.sys.Fs.read("/db/layouts.json")?.to_str()? == text
+            // A later check must not take the shown layout away.
+            assert !refresh_look(mut look, 500000001) && look.layouts.browse == .Press
+            std.sys.Fs.remove("/db/layouts.json")?
+            relayout(mut look, .Browse, .Next)
+            assert !look.unsaved && read_layouts("/db/layouts.json") == .Some(Layouts { browse: .Relay })
+        }
+    }
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/db")?
+        let look = open_look("/db")
+        let held = std.sys.Fs.lock_path("/db/layouts.json")?
+        relayout(mut look, .Read, .Next)
+        std.sys.Fs.Lock.release(move held)
+        assert look.unsaved && look.layouts.read == .Relay && !std.sys.Fs.exists("/db/layouts.json")?
+        assert !refresh_look(mut look, 500000001) && look.layouts.read == .Relay
+        relayout(mut look, .Read, .Next)
+        assert !look.unsaved && read_layouts("/db/layouts.json") == .Some(Layouts { read: .Sonar })
+    }
+}
+
+test "layouts without a file stay in memory" {
+    provide { std.sys.MemFs } {
+        let look = Look {}
+        relayout(mut look, .Choose, .Next)
+        assert !look.unsaved && look.layouts.choose == .Sonar
+        assert !refresh_look(mut look, 500000001) && look.layouts.choose == .Sonar
+    }
+}
+
+test "a theme caught halfway through a change keeps the last good colors" {
+    let whole = "# theme\nbackground = \"#101010\"\nforeground = \"#f0f0f0\"\naccent = \"#ff8800\"\nselection = \"#303030\"\ncolor0 = \"#000000\"\n"
+    let colors = Palette { bg: 0x101010, ink: 0xf0f0f0, accent: 0xff8800, selection: 0x303030 }
+    assert read_palette(whole) == .Some(colors)
+    let refused: Vec<str> = [
+        "", whole.replace("selection = \"#303030\"\n", ""), whole.replace("#ff8800", "#ff88"),
+        whole.replace("#ff8800", "#ff88zz"), whole.replace("\"#ff8800\"", "#ff880000"),
+        whole.replace("#f0f0f0", "#101010"), "${whole}accent = \"#00ff00\"\n"
+    ]
+    for text in refused { assert read_palette(text).is_none() }
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/theme")?
+        let look = Look { theme: "/theme/colors.toml" }
+        assert !refresh_look(mut look, 0) && look.palette == Palette {}
+        std.sys.write_text("/theme/colors.toml", whole)?
+        assert refresh_look(mut look, 500000000) && look.palette == colors
+        for i in 0..refused.len() {
+            std.sys.write_text("/theme/colors.toml", refused[i])?
+            assert !refresh_look(mut look, (i + 2) * 500000000) && look.palette == colors
+        }
+    }
+}

@@ -1,0 +1,114 @@
+namespace online
+
+// The service turns each text into one vector. Hound compares them here.
+@derive(std.Json)
+priv struct Plain { model: str, input: Vec<str> }
+@derive(std.Json)
+priv struct WithRole { model: str, input: Vec<str>, input_type: str }
+@derive(std.Json)
+priv struct Part { text: str }
+@derive(std.Json)
+priv struct Content { parts: Vec<Part> }
+@derive(std.Json)
+priv struct One { model: str, content: Content }
+@derive(std.Json)
+priv struct Batch { requests: Vec<One> }
+
+priv fn embed(to: Target, job: Job) -> Vec<ranking.MaxSimHit> needs { http.Client } fails { Refused } {
+    let vectors: Vec<Vec<f32>> = []
+    match to.format {
+        .EmbeddingsRoles => {
+            // The role covers a whole request, so the query travels first.
+            let ask = WithRole { model: to.model.clone(), input: [job.query.clone()], input_type: "query" }
+            vectors = listed(post(to, std.json.encode(ask))?, 1, true)?
+            let rest = WithRole { model: to.model.clone(), input: job.texts.clone(), input_type: "document" }
+            for v in listed(post(to, std.json.encode(rest))?, job.texts.len(), true)? { vectors.push(v.clone()) }
+        },
+        .Gemini => {
+            // Gemini Embedding 2 reads the role from these prefixes.
+            let requests: Vec<One> = [one(to, "task: search result | query: ${job.query}")]
+            for text in job.texts { requests.push(one(to, "title: none | text: $text")) }
+            let count = requests.len()
+            vectors = gemini(post(to, std.json.encode(Batch { requests: move requests }))?, count)?
+        },
+        _ => {
+            let input: Vec<str> = [job.query.clone()]
+            for text in job.texts { input.push(text.clone()) }
+            let count = input.len()
+            vectors = listed(post(to, std.json.encode(Plain { model: to.model.clone(), input: move input }))?, count, false)?
+        },
+    }
+    nearest(vectors, job.ids)?
+}
+
+// The first vector is the query.
+priv fn nearest(vectors: [Vec<f32>], ids: [str]) -> Vec<ranking.MaxSimHit> fails { Refused } {
+    let at = [0u64]
+    let pool: Vec<ranking.Candidate> = []
+    for i in 0..ids.len() { pool.push(candidate(ids[i], vectors[i+1], at)) }
+    // This checks every width and value before it scores anything.
+    ranking.rerank(row(vectors[0], at, .Query), ids.len(), pool) ?? { fail .Reply }
+}
+
+priv fn candidate(id: str, v: Vec<f32>, at: [u64]) -> ranking.Candidate from { id, v, at } {
+    ranking.Candidate { id, document: row(v, at, .Document) }
+}
+
+// One reply comes from one model, so both names only need to match.
+priv fn row(v: Vec<f32>, at: [u64], role: ranking.Role) -> ranking.TokenView from { v, at } {
+    ranking.TokenView { role, rows: 1, width: v.len(), values: v.view_of(), positions: at,
+        truncated: false, model_revision: "online", space_id: "online" }
+}
+
+priv fn one(to: Target, move text: str) -> One {
+    One { model: to.model.clone(), content: Content { parts: [Part { text: move text }] } }
+}
+
+// `data[].embedding` with its `index`, in any order.
+priv fn listed(body: str, count: u64, packed: bool) -> Vec<Vec<f32>> fails { Refused } {
+    let out: Vec<Vec<f32>> = Vec.filled(count, [])
+    let rows = std.json.Cursor.new(std.bytes.of_str(body)).field("data") ?? { fail .Reply }
+    let read: u64 = 0
+    while (rows.next_elem() ?? { fail .Reply }) is .Some(row) {
+        let index = (row.field("index") ?? { fail .Reply }).as_u64() ?? { fail .Reply }
+        if index >= count || !out[index].is_empty() { fail .Reply }
+        out[index] = numbers(row.field("embedding") ?? { fail .Reply }, packed)?
+        read += 1
+    }
+    if read != count { fail .Reply }
+    out
+}
+
+// `embeddings[].values`, in request order.
+priv fn gemini(body: str, count: u64) -> Vec<Vec<f32>> fails { Refused } {
+    let out: Vec<Vec<f32>> = []
+    let rows = std.json.Cursor.new(std.bytes.of_str(body)).field("embeddings") ?? { fail .Reply }
+    while (rows.next_elem() ?? { fail .Reply }) is .Some(row) {
+        out.push(numbers(row.field("values") ?? { fail .Reply }, false)?)
+    }
+    if out.len() != count { fail .Reply }
+    out
+}
+
+// A JSON list, or Perplexity's base64 text of signed bytes. Scale to length
+// one because services differ on whether they already do.
+priv fn numbers(value: std.json.Cursor, packed: bool) -> Vec<f32> fails { Refused } {
+    let raw: Vec<f64> = []
+    if (value.kind() ?? { fail .Reply }) == .Str {
+        // Elsewhere base64 can mean another number type.
+        if !packed { fail .Reply }
+        let text = value.as_str() ?? { fail .Reply }
+        for byte in std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard) ?? { fail .Reply } {
+            raw.push(if byte > 127 { byte.to_f64() - 256.0 } else { byte.to_f64() })
+        }
+    } else {
+        raw = value.decode<Vec<f64>>() ?? { fail .Reply }
+    }
+    let squared = 0.0
+    for x in raw { squared += x * x }
+    if !squared.is_finite() || squared <= 0.0 { fail .Reply }
+    let length = squared.sqrt()
+    let out: Vec<f32> = []
+    for x in raw { out.push((x / length).to_f32()) }
+    out
+}

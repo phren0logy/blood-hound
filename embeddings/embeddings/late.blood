@@ -1,0 +1,183 @@
+namespace embeddings
+
+@derive(Copy)
+pub enum TokenError { InvalidVocabulary, InvalidMerge, EmptyInput, SpecialToken, SplitFailed }
+
+@derive(Copy)
+priv struct Merge { priv rank: u64, priv id: u64 }
+
+/// Late 0.6B byte-pair rules for already normalized and split text.
+pub struct Late {
+    priv rules: Map<u64, Merge>
+    priv scanner: regex.Scanner
+    priv special: Vec<str>
+}
+
+pub struct TokenSequence {
+    pub ids: Vec<u64>
+    pub positions: Vec<u64>
+    pub truncated: bool
+}
+
+// The pinned ByteLevel vocabulary puts visible bytes first, then the rest.
+priv fn byte_id(b: u64) -> u64 {
+    if b < 33 { return 188 + b }
+    if b <= 126 { return b - 33 }
+    if b < 161 { return b + 94 }
+    if b <= 172 { return b - 67 }
+    if b == 173 { return 255 }
+    b - 68
+}
+
+priv fn pair_key(left: u64, right: u64) -> u64 { left * 248044 + right }
+
+priv fn read_rules(root: std.json.Cursor) -> Late fails { TokenError, std.json.Bad } {
+    let model = root.field("model")?
+    if model.field("type")?.as_str()? != "BPE" { fail .InvalidVocabulary }
+    let vocab = model.field("vocab")?
+    let ids: Map<str, u64> = Map.new()
+    let used: Set<u64> = Set.new()
+    while vocab.next_field()? is .Some(f) {
+        let word = f.key_str()?
+        let id = f.value.as_u64()?
+        if word.is_empty() || id >= 248044 || !used.insert(id) || ids.contains(word) { fail .InvalidVocabulary }
+        ids.insert(move word, id)
+    }
+    for b in 0..256 {
+        let id = byte_id(b)
+        let code = if id < 188 { b } else { id + 68 }
+        if ids.lookup(std.text.from_scalar(code.to_u32())) != .Some(id) { fail .InvalidVocabulary }
+    }
+    let merges = model.field("merges")?
+    let rules: Map<u64, Merge> = Map.new()
+    while merges.next_elem()? is .Some(entry) {
+        let parts = entry
+        let a = parts.next_elem()? ?? { fail .InvalidMerge }
+        let b = parts.next_elem()? ?? { fail .InvalidMerge }
+        if parts.next_elem()? is .Some(_) { fail .InvalidMerge }
+        let left = a.as_str()?
+        let right = b.as_str()?
+        let x = ids.lookup(left) ?? { fail .InvalidMerge }
+        let y = ids.lookup(right) ?? { fail .InvalidMerge }
+        let id = ids.lookup("$left$right") ?? { fail .InvalidMerge }
+        let key = pair_key(x, y)
+        if rules.contains(key) { fail .InvalidMerge }
+        let rank = rules.len()
+        rules.insert(key, Merge { rank, id })
+    }
+    let added = root.field("added_tokens")?
+    let special: Vec<str> = []
+    while added.next_elem()? is .Some(token) {
+        let content = token.field("content")?.as_str()?
+        if content.is_empty() { fail .InvalidVocabulary }
+        special.push(move content)
+    }
+    let scanner = split_scanner()?
+    Late { rules: move rules, scanner: move scanner, special: move special }
+}
+
+/// Caller selects the pinned tokenizer.json. Load only vocabulary and merges.
+pub fn Late.load(json: [u8]) -> Late fails { TokenError } {
+    let stream = std.json.Cursor.new(json)
+    let root = (stream.next_doc() ?? { fail .InvalidVocabulary }) ?? { fail .InvalidVocabulary }
+    if !stream.at_end() { fail .InvalidVocabulary }
+    read_rules(root) catch {
+        std.json.Bad { .. } => { fail .InvalidVocabulary }
+        _ => ?
+    }
+}
+
+// Scalar reference. Resolve the leftmost pair of minimum rank at each step.
+priv fn encode_piece(late: Late, piece: str) -> Vec<u64> {
+    let ids: Vec<u64> = Vec.from_fn(piece.len()) { i => byte_id(piece.byte(i).to_u64()) }
+    while ids.len() > 1 {
+        let best = Merge { rank: std.u64.MAX, id: 0 }
+        let index: u64 = 0
+        for i in 1..ids.len() {
+            if late.rules.lookup(pair_key(ids[i - 1], ids[i])) is .Some(rule) {
+                if rule.rank < best.rank {
+                    best = rule
+                    index = i
+                }
+            }
+        }
+        if index == 0 { break }
+        ids[index - 1] = best.id
+        let _ = ids.remove_copy(index) ?? { break }
+    }
+    move ids
+}
+
+priv fn punctuation(id: u64) -> bool {
+    id <= 14 || (id >= 25 && id <= 31) || (id >= 58 && id <= 63) || (id >= 90 && id <= 93)
+}
+
+priv fn split_scanner() -> regex.Scanner fails { TokenError } {
+    let pattern = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+    let compiled = regex.pattern_unicode(pattern) ?? { fail .SplitFailed }
+    regex.scanner(compiled)
+}
+
+/// Normalize raw text to Unicode 9 NFC before splitting ordinary tokens.
+pub fn Late.encode(late: Late, role: Role, text: str) -> TokenSequence fails { TokenError } {
+    if std.text.is_ascii(text) { return encode_normalized(late,role,text)? }
+    for token in late.special {
+        if text.contains(token) { fail .SpecialToken }
+    }
+    encode_normalized(late,role,normalize_nfc(text))?
+}
+
+priv fn encode_normalized(late: Late, role: Role, text: str) -> TokenSequence fails { TokenError } {
+    for token in late.special {
+        if text.contains(token) { fail .SpecialToken }
+    }
+    let sequence = prefix(role)
+    let start: u64 = 0
+    while start < text.len() {
+        let end = regex.end(late.scanner, text, start)
+        if end <= start || end > text.len() { fail .SplitFailed }
+        append_piece(late, role, text[start..end], mut sequence)?
+        if sequence.truncated { break }
+        start = end
+    }
+    if sequence.positions.len() == 1 { fail .EmptyInput }
+    move sequence
+}
+
+priv fn prefix(role: Role) -> TokenSequence {
+    TokenSequence {
+        ids: [if role is .Query { 248077 } else { 248078 }],
+        positions: [0],
+        truncated: false
+    }
+}
+
+priv fn append_piece(late: Late, role: Role, piece: str, mut sequence: TokenSequence) fails { TokenError } {
+    if piece.is_empty() { fail .EmptyInput }
+    let query = role is .Query
+    let limit: u64 = if query { 1024 } else { 4096 }
+    if sequence.ids.len() == limit {
+        sequence.truncated = true
+        return
+    }
+    for id in encode_piece(late, piece) {
+        if sequence.ids.len() == limit {
+            sequence.truncated = true
+            return
+        }
+        if query || !punctuation(id) { sequence.positions.push(sequence.ids.len()) }
+        sequence.ids.push(id)
+    }
+}
+
+/// Caller supplies NFC-normalized regex matches without added tokens or a
+/// role prefix. This low-level path does not verify normalization or splitting.
+pub fn Late.encode_pieces(late: Late, role: Role, pieces: [str]) -> TokenSequence fails { TokenError } {
+    let sequence = prefix(role)
+    for piece in pieces {
+        append_piece(late, role, piece, mut sequence)?
+        if sequence.truncated { break }
+    }
+    if sequence.positions.len() == 1 { fail .EmptyInput }
+    move sequence
+}

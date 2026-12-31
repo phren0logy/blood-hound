@@ -1,0 +1,13 @@
+Workspace {
+    toolchain: "0.0.29"
+    members: [
+        "retrieval", "ranking/ranking", "ranking/context", "ranking/workflow", "ranking/lab/interop/joint",
+        "embeddings/embeddings", "embeddings/examples/encode_demo", "embeddings/workflow",
+        "tags/tags", "tags/workflow", "tags/cli", "tags/picker", "tags/console",
+        "tags/desktop", "tags/mobile", "tags/online", "tags/lab/worker", "tags/lab/probe"
+    ]
+    grants: [
+        Grant { source: .Blood, via: ["http", "schedule"], caps: [.Clock] }
+        Grant { source: .Blood, via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

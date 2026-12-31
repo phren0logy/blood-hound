@@ -1,0 +1,12 @@
+Package {
+    name: "worker"
+    version: "0.1.0"
+    entry: "worker.main"
+    caps: [.Fs, .Env, .Stdio, .Random, .Scheduler]
+    deps: [
+        Dep { name: "ranking", caps: [] }
+        Dep { name: "retrieval", caps: [] }
+        Dep { name: "tags", caps: [.Stdio, .Random, .Fs, .Env] }
+        Dep { name: "embeddings", caps: [.Scheduler] }
+    ]
+}

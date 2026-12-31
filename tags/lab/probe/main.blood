@@ -1,0 +1,43 @@
+namespace probe
+
+// Disposable seat only. The picker gives this child no arguments.
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed } {
+    let dir = std.sys.Env.var("HOME") ?? { return 2 }
+    if !dir.contains("/.fibril-seat.") || !std.os.args().is_empty() { return 2 }
+    if std.sys.Env.vars_bytes().len() != 2 || (std.sys.Env.var("BLOOD_THREADS") ?? "") != "4" { return 5 }
+    let input = std.sys.Stdio.read_all_bytes(4096)?.to_str()?
+    let mode = std.sys.Fs.read_text("$dir/mode")?
+    if mode == "retry" {
+        if input != "door\np1 move sink\np2 blue door\n" { return 3 }
+        std.sys.Stdio.write_out("p2 2.5\np1 0.5\n")?
+        return 0
+    }
+    if mode == "partial" {
+        if input != "sink\np1 move sink\np2 blue door\n" { return 3 }
+        std.sys.Stdio.write_out("p1 99\np2 ")?
+        std.sys.write_text("$dir/partial.started", "ok")?
+        std.sys.Clock.sleep(std.time.millis(900))
+        std.sys.write_text("$dir/partial.finished", "ok")?
+        std.sys.Stdio.write_out("98\n")?
+        return 0
+    }
+    if mode == "fail" && input == "sink\np1 move sink\np2 blue door\n" {
+        std.sys.write_text("$dir/fail.started", "ok")?
+        std.sys.Stdio.write_out("p1 99\np2 98\n")?
+        return 4
+    }
+    if input != "sink\np1 move sink\n" { return 3 }
+    if mode != "cancel" && mode != "revoke" && mode != "finish" { return 4 }
+    std.sys.write_text("$dir/$mode.started", "ok")?
+    if mode != "finish" { std.sys.Clock.sleep(std.time.millis(900)) }
+    if mode == "finish" {
+        // More than a typical pipe holds. Completion requires draining stderr.
+        let line = ""
+        for i in 0..1024 { line.push("x") }
+        for i in 0..128 { std.sys.Stdio.eprintln(line) }
+    }
+    std.sys.write_text("$dir/$mode.finished", "ok")?
+    std.sys.Stdio.write_out("p1 1.25\n")?
+    0
+}

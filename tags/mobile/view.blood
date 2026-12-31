@@ -1,0 +1,172 @@
+namespace mobile
+
+@derive(Copy)
+priv struct Pens { mode: picker.Layout, head: ui.StyleId, ink: ui.StyleId, quiet: ui.StyleId, mark: ui.StyleId, picked: ui.StyleId, row: ui.StyleId, bar: ui.StyleId, main: ui.StyleId, main_ink: ui.StyleId, side: ui.StyleId, side_ink: ui.StyleId, passage: ui.StyleId }
+
+priv fn pens(m: Model, mut v: ui.View<Tap>) -> Pens {
+    let c = m.p.look.palette
+    let mode = picker.layout(m.p)
+    let press = mode == .Press
+    let ink = ui.Color.from_rgb(c.ink, 1.0)
+    let bg = ui.Color.from_rgb(c.bg, 1.0)
+    let bold = ui.Font { face: ui.FACE_SEMIBOLD, size_pt: if press { 18.0 } else { 16.0 } }
+    let label = ui.Font { face: ui.FACE_SEMIBOLD, size_pt: 15.0 }
+    Pens {
+        mode,
+        head: v.style(ui.Style { color: .Some(ink), font: ui.Font { face: ui.FACE_SEMIBOLD, size_pt: if press { 20.0 } else { 16.0 } } }),
+        ink: v.style(ui.Style { color: .Some(ink), font: ui.Font { size_pt: 16.0 } }),
+        quiet: v.style(ui.Style { color: .Some(ui.Color.mix_srgb(bg, ink, 0.72)), font: ui.Font { size_pt: 13.0 } }),
+        mark: v.style(ui.Style { color: .Some(ui.Color.from_rgb(c.accent, 1.0)), font: ui.Font { face: ui.FACE_SEMIBOLD, size_pt: 14.0 } }),
+        picked: v.style(ui.Style { color: .Some(if press { bg } else { ink }), font: bold }),
+        row: v.style(ui.Style { radius: 6.0 }),
+        bar: v.style(ui.Style { bg: .Some(if press { ink } else { ui.Color.from_rgb(c.selection, 1.0) }), radius: 6.0 }),
+        main: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(c.accent, 1.0)), radius: 8.0 }),
+        main_ink: v.style(ui.Style { color: .Some(bg), font: label }),
+        side: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(c.selection, 1.0)), radius: 8.0 }),
+        side_ink: v.style(ui.Style { color: .Some(ink), font: label }),
+        passage: v.style(ui.Style { color: .Some(ink), font: ui.Font { size_pt: if press { 19.0 } else { 16.0 } } }),
+    }
+}
+
+priv fn button(mut v: ui.View<Tap>, key: str, label: str, w: ui.Sizing, fill: ui.StyleId, text: ui.StyleId, move tap: Tap) {
+    v.row(key, ui.Box { w, min_h: 52.0, align: .Center, justify: .Center, style: fill }.with_pad_xy(8.0, 6.0)) { mut v => v.text("label", label, text) }
+    v.on_click(move tap)
+}
+
+// A keyboard over a sideways phone leaves room for little more than a row. The
+// buttons then sit beside the search field and the heading gives way.
+priv fn short(m: Model) -> bool { m.height > 0.0 && m.height < 290.0 && m.width >= 480.0 }
+
+// Every button keeps its order and meaning in all three layouts.
+priv fn draw(m: Model, mut v: ui.View<Tap>) {
+    let p = m.p
+    let paper = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(p.look.palette.bg, 1.0)) })
+    v.col("picker", ui.Box { h: .Fill, gap: 8.0, style: paper }.with_pad_all(12.0)) { mut v =>
+        let s = pens(m, mut v)
+        if !m.done.is_empty() {
+            v.text("done", match m.done { "attached" => "Tag attached", "cancelled" => "Nothing changed", _ => "Closed" }, s.head)
+            return
+        }
+        let tight = short(m)
+        if !tight {
+            v.row("head", ui.Box { gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.col("title", ui.Box {}) { mut v => v.text("heading", if p.source is .Some(src) { "Tag draft #${src.handle}" } else { "Find" }, s.head) }
+                v.row("looks", ui.Box { w: .Hug, gap: 8.0 }) { mut v =>
+                    button(mut v, "layout", picker.layout_name(s.mode), .Fixed(88.0), s.side, s.side_ink, .Act(.Layout))
+                    button(mut v, "all", "Use for all", .Fixed(104.0), s.side, s.side_ink, .Act(.LayoutAll))
+                }
+            }
+        }
+        let end = ui.doc.Selection { anchor: p.query.len(), caret: p.query.len() }
+        let hint = if p.source.is_some() { "Tag name or alias" } else { "#tag, words, or #tag words" }
+        // One parent in both forms, so the field keeps its focus and keyboard.
+        v.row("entry", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.platform_field_with_hint("query", "Search", hint, p.query, end, m.rev, false, ui.FieldSpec { h: .Fixed(48.0), font: .Some(ui.Font { size_pt: 16.0 }) })
+            if tight { draw_actions(m, s, mut v) }
+        }
+        if p.source is .Some(src) { draw_choices(m, src, s, mut v) } else { draw_results(m, s, mut v) }
+        if !tight { draw_actions(m, s, mut v) }
+    }
+}
+
+priv fn draw_row(m: Model, j: u64, armed: bool, id: str, label: str, s: Pens, mut v: ui.View<Tap>) {
+    let p = m.p
+    let here = j == p.cursor && !m.missed
+    let mark = if m.missed { "" } else if here { if armed { "●" } else { "○" } } else if s.mode != .Sonar { "" } else if j < p.cursor { "−${p.cursor - j}" } else { "+${j - p.cursor}" }
+    v.row("row$j", ui.Box { min_h: 48.0, gap: 6.0, align: .Center, style: if here { s.bar } else { s.row } }.with_pad_xy(8.0, 6.0)) { mut v =>
+        v.col("at", ui.Box { w: .Fixed(30.0) }) { mut v => v.text("mark", mark, if here { s.picked } else { s.quiet }) }
+        if !id.is_empty() { v.col("id", ui.Box { w: .Fixed(44.0) }) { mut v => v.text("number", id, if here { s.picked } else { s.quiet }) } }
+        // Names wrap, so a long name is never shortened to look like another.
+        v.col("label", ui.Box {}) { mut v => v.text("name", label, if here { s.picked } else { s.ink }) }
+    }
+    v.on_click(.Act(.Pick(j)))
+}
+
+priv const MISSED: str = "Nothing selected · Tap a row again"
+
+priv fn draw_choices(m: Model, source: tags.Selection, s: Pens, mut v: ui.View<Tap>) {
+    let p = m.p
+    let count = p.matches.len()
+    let start = p.cursor / ROWS * ROWS
+    let armed = p.selection == .Selected
+    let status = if m.refused is .Some(code) { refusal(code) }
+        else if p.selection == .Composing { "Finish composing before selecting a tag" }
+        else if picker.notice(p) is .Some((title, _)) { title }
+        else if m.missed { MISSED }
+        else if armed { "Attach ${tags.tag_label(source.choices[p.matches[p.cursor]].name)}?" }
+        else if count > ROWS { "Tap a tag · showing ${std.num.min(ROWS, count - start)} of $count, type to narrow" }
+        else { "Tap a tag to select it" }
+    v.text("status", status, s.mark)
+    v.scroll("rows", ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
+        if m.refused.is_none() {
+            if picker.notice(p) is .Some((_, help)) { v.text("help", help, s.ink) }
+            for j in start..start+ROWS {
+                if j >= count { break }
+                draw_row(m, j, armed, "", picker.choice_label(p, source, j), s, mut v)
+            }
+        }
+    }
+}
+
+priv fn refusal(code: str) -> str {
+    match code {
+        "read_back" => "The save could not be confirmed · Reload to see whether the tag is there",
+        "stale" | "retired_tag" | "unknown_tag" | "unknown_object" => "The catalogue changed · Nothing was attached",
+        _ => "Not attached · Reload and choose again",
+    }
+}
+
+priv fn draw_results(m: Model, s: Pens, mut v: ui.View<Tap>) {
+    let p = m.p
+    let composing = p.selection == .Composing
+    let status = if composing { "Finish composing before searching" }
+        else if m.missed { MISSED }
+        else if p.results is .Some(r) { if p.query.trim().is_empty() && !r.rows.is_empty() { "Tap a tag, then Open" } else { r.status.clone() } }
+        else { "Type a #tag or words, then Search" }
+    v.text("status", status, s.mark)
+    if p.preview is .Some(text) {
+        v.scroll("passage", ui.Box { h: .Fill }) { mut v => v.text("text", text, s.passage) }
+    } else {
+        v.scroll("rows", ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
+            if !composing && picker.notice(p) is .Some((_, help)) { v.text("help", help, s.ink) }
+            if p.results is .Some(r) {
+                let start = p.cursor / ROWS * ROWS
+                for i in start..start+ROWS {
+                    if i >= r.rows.len() { break }
+                    draw_row(m, i, true, picker.row_id(r.rows[i]), picker.row_label(r.rows[i]), s, mut v)
+                }
+                if r.rows.len() > ROWS { v.text("more", "Showing ${std.num.min(ROWS, r.rows.len() - start)} of ${r.rows.len()} · type to narrow", s.quiet) }
+            }
+        }
+    }
+    if s.mode == .Sonar && !composing && !m.missed {
+        let names = picker.links(p)
+        // Links take only the room that a row and the buttons leave.
+        let room: u64 = if m.height >= 470.0 { 3 } else if m.height >= 410.0 { 2 } else if m.height >= 350.0 { 1 } else { 0 }
+        for i in 0..std.num.min<u64>(names.len(), room) {
+            button(mut v, "link$i", "Go to #${tags.tag_label(names[i])}", .Fill, s.side, s.side_ink, .Act(.Follow(i)))
+        }
+    }
+}
+
+priv fn draw_actions(m: Model, s: Pens, mut v: ui.View<Tap>) {
+    let p = m.p
+    let (w, wide): (ui.Sizing, ui.Sizing) = if short(m) { (.Hug, .Fixed(104.0)) } else { (.Fill, .Fill) }
+    v.row("actions", ui.Box { w, gap: 8.0 }) { mut v =>
+        if p.source.is_some() {
+            button(mut v, "back", "Cancel", .Fixed(104.0), s.side, s.side_ink, .Act(.Dismiss))
+            if m.refused.is_some() { button(mut v, "reload", "Reload", wide, s.main, s.main_ink, .Reload) }
+            else if p.selection == .Selected && !m.missed { button(mut v, "main", "Attach", wide, s.main, s.main_ink, .Act(.Apply)) }
+            return
+        }
+        if p.selection == .Composing { return }
+        let root = p.preview.is_none() && p.trail.is_empty() && (p.results.is_none() || p.query.is_empty())
+        button(mut v, "back", if root { "Close" } else { "Back" }, .Fixed(80.0), s.side, s.side_ink, .Act(.Dismiss))
+        if p.notes { button(mut v, "revoke", "Close notes", .Fixed(104.0), s.side, s.side_ink, .Act(.Revoke)) }
+        if p.preview.is_some() || m.missed { return }
+        let action = if p.results is .Some(r) {
+            if r.rows.is_empty() { "Search" } else if p.query.trim().is_empty() || p.cursor < r.passages { "Open" } else { "" }
+        } else { "Search" }
+        if !action.is_empty() { button(mut v, "main", action, wide, s.main, s.main_ink, .Act(.Accept)) }
+    }
+}

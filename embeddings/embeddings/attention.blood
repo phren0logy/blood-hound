@@ -1,0 +1,188 @@
+namespace embeddings
+
+priv fn check_head(q: Matrix, k: Matrix, v: Matrix) fails { MatrixError } {
+    if q.width() != k.width() || q.rows() != k.rows() || q.rows() != v.rows() {
+        fail .InvalidShape
+    }
+}
+
+priv fn dot_product(a: [f32], b: [f32]) -> f64 {
+    let total: f64 = 0.0
+    for i in 0..a.len() { total += a[i].to_f64() * b[i].to_f64() }
+    total
+}
+
+priv fn check_buffers(count: u64, temporary: u64, limit: u64) fails { MatrixError } {
+    let output = count.checked_mul(4) ?? { fail .ByteOverflow }
+    let scratch = temporary.checked_mul(8) ?? { fail .ByteOverflow }
+    let required = output.checked_add(scratch) ?? { fail .ByteOverflow }
+    if required > limit { fail .OverBudget }
+}
+
+@derive(Copy)
+pub enum GateError { InvalidGate }
+
+/// One causal head. Gates hold post-activation decay and update fractions.
+/// Query and key preprocessing belongs to the caller. State starts at zero.
+priv fn delta_attention(q: Matrix, k: Matrix, v: Matrix, gates: Matrix, limit: u64) -> Matrix fails { MatrixError, GateError } {
+    check_head(q, k, v)?
+    if gates.width() != 2 || gates.rows() != q.rows() { fail .InvalidShape }
+    let size = element_count(k.width(), v.width()) ?? { fail .ByteOverflow }
+    check_buffers(v.values().len(), size, limit)?
+    let state: Vec<f64> = Vec.filled(size, 0.0)
+    let output: Vec<f32> = Vec.with_capacity(v.values().len())
+    let scale = 1.0 / q.width().to_f64().sqrt()
+    for i in 0..q.rows() {
+        let key = k.row(i)?
+        let query = q.row(i)?
+        let decay = gates.row(i)?[0].to_f64()
+        let beta = gates.row(i)?[1].to_f64()
+        if decay < 0.0 || decay > 1.0 || beta < 0.0 || beta > 1.0 { fail .InvalidGate }
+        for c in 0..v.width() {
+            let base = c * k.width()
+            let prediction: f64 = 0.0
+            for j in 0..k.width() {
+                state[base + j] *= decay
+                prediction += state[base + j] * key[j].to_f64()
+            }
+            let delta = (v.row(i)?[c].to_f64() - prediction) * beta
+            let read: f64 = 0.0
+            for j in 0..k.width() {
+                state[base + j] += key[j].to_f64() * delta
+                read += state[base + j] * query[j].to_f64()
+            }
+            output.push((read * scale).to_f32())
+        }
+    }
+    Matrix.from_vec(v.rows(), v.width(), move output, limit)?
+}
+
+// Each disjoint chunk reuses one F64 score row. Reserve at least one.
+priv fn attention_chunks(rows: u64, count: u64, limit: u64) -> u64 fails { MatrixError } {
+    check_buffers(count, rows, limit)?
+    if rows < 64 { return 1 }
+    std.num.min(8, (limit - count * 4) / (rows * 8))
+}
+
+/// Flat token rows, consecutive query groups sharing one key/value head.
+priv fn full_attention(q: Matrix, k: Matrix, v: Matrix, width: u64, limit: u64) -> Matrix needs { std.tasks.Tasks } fails { MatrixError } {
+    if width == 0 || k.width() % width != 0 || q.width() % k.width() != 0 ||
+        q.rows() != k.rows() || q.rows() != v.rows() { fail .InvalidShape }
+    let kv_heads = k.width() / width
+    if v.width() % kv_heads != 0 { fail .InvalidShape }
+    let group = q.width() / k.width()
+    let out_width = element_count(v.width(), group) ?? { fail .ByteOverflow }
+    let count = element_count(q.rows(), out_width) ?? { fail .ByteOverflow }
+    let chunks = attention_chunks(q.rows(), count, limit)?
+    // Keep the scalar partition. Each packed chunk needs four score rows and four queries.
+    let pack = group == 4 && can_pack(width,q.rows(),count,limit,chunks)
+    let output: Vec<f32> = Vec.filled(count,0.0)
+    if chunks == 1 {
+        attention_rows(q,k,v,width,pack,0,mut output)
+    } else {
+        let rows = (q.rows() + chunks - 1) / chunks
+        std.tasks.par_for_chunks_mut(mut output, rows*out_width) { index, mut chunk =>
+            attention_rows(q,k,v,width,pack,index*rows,mut chunk)
+        }
+    }
+    Matrix.from_vec(q.rows(), out_width, move output, limit)?
+}
+
+// Avoid four calls per tile when instrumentation changes automatic inlining.
+@inline(always)
+priv fn four_values(x: [f32], c: u64) -> simd<f64,4> {
+    std.simd.f64x4.from_array([x[c].to_f64(), x[c+1].to_f64(), x[c+2].to_f64(), x[c+3].to_f64()])
+}
+
+// One lane per consecutive query head. Keep the feature order of dot_product.
+priv fn shared_scores(row: [f32], k: Matrix, key_start: u64, scale: f64, mut packed: [simd<f64,4>], mut buffer: [f64]) {
+    let width = packed.len()
+    for d in 0..width {
+        packed[d] = std.simd.f64x4.from_array([row[d].to_f64(),row[d+width].to_f64(),
+            row[d+2*width].to_f64(),row[d+3*width].to_f64()])
+    }
+    for j in 0..k.rows() {
+        let key = row_slice(k,j)
+        let dots = packed_dot(packed,key[key_start..key_start+width]).to_array()
+        for h in 0..4 { buffer[h*k.rows()+j] = dots[h]*scale }
+    }
+}
+
+// Inputs have equal row counts and each destination spans whole query rows.
+priv fn attention_rows(q: Matrix, k: Matrix, v: Matrix, width: u64, pack: bool, first: u64, mut output: [f32]) {
+    let group = q.width() / k.width()
+    let value_width = v.width() / (k.width() / width)
+    let lanes: u64 = if pack { 4 } else { 1 }
+    let buffer: Vec<f64> = Vec.filled(q.rows()*lanes, 0.0)
+    let packed = Vec.filled(if pack { width } else { 0 },std.simd.f64x4.splat(0.0))
+    let at: u64 = 0
+    let scale = 1.0 / width.to_f64().sqrt()
+    for i in first..first + output.len() / (v.width()*group) {
+        let row = row_slice(q, i)
+        for head in 0..(q.width() / width) {
+            let start = head * width
+            let key_start = (head / group) * width
+            let lane = head % lanes
+            if pack && lane == 0 {
+                shared_scores(row[start..start+4*width],k,key_start,scale,mut packed,mut buffer)
+            }
+            let offset = lane*k.rows()
+            let peak = std.f64.NEG_INFINITY
+            if pack {
+                for score in buffer[offset..offset+k.rows()] { peak = peak.max(score) }
+            } else {
+                let query = row[start..start + width]
+                for j in 0..k.rows() {
+                    let key = row_slice(k, j)
+                    let score = dot_product(query, key[key_start..key_start + width]) * scale
+                    peak = peak.max(score)
+                    buffer[j] = score
+                }
+            }
+            let sum: f64 = 0.0
+            for j in 0..k.rows() {
+                let weight = (buffer[offset+j] - peak).exp()
+                buffer[offset+j] = weight
+                sum += weight
+            }
+            let scores = buffer[offset..offset+k.rows()]
+            let value_start = (head / group) * value_width
+            weighted_values(v, scores, sum, value_start, mut output[at..at+value_width])
+            at += value_width
+        }
+    }
+}
+
+priv fn weighted_values(v: Matrix, scores: [f64], sum: f64, value_start: u64, mut output: [f32]) {
+    let value_width = output.len()
+    let at: u64 = 0
+    // Adjacent channels share each row lookup. Each lane still visits tokens in order.
+    let c = value_start
+    while c + 16 <= value_start + value_width {
+        let sum0 = std.simd.f64x4.splat(0.0)
+        let sum1 = sum0
+        let sum2 = sum0
+        let sum3 = sum0
+        for j in 0..v.rows() {
+            let x = row_slice(v, j)
+            let weight = std.simd.f64x4.splat(scores[j])
+            sum0 = sum0.add(four_values(x,c).mul(weight))
+            sum1 = sum1.add(four_values(x,c+4).mul(weight))
+            sum2 = sum2.add(four_values(x,c+8).mul(weight))
+            sum3 = sum3.add(four_values(x,c+12).mul(weight))
+        }
+        for block in [sum0,sum1,sum2,sum3] {
+            for lane in block.to_array() {
+                output[at] = (lane / sum).to_f32()
+                at += 1
+            }
+        }
+        c += 16
+    }
+    for channel in c..value_start + value_width {
+        let value: f64 = 0.0
+        for j in 0..v.rows() { value += scores[j] * row_slice(v, j)[channel].to_f64() }
+        output[at] = (value / sum).to_f32()
+        at += 1
+    }
+}

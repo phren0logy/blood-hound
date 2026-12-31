@@ -1,0 +1,7 @@
+namespace tags
+
+priv fn fresh(current: u32, expected: u32) -> bool
+    ensures { accepted => accepted == (current == expected) }
+{
+    current == expected
+}

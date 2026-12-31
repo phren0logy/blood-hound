@@ -1,0 +1,51 @@
+namespace tags
+
+test "tagged answers find a library by meaning and withhold late results" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/db")?
+        std.sys.Fs.make_dir_all("/notes")?
+        std.sys.write_text("/notes/a.md", "borrow outside")?
+        std.sys.write_text("/notes/b.md", "# Room\nlibrary desk\n\nbicycle shed")?
+        assert publish("/db/catalogue.fibril", notes_catalogue()) == .Saved
+        let .Some(b) = browser("/db", ["/notes", "0", "a.md", "1", "b.md"]) else { assert false; return }
+        let query = "#home borrow"
+        assert lookup(mut b, query).passages == 0
+        let words = prepare(mut b, "#home shed")?
+        with_answers(mut b, move words, .None, 12) { hits, omitted =>
+            assert !omitted && hits.len() == 1 && hits[0].hit.passage.text == "bicycle shed"
+            assert hits[0].hit.word_rank == .Some(1) && hits[0].hit.semantic_rank.is_none()
+        }?
+
+        let job = prepare(mut b, query)?
+        assert job.input == "borrow\np2 library desk\np3 bicycle shed\n"
+        let (question, permitted) = encoding_inputs(mut b, job)?
+        assert question == "borrow" && permitted.len() == 2
+        assert permitted[0].id == "p2" && permitted[0].text == "library desk"
+        assert permitted[1].id == "p3" && permitted[1].text == "bicycle shed"
+        let books = Rows { values: [1.0, 0.0], positions: [0] }
+        let bikes = Rows { values: [0.0, 1.0], positions: [0] }
+        let docs = [candidate("p3", bikes), candidate("p2", books)]
+        let vectors = retrieval.Semantic { query: tokens(books, .Query), documents: docs[..], depth: 2 }
+        let delivered = false
+        with_answers(mut b, move job, .Some(vectors.clone()), 12) { hits, omitted =>
+            assert omitted && hits.len() == 1
+            let a = hits[0]
+            assert a.hit.passage.id == "p2" && a.hit.passage.text == "library desk"
+            assert a.hit.word_rank.is_none() && a.hit.semantic_rank == .Some(1)
+            assert a.relative == "b.md" && a.heading == "Room" && a.start == 7 && a.end == 19
+            assert a.digest.len() == 64
+            delivered = true
+        }?
+        assert delivered
+
+        let edited = prepare(mut b, query)?
+        std.sys.write_text("/notes/b.md", "# Room\nlibrary desk\n\nbicycle rack")?
+        assert (try with_answers(mut b, move edited, .Some(vectors.clone()), 12, { _, _ => assert false })) is .Err(.Changed)
+
+        let .Some(fresh) = browser("/db", ["/notes", "0", "a.md", "1", "b.md"]) else { assert false; return }
+        let old = prepare(mut fresh, query)?
+        revoke_notes(mut fresh)
+        assert (try encoding_inputs(mut fresh, old)) is .Err(.Superseded)
+        assert (try with_answers(mut fresh, move old, .Some(vectors), 12, { _, _ => assert false })) is .Err(.Superseded)
+    }
+}

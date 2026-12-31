@@ -1,0 +1,117 @@
+namespace desktop
+
+test "lookalike picker rows confirm and attach each original tag ID" {
+    let names = [r#"p\u{200b}q"#, "pq", "p\u{200b}q", "p\u{202f}q", "p\u{2062}q"]
+    let labels = [r#"p\\u{200b}q"#, "pq", r#"p\u{200b}q"#, r#"p\u{202f}q"#, r#"p\u{2062}q"#]
+    for target in 0..names.len() {
+        provide { std.sys.MemFs, ui.WindowHost } {
+            std.sys.Fs.make_dir_all("/db")?
+            assert picker_cli("--init", "")? == ""
+            let reply = picker_cli("--api", r#"{"version":1,"op":"register","revision":0,"app":"marrow","account":"test","key":"one"}"#)?
+            let id = std.json.Cursor.new(reply).field("objects")?.index(0)?.field("id")?.as_str()?
+            let get = r#"{"version":1,"op":"get","id":"ID"}"#.replace("ID", id)
+            let setup = "create 1 file local - seed\ncreate-tag 2 1 ${names[0]}\ncreate-tag 4 1 ${names[1]}\ncreate-tag 6 1 ${names[2]}\ncreate-tag 8 1 ${names[3]}\ncreate-tag 10 1 ${names[4]}\nalias 12 pq a${names[2]}\nquit\n"
+            assert picker_cli("--store", setup)?.ends_with("rev 13\n")
+            let before = picker_cli("--api", get)?
+            let p = picker.State { source: tags.selection("/db", id) }
+            picker.filter_rows(mut p)
+            let sh = ui.Window.headless(.Dark)
+            defer sh.close()
+            let scene = ui.Scene.new<picker.Act>(540.0, 420.0)
+            let browser: Option<tags.Browser> = .None
+            present_picker(p, mut sh, mut scene)
+            let k = key_event(ui.engine.EV_KEY, 107, 1)
+            let down = key_event(ui.engine.EV_KEY, 63233)
+            route_batch(mut p, mut sh, mut scene, [k], mut browser)
+            let _ = update(mut p, .Changed("a"), ui.Cmds.new())
+            assert marks(p, "○", r#"pq  ·  alias ap\u{200b}q"#)
+            let _ = update(mut p, .Changed(""), ui.Cmds.new())
+            for row in 0..target+1 {
+                route_batch(mut p, mut sh, mut scene, [down], mut browser)
+                assert marks(p, "›", "${labels[row]}")
+                assert offers(p, "${labels[row]}")
+            }
+            assert picker_cli("--api", get)? == before
+            route_batch(mut p, mut sh, mut scene, [key_event(ui.engine.EV_KEY, 13, 1)], mut browser)
+            let .Some(i) = p.chosen else { assert false; return }
+            let .Some(src) = p.source else { assert false; return }
+            assert tags.attach(src, i) == "ok"
+            let read = picker_cli("--api", get)?
+            let tag = std.json.Cursor.new(read).field("objects")?.index(0)?.field("tags")?.index(0)?
+            assert tag.field("name")?.as_str()? == names[target]
+            assert tag.field("id")?.as_str()? == id.replace(":1", ":${2 * target + 3}")
+        }
+    }
+}
+
+test "lookalike escapes preserve multilingual words and joined emoji" {
+    for name in ["café Δ", "東京", "👩‍💻", "می‌روم"] { assert tags.tag_label(name) == name }
+    for c in [0xadu32, 0x2003, 0x200b, 0x200c, 0x200d, 0x202e, 0x202f, 0x2060, 0x2800, 0x3000, 0x3164, 0xfeff, 0xe0041] {
+        let scalar = std.text.from_scalar(c)
+        assert tags.tag_label("a${scalar}b") == "a\\u{${std.text.fmt_hex_u64(c.to_u64(), 4)}}b"
+    }
+    let join = std.text.from_scalar(0x200d)
+    assert tags.tag_label("${join}東${join}${join}京$join") == r#"\u{200d}東\u{200d}\u{200d}京\u{200d}"#
+}
+
+test "lookalike control boundaries keep script and emoji variants readable" {
+    for c in [0x34fu32, 0x115f, 0x1160, 0x2061, 0x2062, 0x206a, 0x206f, 0xffa0, 0x1d173, 0x1d17a] {
+        let scalar = std.text.from_scalar(c)
+        assert tags.tag_label("東${scalar}京") == "東\\u{${std.text.fmt_hex_u64(c.to_u64(), 4)}}京"
+    }
+    for c in [0x17b4u32, 0x17b5, 0x180b, 0x180e, 0x180f, 0xfe00, 0xfe0f, 0xe0100, 0xe01ef] {
+        let scalar = std.text.from_scalar(c)
+        let escape = "\\u{${std.text.fmt_hex_u64(c.to_u64(), 4)}}"
+        assert tags.tag_label("${scalar}q") == "${escape}q"
+        assert tags.tag_label("p${scalar}Q$scalar") == "p${escape}Q$escape"
+    }
+    for name in ["1️⃣", "❤️", "क्‍ष", "👨‍👩‍👧", "東\u{e0100}", "ᠠ\u{180b}", "ក\u{17b4}"] {
+        assert tags.tag_label(name) == name
+    }
+}
+
+// Lay out the picker and report whether this row fits inside the window.
+priv fn row_visible(p: picker.State, row: u64, height: f32) -> bool needs { ui.WindowHost } {
+    let sh = ui.Window.headless(.Dark)
+    defer sh.close()
+    let scene = ui.Scene.new<picker.Act>(540.0, height)
+    present_picker(p, mut sh, mut scene)
+    let list = rows_id(p, 540.0)
+    let (.Some(box), .Some(r)) = (scene.rect_of(list), scene.rect_of(list.child("row$row"))) else { return false }
+    r.y >= box.y && r.y + r.h <= box.y + box.h && box.y + box.h <= height
+}
+
+test "a selected long name stays inside the picker window" {
+    for filler in [0u64, 40, 55, 57, 60, 70, 150, 300] {
+        let stem = ""
+        for i in 0..filler { stem.push(if i % 10 == 9 { "/" } else { "w" }) }
+        provide { std.sys.MemFs, ui.WindowHost } {
+            std.sys.Fs.make_dir_all("/db")?
+            assert picker_cli("--init", "")? == ""
+            let reply = picker_cli("--api", r#"{"version":1,"op":"register","revision":0,"app":"marrow","account":"test","key":"one"}"#)?
+            let id = std.json.Cursor.new(reply).field("objects")?.index(0)?.field("id")?.as_str()?
+            let seed = "create 1 file local - seed\n"
+            for i in 0..8 { seed.push("create-tag ${2 * i + 2} 1 ${stem}x$i\n") }
+            assert picker_cli("--store", "${seed}quit\n")?.ends_with("rev 18\n")
+            let p = picker.State { active: true, source: tags.selection("/db", id) }
+            picker.filter_rows(mut p)
+            for i in 0u64..8 {
+                picker.navigate(mut p, .Down)
+                assert p.cursor == i
+                for look in [picker.Layout.Relay, .Sonar, .Press] {
+                    p.look.layouts.choose = look
+                    assert row_visible(p, i, 420.0)
+                }
+                assert marks(p, "›", "${stem}x$i")
+            }
+        }
+        let rows = [tags.Row { title: "${stem}x$i" } for i in 0..8]
+        let found = picker.State { active: true, results: .Some(tags.Results { status: "Lexical", rows: move rows }) }
+        provide { ui.WindowHost } {
+            for i in 0u64..8 {
+                assert found.cursor == i && row_visible(found, i, 520.0)
+                picker.navigate(mut found, .Down)
+            }
+        }
+    }
+}

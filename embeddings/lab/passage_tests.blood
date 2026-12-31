@@ -1,0 +1,37 @@
+namespace embeddings
+
+// Copy alongside model_tests.blood in a disposable checkout.
+test "independent CPU passage vectors" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.sys.Env.var("AFFINITY_PASSAGES") ?? ""
+        assert !dir.is_empty()
+        let manifest = std.text.from_utf8(checked_asset("$dir/REFERENCE.md",6220,"30906ee9b71ad7b2427c6c4813450015e1a8c68e2b6ffa4f5dda0e59372bac4b")?)?
+        let home = std.sys.Env.var("HOME") ?? ""
+        assert !home.is_empty()
+        let root = "$home/.cache/blood-affinity/7bba8e7cf2075dec747fa8557f41eb90e70361ed"
+        let model = LateCpu.load(std.sys.Fs.read("$root/model.safetensors")?,std.sys.Fs.read("$root/1_Dense/model.safetensors")?,std.sys.Fs.read("$root/tokenizer.json")?)?
+        let q = model.encode(.Query,"red fox?")?
+        let a = model.encode(.Document,"red fox!")?
+        assert model.tokenizer.encode(.Query,"red fox?")?.ids == [248077,1114,37550,30]
+        assert model.tokenizer.encode(.Document,"red fox!")?.ids == [248078,1114,37550,0]
+        assert q.metadata().positions == [0,1,2,3]
+        assert a.metadata().positions == [0,1,2]
+        assert !q.metadata().truncated && !a.metadata().truncated
+        assert q.metadata().space_id == a.metadata().space_id
+        assert compare_rows(manifest,dir,"q",q.matrix(),4,128)? == 0
+        assert compare_rows(manifest,dir,"a",a.matrix(),3,128)? == 0
+
+        let composed = model.encode(.Document,"café 2.")?
+        let decomposed = model.encode(.Document,"café 2.")?
+        assert composed.matrix().values() == decomposed.matrix().values()
+        for text in ["café 2.","café 2."] {
+            assert model.tokenizer.encode(.Document,text)?.ids == [248078,895,56868,220,17,13]
+        }
+        for b in [move composed,move decomposed] {
+            assert b.metadata().space_id == q.metadata().space_id
+            assert b.metadata().positions == [0,1,2,3,4]
+            assert !b.metadata().truncated
+            assert compare_rows(manifest,dir,"b",b.matrix(),5,128)? == 0
+        }
+    }
+}

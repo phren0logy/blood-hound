@@ -1,0 +1,37 @@
+namespace ranking
+
+// Independent judgments fixed before measuring. Each source has one passage.
+priv fn garden() -> Vec<Passage> {
+    [
+        passage("P01", "The Bramblewick garden's shared wheelbarrows must be chained beside the north gate after sunset."),
+        passage("P02", "Volunteers may borrow the long-handled pruning shears only after signing the blue ledger in the potting shed."),
+        passage("P03", "Rain barrel water is reserved for flower beds, while vegetable plots draw from the metered tap."),
+        passage("P04", "Compost deliveries arrive every second Thursday and are unloaded at the gravel pad behind the greenhouse."),
+        passage("P05", "Anyone leaving a plot untended for more than three weeks will receive a reminder before it is offered to the waiting list."),
+        passage("P06", "Surplus produce placed in the green crate before noon on Saturday goes to the Millrace Street pantry."),
+        passage("P07", "The greenhouse heater is switched on only when the overnight forecast drops below four degrees Celsius."),
+        passage("P08", "Seedlings started indoors need a label showing the grower's plot number and the sowing date."),
+        passage("P09", "Gardeners who spot aphids should photograph the affected leaves and notify the pest steward before spraying anything."),
+        passage("P10", "The toolshed key is collected from Odile at the corner bakery and returned there the same day.")
+    ]
+}
+
+priv struct Judgment {
+    question: str
+    source: str
+}
+
+priv fn judgments() -> Vec<Judgment> {
+    [
+        Judgment { question: "Where do I pick up what I need to unlock the place where equipment is stored?", source: "P10" },
+        Judgment { question: "How can I give away extra vegetables so they reach people who need food?", source: "P06" },
+        Judgment { question: "What should I do first if tiny bugs are attacking my plants?", source: "P09" },
+        Judgment { question: "How cold must it be expected to get at night before we warm the glasshouse?", source: "P07" },
+        Judgment { question: "Where does the truckload of soil-enriching material get dropped off?", source: "P04" },
+        Judgment { question: "What happens to my growing space if I neglect it for a month?", source: "P05" },
+        Judgment { question: "Which water source should I use for my carrots?", source: "P03" },
+        Judgment { question: "What paperwork is required to take out the clippers for trimming high or hard-to-reach branches?", source: "P02" },
+        Judgment { question: "What information must I attach to young plants I've raised inside?", source: "P08" },
+        Judgment { question: "Where should the hand carts be secured for the night?", source: "P01" }
+    ]
+}

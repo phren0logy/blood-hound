@@ -1,0 +1,86 @@
+namespace embeddings
+
+test "pinned nine query crosses the attention partition" {
+    let tokens = nine_tokens(.BoundaryQuery)
+    assert tokens.ids.len() == 65 && tokens.positions.len() == 65 && !tokens.truncated
+    assert tokens.ids[0..4] == [248077,64,0,16]
+    assert tokens.ids[62..65] == [15,16,17]
+    for i in 0..65 { assert tokens.positions[i] == i }
+    assert attention_chunks(63,63*4096,ENCODE_BYTES)? == 1
+    assert attention_chunks(64,64*4096,ENCODE_BYTES)? == 8
+    assert attention_chunks(65,65*4096,ENCODE_BYTES)? == 8
+    // One score row leaves no room for parallel chunks or packed heads.
+    // Compare the exact 9B head layout with the normal eight-chunk path.
+    provide { std.tasks.PoolTasks } {
+        let q = irregular(65,4096,7,101)?
+        let k = irregular(65,1024,13,103)?
+        let v = irregular(65,1024,17,211)?
+        let serial = full_attention(q,k,v,256,65*4096*4+65*8)?
+        let parallel = full_attention(q,k,v,256,ENCODE_BYTES)?
+        for i in 0..65*4096 {
+            assert serial.values()[i].to_bits() == parallel.values()[i].to_bits()
+        }
+    }
+}
+
+test "pinned nine role selects marker and punctuation together" {
+    let q = nine_tokens(.Query)
+    let d = nine_tokens(.Document)
+    assert q.ids == [248077,64,0,16] && q.positions == [0,1,2,3]
+    assert d.ids == [248078,64,0,16] && d.positions == [0,1,3]
+    assert !q.truncated && !d.truncated
+    let tail = nine_tokens(.TileQuery)
+    assert tail.ids == [248077,64,0,16,17,18,19,20,21]
+    assert tail.positions == [0,1,2,3,4,5,6,7,8] && !tail.truncated
+}
+
+test "pinned nine replay rejects drift and untrusted bytes" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let raw: Vec<u8> = [0,0,128,63]
+        let sha = std.text.to_hex(std.crypto.sha256(raw).to_vec())
+        let manifest = "\nd1.bin 1 1 $sha\n"
+        std.sys.Fs.write("./d1.bin",raw)?
+        let one = Matrix.from_vec(1,1,[1.0],4)?
+        let wrong = Matrix.from_vec(1,1,[-1.0],4)?
+        nine_compare(".",manifest,"d1",one)?
+        assert try { let _ = nine_compare(".",manifest,"d1",wrong)?; false } catch { TensorError.Layout => true, _ => ? }
+        assert try { let _ = nine_compare(".","\nd1.bin 2 1 $sha\n","d1",one)?; false } catch { TensorError.Inventory => true, _ => ? }
+        std.sys.Fs.write("./d1.bin",[0,0,128,191])?
+        assert try { let _ = nine_compare(".",manifest,"d1",wrong)?; false } catch { TensorError.Inventory => true, _ => ? }
+        std.sys.Fs.write("./manifest.txt",Vec.filled(1190,0u8))?
+        assert try { let _ = nine_reference(".",.Document)?; false } catch { TensorError.Inventory => true, _ => ? }
+    }
+}
+
+test "pinned nine header and sparse ranges" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let raw = std.sys.Fs.read("nine.header")?
+        let spans = nine_header(raw[0..89672])?
+        assert spans.len() == nine_specs().len()
+        assert spans.get("language_model.layers.0.mlp.up_proj.weight")?.end > 4294967296
+        assert (try nine_header(raw[0..89671])) is .Err(.Header)
+        let fd = std.sys.Fs.open("sparse.fixture",.ReadWriteCreateNew)?
+        let result: Option<()> = try sparse_probe(fd,spans)
+        std.sys.Fs.close(move fd)?
+        assert result is .Some(_)
+    }
+}
+
+priv fn sparse_probe(fd: std.os.Fd, spans: Map<str,Entry>) needs { std.sys.Fs, std.r#test.Asserts, std.tasks.Tasks } fails { std.sys.IoError, TensorError, MatrixError, GateError } {
+    let mark: Vec<u8> = [97,98,99]
+    assert std.sys.Fs.write_at(fd,0,mark)? == 3
+    assert file_digest(fd,3)? == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert std.sys.Fs.write_at(fd,NINE_BYTES-3,mark)? == 3
+    assert read_part(fd,NINE_BYTES-3,3)? == mark
+    let x = Matrix.from_vec(1,4096,Vec.filled(4096,0.5),16384)?
+    for i in [0u64,31] {
+        let layer = nine_layer(fd,spans,i)?
+        let y = match layer {
+            .Delta(d) => apply_delta(d,x,ENCODE_BYTES)?,
+            .Full(l) => apply_layer(l,x,ENCODE_BYTES)?
+        }
+        assert y.values() == x.values()
+    }
+    assert try { let _ = read_part(fd,NINE_BYTES-3,4)?; false } catch { TensorError.Layout => true, _ => ? }
+    assert try { let _ = read_part(fd,0,201326593)?; false } catch { TensorError.Layout => true, _ => ? }
+}

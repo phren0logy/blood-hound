@@ -1,0 +1,64 @@
+namespace tags_workflow
+
+@derive(Copy)
+priv enum Want { Proved, Refuted, Rejected }
+
+// A result counts only when Oath embeds the Blood version this workspace runs on.
+priv fn accepted(want: Want, version: str, code: std.sys.Exit, out: str) -> bool {
+    if version.is_empty() || !out.contains("  compiler    Blood $version (") { return false }
+    match want {
+        .Proved => code == .Code(0) && out.starts_with("PROVED  tags.fresh\n"),
+        .Refuted => code == .Code(1) && out.starts_with("REFUTED  tags.fresh\n") && out.contains("ensures_violation"),
+        .Rejected => code == .Code(2) && out.starts_with("UNKNOWN  tags.fresh\n") && out.contains("evidence does not match"),
+    }
+}
+
+priv fn verdict(move args: Vec<str>, want: Want, version: str) -> bool needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let cmd = std.sys.command("blood-oath")
+    cmd.args = move args
+    let output = std.sys.Process.run(cmd) catch { std.sys.Nonzero { output } => output, _ => ? }
+    std.sys.Stdio.eprintln(output.stdout)
+    if !output.stderr.is_empty() { std.sys.Stdio.eprintln(output.stderr) }
+    accepted(want, version, output.status, output.stdout)
+}
+
+// "blood 0.0.26 (#9278c48e, ...)" gives "0.0.26". Anything else gives "".
+priv fn version_of(line: str) -> str {
+    let mark = "blood "
+    if !line.starts_with(mark) { return "" }
+    let rest = line[mark.len()..]
+    rest[..rest.find(" (#") ?? 0].clone()
+}
+
+test "an Oath result from another compiler or for another reason is not accepted" {
+    let version = version_of("blood 0.0.26 (#9278c48e, store vintage #33f2e756)\n")
+    assert version == "0.0.26" && version_of("0.0.26 (#9278c48e)").is_empty() && version_of("blood 0.0.26").is_empty()
+    let proved = "PROVED  tags.fresh\n  compiler    Blood 0.0.26 (5e39bf1)\n"
+    assert accepted(.Proved, version, .Code(0), proved)
+    assert !accepted(.Proved, version, .Code(0), proved.replace("0.0.26", "0.0.25"))
+    assert !accepted(.Proved, version, .Code(2), proved) && !accepted(.Proved, "", .Code(0), proved)
+    let refuted = proved.replace("PROVED", "REFUTED")
+    assert !accepted(.Refuted, version, .Code(1), refuted)
+    assert accepted(.Refuted, version, .Code(1), "$refuted  trap        ensures_violation\n")
+}
+
+priv fn oath() -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.sys.Nonzero, std.Malformed } {
+    let tmp = std.r#test.TempDir.with_prefix("fibril-oath")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let source = "tags/revision.blood"
+    let cert = std.path.join(tmp.path(), "fresh.ocp")
+    let broken = std.path.join(tmp.path(), "broken.blood")
+    let original = std.sys.Fs.read_text(source)?
+    let mutant = original.replace("\n    current == expected\n", "\n    current != expected\n")
+    if original == mutant { return 1 }
+    std.sys.write_text(broken, mutant)?
+    let ask = std.sys.command("blood")
+    ask.args = ["--version"]
+    let version = version_of(std.sys.Process.run(ask)?.stdout)
+    if !verdict(["prove", source.clone(), "tags.fresh", "--out", cert.clone()], .Proved, version)? { return 1 }
+    if !verdict(["replay", source, "tags.fresh", cert.clone()], .Proved, version)? { return 1 }
+    if !verdict(["prove", broken.clone(), "tags.fresh"], .Refuted, version)? { return 1 }
+    if !verdict(["replay", broken, "tags.fresh", cert], .Rejected, version)? { return 1 }
+    std.sys.Stdio.eprintln("ok: revision rule proved and replayed on Blood $version, wrong version refuted")
+    0
+}

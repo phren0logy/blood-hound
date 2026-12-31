@@ -1,0 +1,54 @@
+namespace embeddings
+
+priv fn toy_wordpiece() -> WordPiece {
+    let vocab: Map<str,u64> = Map.new()
+    for token in ["a","ab","##c","##b","!","'","s","-","##a"] {
+        let id = vocab.len()+104
+        vocab.insert(token.clone(),id)
+    }
+    WordPiece { vocab:move vocab }
+}
+
+test "wordpiece takes longest prefixes, separates punctuation and sets segment boundary" {
+    let pair = word_pair(toy_wordpiece()," ABC's!\t", "a-AB\r\n")?
+    assert pair.ids == [101,105,106,109,110,108,102,104,111,105,102]
+    assert pair.split == 7 && !pair.clipped
+}
+
+test "wordpiece rolls back every partial match on an unknown word" {
+    let t = toy_wordpiece()
+    assert word_pair(t,"abcz", "c")?.ids == [101,100,102,100,102]
+    let word = ""
+    for _ in 0..100 { word.push("a") }
+    let exact = word_pair(t,word,"a")?
+    assert exact.split == 102 && exact.ids[100] == 112
+    word.push("a")
+    assert word_pair(t,word,"a")?.ids == [101,100,102,104,102]
+}
+
+test "wordpiece reserves one passage token and the final separator" {
+    let t = toy_wordpiece()
+    let q = ""
+    for _ in 0..508 { q.push("a ") }
+    let exact = word_pair(t,q,"ab")?
+    assert exact.ids.len() == 512 && exact.split == 510 && !exact.clipped
+    assert exact.ids[509..] == [102,105,102]
+    let more = word_pair(t,q,"abc")?
+    assert more.clipped && more.ids == exact.ids
+    assert (try word_pair(t,q,"abc[MASK]")) is .Err(.SpecialToken)
+    assert (try word_pair(t,q,"abc é")) is .Err(.UnsupportedText)
+    q.push("a")
+    assert (try word_pair(t,q,"a")) is .Err(.QueryTooLong)
+}
+
+test "wordpiece refuses invalid vocabulary, blank text, controls and special tokens" {
+    assert (try load_wordpiece([])) is .Err(.InvalidVocabulary)
+    let t = toy_wordpiece()
+    assert (try word_pair(t,"\r\n", "x")) is .Err(.EmptyInput)
+    assert (try word_pair(t,"a", "")) is .Err(.EmptyInput)
+    assert (try word_pair(t,"a\u{0}b", "x")) is .Err(.UnsupportedText)
+    for marker in ["[CLS]","[sep]","[UNK]","[PaD]","[MASK]"] {
+        assert (try word_pair(t,marker, "a")) is .Err(.SpecialToken)
+        assert (try word_pair(t,"a", marker)) is .Err(.SpecialToken)
+    }
+}

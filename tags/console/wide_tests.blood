@@ -1,0 +1,37 @@
+namespace console
+
+// Written by the Avidity maintainers as an independent check.
+test "wide station names stay distinct at 44 columns" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/db")?
+        let pad = ""
+        for _ in 0..10000 { pad.push("0123456789") }
+        let north = "red 東京 北 old station today"
+        let south = "red 東京 南 old station today"
+        let body = "$pad\n\n# 東京駅前案内\n$north\n\n$south\n\nNEIGHBOR"
+        assert body[100023..100055] == north && body[100057..100089] == south
+        std.sys.write_text("/db/two.md", body)?
+        std.sys.write_text("/db/away.md", "red EXCLUDED")?
+        assert cli("--init", "")? == ""
+        assert cli("--store", "create 0 file local - a\ncreate 1 file local - b\ncreate-tag 2 1 home\nquit\n")?.ends_with("rev 4\n")
+        let browser = tags.browser("/db", ["/db", "0", "away.md", "1", "two.md"])
+        let p = picker.State { active: true, notes: true }
+        let s = screen(p)
+        let app = tui.TestApp.new<picker.Act>(44, 18)
+        feed(mut p, mut s, mut app, "#home red\r", mut browser)
+        assert p.results is .Some(r) && r.passages == 2 && r.rows.len() == 2
+        let shown = app.text()
+        assert !shown.contains("EXCLUDED") && !shown.contains("NEIGHBOR")
+        feed(mut p, mut s, mut app, "\r", mut browser)
+        assert p.preview == .Some("two.md · 東京駅前案内 [100023..100055] $north")
+        assert app.contains("[100023..100055]") && !app.contains("NEIGHBOR")
+        feed(mut p, mut s, mut app, "\u{1b}[27u", mut browser)
+        assert p.preview.is_none()
+        feed(mut p, mut s, mut app, "$DOWN\r", mut browser)
+        assert p.preview == .Some("two.md · 東京駅前案内 [100057..100089] $south")
+        assert app.contains("[100057..100089]") && !app.contains("EXCLUDED")
+        let rows = [line.split("#1")[1].trim().clone() for line in shown.split("\n") if line.contains("#1")]
+        assert rows.len() == 2
+        assert rows[0] != rows[1]
+    }
+}

@@ -1,0 +1,65 @@
+namespace embeddings
+
+priv fn tensor(move name: str, move shape: Vec<u64>) -> TensorSpec {
+    TensorSpec { name: move name, dtype: "F32", shape: move shape }
+}
+
+priv fn base_specs() -> Vec<TensorSpec> {
+    let specs: Vec<TensorSpec> = [tensor("language_model.embed_tokens.weight", [248320,1024]), tensor("language_model.norm.weight", [1024])]
+    for i in 0..12 {
+        let layer = "language_model.layers.$i"
+        specs.push(tensor("$layer.input_layernorm.weight", [1024]))
+        specs.push(tensor("$layer.post_attention_layernorm.weight", [1024]))
+        specs.push(tensor("$layer.mlp.down_proj.weight", [1024,3584]))
+        specs.push(tensor("$layer.mlp.up_proj.weight", [3584,1024]))
+        specs.push(tensor("$layer.mlp.gate_proj.weight", [3584,1024]))
+        if i % 2 == 0 {
+            let a = "$layer.linear_attn"
+            specs.push(tensor("$a.A_log", [16]))
+            specs.push(tensor("$a.dt_bias", [16]))
+            specs.push(tensor("$a.conv1d.weight", [6144,1,4]))
+            specs.push(tensor("$a.in_proj_a.weight", [16,1024]))
+            specs.push(tensor("$a.in_proj_b.weight", [16,1024]))
+            specs.push(tensor("$a.in_proj_qkv.weight", [6144,1024]))
+            specs.push(tensor("$a.in_proj_z.weight", [2048,1024]))
+            specs.push(tensor("$a.norm.weight", [128]))
+            specs.push(tensor("$a.out_proj.weight", [1024,2048]))
+        } else {
+            let a = "$layer.self_attn"
+            specs.push(tensor("$a.k_norm.weight", [256]))
+            specs.push(tensor("$a.q_norm.weight", [256]))
+            specs.push(tensor("$a.k_proj.weight", [512,1024]))
+            specs.push(tensor("$a.v_proj.weight", [512,1024]))
+            specs.push(tensor("$a.q_proj.weight", [4096,1024]))
+            specs.push(tensor("$a.o_proj.weight", [1024,2048]))
+        }
+    }
+    for i in 0..12 {
+        let block = "visual.blocks.$i"
+        for name in ["norm1","norm2"] {
+            specs.push(tensor("$block.$name.bias", [768]))
+            specs.push(tensor("$block.$name.weight", [768]))
+        }
+        affine(mut specs, "$block.attn.proj", 768, 768)
+        affine(mut specs, "$block.attn.qkv", 2304, 768)
+        affine(mut specs, "$block.mlp.linear_fc1", 3072, 768)
+        affine(mut specs, "$block.mlp.linear_fc2", 768, 3072)
+    }
+    affine(mut specs, "visual.merger.linear_fc1", 3072, 3072)
+    affine(mut specs, "visual.merger.linear_fc2", 1024, 3072)
+    specs.push(tensor("visual.merger.norm.bias", [768]))
+    specs.push(tensor("visual.merger.norm.weight", [768]))
+    specs.push(tensor("visual.patch_embed.proj.bias", [768]))
+    specs.push(tensor("visual.patch_embed.proj.weight", [768,3,2,16,16]))
+    specs.push(tensor("visual.pos_embed.weight", [2304,768]))
+    move specs
+}
+
+priv fn affine(mut specs: Vec<TensorSpec>, name: str, rows: u64, width: u64) {
+    specs.push(tensor("$name.bias", [rows]))
+    specs.push(tensor("$name.weight", [rows,width]))
+}
+
+priv fn projection_specs() -> Vec<TensorSpec> {
+    [tensor("linear.weight", [128,1024])]
+}

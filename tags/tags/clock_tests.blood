@@ -1,0 +1,80 @@
+namespace tags
+
+// Circulation orders edits with a 64-bit clock. Set the last edit's tick by
+// hand, because no real catalogue gets this far.
+priv fn late(tick: u64) -> Catalogue fails { circulation.InvalidSnapshot } {
+    let c = offline(11)
+    for line in ["create 0 draft marrow profile 7", "create-tag 1 0 home", "create-tag 3 0 work"] { let _ = command(mut c, line) }
+    let raw = c.journal.replica.snapshot()
+    c.journal.replica = circulation.Replica.restore(raw.replace("\"clock\":5", "\"clock\":$tick").replace("\"tick\":5", "\"tick\":$tick"))?
+    c
+}
+
+priv fn typed(line: str) -> std.bytes.Bytes {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_bytes(std.bytes.of_str(line))
+    bytes
+}
+
+test "a full clock refuses every edit and changes nothing" {
+    let full = late(std.u64.MAX - 1)?
+    for line in ["create 5 file local - new", "create-tag 5 0 other", "remove 5 0 home",
+        "alias 5 home house", "rename 5 home house", "merge 5 home work"] {
+        let c = full.clone()
+        assert command(mut c, line) == "revision_exhausted" && c == full
+        // The same edit is the last that fits when its ticks are left. A new
+        // tag needs two, and saves nothing when only one is left.
+        let two = line.starts_with("create-tag ")
+        if two {
+            let short = late(std.u64.MAX - 2)?
+            let unchanged = short.clone()
+            assert command(mut short, line) == "revision_exhausted" && short == unchanged
+        }
+        let last = late(std.u64.MAX - if two { 3 } else { 2 })?
+        let after: u32 = if two { 7 } else { 6 }
+        assert command(mut last, line) != "revision_exhausted" && last.revision == after
+        let kept = last.clone()
+        assert command(mut last, "create $after file local - later") == "revision_exhausted" && last == kept
+        assert decode_store(encode_store(last)) == .Some(move kept)
+    }
+    // An edit that changes nothing needs no tick.
+    let c = full.clone()
+    assert command(mut c, "assign 5 0 home") == "unchanged" && c == full
+}
+
+test "a full clock leaves the saved file alone and a spent confirmation cannot be reused" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/db")?
+        let full = late(std.u64.MAX - 1)?
+        assert publish("/db/catalogue.fibril", full) == .Saved
+        let before = std.sys.Fs.read("/db/catalogue.fibril")?
+        let id = full.objects[0].id.clone()
+        let tag = full.tags[0].ids[0].clone()
+        for request in [r#""op":"register","revision":5,"app":"marrow","account":"profile","key":"8""#,
+            "\"op\":\"create_tag\",\"revision\":5,\"id\":\"$id\",\"name\":\"new\"",
+            "\"op\":\"remove\",\"revision\":5,\"id\":\"$id\",\"tag\":\"$tag\""] {
+            assert ask("/db", "{\"version\":1,$request}") ==
+                r#"{"version":1,"code":"revision_exhausted","revision":5,"objects":[],"capabilities":[]}"#
+        }
+        // The draft it already knows can still be found.
+        assert ask("/db", r#"{"version":1,"op":"register","revision":5,"app":"marrow","account":"profile","key":"7"}"#).contains(id)
+        let search = Search {}
+        let session = Session { catalogue: full.clone() }
+        provide { std.sys.Stdio.Capture } {
+            // The preview is refused before anything becomes pending.
+            for line in ["preview rename 5 home house", "confirm"] {
+                assert respond(mut search, mut session, typed(line), "/db/catalogue.fibril")?
+            }
+            assert std.sys.Stdio.Capture.stdout_text()? == "revision_exhausted\nrev 5\nerror: no pending edit\nrev 5\n"
+            // An edit approved before the clock filled up is refused once, then gone.
+            session.pending = ["rename", "5", "home", "house"]
+            for line in ["get 0", "confirm", "confirm"] {
+                assert respond(mut search, mut session, typed(line), "/db/catalogue.fibril")?
+                assert session.pending.is_empty() == (line == "confirm")
+            }
+            assert std.sys.Stdio.Capture.stdout_text()?.ends_with("revision_exhausted\nrev 5\nerror: no pending edit\nrev 5\n")
+        }
+        assert session.catalogue == full
+        assert std.sys.Fs.read("/db/catalogue.fibril")? == before
+    }
+}

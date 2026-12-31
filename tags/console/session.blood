@@ -1,0 +1,62 @@
+namespace console
+
+// False when there is no terminal, or when it went away.
+priv fn session(mut p: picker.State, mut browser: Option<tags.Browser>) -> bool
+    needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let options = terminal.HostOptions { mouse: false }
+    let h = terminal.host_open_fds(0, 1, options)
+    if !h.is_tty() {
+        // A caller may be capturing the result. Draw on the error stream then.
+        let _ = terminal.Host.close(move h)
+        h = terminal.host_open_fds(0, 2, options)
+    }
+    defer { let _ = terminal.Host.close(move h) }
+    if !h.is_tty() { return false }
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let size = h.size()
+    let rt = tui.Runtime.new<picker.Act>(size.ws_col, size.ws_row, .Dark, terminal.caps_from_env(), tui.RunConfig { mouse: false })
+    rt.note_host_size(size)
+    let s = screen(p)
+    let events: Vec<terminal.Event> = []
+    while !p.closed && h.is_tty() {
+        if !frame(mut p, mut s, mut rt, mut h, wake, mut events, mut browser) { return false }
+        if p.running && !p.closed {
+            picker.run_model(mut p, mut browser) { mut p, mut browser =>
+                frame(mut p, mut s, mut rt, mut h, wake, mut events, mut browser)
+            }
+        }
+    }
+    p.closed
+}
+
+// Paint, wait briefly for input, then apply it.
+priv fn frame(mut p: picker.State, mut s: Screen, mut rt: tui.Runtime<picker.Act>, mut h: terminal.Host, wake: terminal.WakeChannel, mut events: Vec<terminal.Event>, mut browser: Option<tags.Browser>) -> bool
+    needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.sys.Fs } {
+    let now = h.now()
+    let _ = picker.refresh_look(mut p.look, now)
+    s.cols = rt.cols
+    s.rows = rt.rows
+    if rt.modes.want != 0 && !h.apply(mut rt.modes) { return false }
+    rt.mark_dirty()
+    let _ = rt.render(now) { mut v => draw(p, mut s, mut v) }
+    if !rt.flush(mut h) { return false }
+    // What this painted frame offered to run.
+    picker.painted(mut p, fits(s))
+    let wait: u64 = if p.running { 16000000 } else { 250000000 }
+    rt.compact_rx()
+    let scratch: [u8; 4096] = [0; 4096]
+    let ready = rt.poll_host(mut h, wake, rt.keys.wait_deadline(now + wait), mut scratch)
+    if ready < 0 { return false }
+    if !picker.expire(mut p, mut browser) { p.closed = true; return true }
+    events.clear()
+    let at = h.now()
+    rt.step_bytes(std.bytes.of_str(""), at, mut events)
+    h.sync_input_deadline(rt.keys.deadline)
+    for ev in events {
+        if p.closed { break }
+        let _ = rt.route_event(ev)
+        handle(mut p, mut s, ev, rt.rx.view_of(), at, mut browser)
+    }
+    true
+}

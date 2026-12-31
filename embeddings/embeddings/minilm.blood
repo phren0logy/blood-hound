@@ -1,0 +1,108 @@
+namespace embeddings
+
+/// Pinned MS MARCO MiniLM-L6-v2 cross-encoder.
+pub struct MiniLm {
+    priv tokenizer: WordPiece
+    priv words: Matrix
+    priv positions: Matrix
+    priv segments: Matrix
+    priv norm: BertNorm
+    priv blocks: Vec<BertBlock>
+    priv pool: BertLinear
+    priv classifier: BertLinear
+}
+
+/// Raw relevance logit and whether the passage was shortened.
+@derive(Copy)
+pub struct CrossScore { pub logit: f32, pub clipped: bool }
+
+priv fn mini_specs() -> Vec<TensorSpec> {
+    let specs: Vec<TensorSpec> = [
+        TensorSpec { name:"bert.embeddings.position_ids", dtype:"I64", shape:[1,512] },
+        tensor("bert.embeddings.word_embeddings.weight",[30522,384]),
+        tensor("bert.embeddings.position_embeddings.weight",[512,384]),
+        tensor("bert.embeddings.token_type_embeddings.weight",[2,384]),
+        tensor("bert.embeddings.LayerNorm.weight",[384]),
+        tensor("bert.embeddings.LayerNorm.bias",[384]),
+        tensor("bert.pooler.dense.weight",[384,384]),
+        tensor("bert.pooler.dense.bias",[384]),
+        tensor("classifier.weight",[1,384]),
+        tensor("classifier.bias",[1])
+    ]
+    for i in 0..6 {
+        let p = "bert.encoder.layer.$i"
+        for name in ["attention.self.query","attention.self.key","attention.self.value","attention.output.dense","intermediate.dense","output.dense"] {
+            let rows: u64 = if name == "intermediate.dense" { 1536 } else { 384 }
+            let cols: u64 = if name == "output.dense" { 1536 } else { 384 }
+            specs.push(tensor("$p.$name.weight",[rows,cols]))
+            specs.push(tensor("$p.$name.bias",[rows]))
+        }
+        for name in ["attention.output.LayerNorm","output.LayerNorm"] {
+            specs.push(tensor("$p.$name.weight",[384]))
+            specs.push(tensor("$p.$name.bias",[384]))
+        }
+    }
+    move specs
+}
+
+priv fn read_linear(t: Tensors, p: str) -> BertLinear fails { TensorError, MatrixError } {
+    BertLinear { weight:weight(t,"$p.weight",2,2359296)?, bias:weight(t,"$p.bias",1,6144)? }
+}
+
+priv fn read_norm(t: Tensors, p: str) -> BertNorm fails { TensorError, MatrixError } {
+    BertNorm { weight:weight(t,"$p.weight",1,1536)?, bias:weight(t,"$p.bias",1,1536)? }
+}
+
+/// Accept only the pinned SafeTensors checkpoint and vocab.txt bytes.
+pub fn MiniLm.load(move base: Vec<u8>, vocab: [u8]) -> MiniLm fails { WordError, AssetError, TensorError, MatrixError } {
+    let tokenizer = load_wordpiece(vocab)?
+    if !matches_asset(base,90870598,"821d1aa69520101d6e0737f78a042ae25b19e5cb9160701909d10434f4aeb0ae") { fail .WrongBase }
+    let t = Tensors.open(move base,mini_specs(),12090)?
+    let ids = t.bytes("bert.embeddings.position_ids")?
+    for i in 0..512 {
+        if std.bytes.load_u64_le(ids,i*8) != i { fail .Inventory }
+    }
+    let blocks: Vec<BertBlock> = []
+    for i in 0..6 {
+        let p = "bert.encoder.layer.$i"
+        blocks.push(BertBlock {
+            query:read_linear(t,"$p.attention.self.query")?,
+            key:read_linear(t,"$p.attention.self.key")?,
+            value:read_linear(t,"$p.attention.self.value")?,
+            output:read_linear(t,"$p.attention.output.dense")?,
+            attention_norm:read_norm(t,"$p.attention.output.LayerNorm")?,
+            intermediate:read_linear(t,"$p.intermediate.dense")?,
+            down:read_linear(t,"$p.output.dense")?,
+            output_norm:read_norm(t,"$p.output.LayerNorm")?
+        })
+    }
+    MiniLm {
+        tokenizer:move tokenizer, blocks:move blocks,
+        words:weight(t,"bert.embeddings.word_embeddings.weight",2,ENCODE_BYTES)?,
+        positions:weight(t,"bert.embeddings.position_embeddings.weight",2,ENCODE_BYTES)?,
+        segments:weight(t,"bert.embeddings.token_type_embeddings.weight",2,ENCODE_BYTES)?,
+        norm:read_norm(t,"bert.embeddings.LayerNorm")?,
+        pool:read_linear(t,"bert.pooler.dense")?, classifier:read_linear(t,"classifier")?
+    }
+}
+
+/// Preserve the entire query, clipping only the passage to the 512-row budget.
+pub fn MiniLm.score(model: MiniLm, query: str, passage: str) -> CrossScore needs { std.tasks.Tasks } fails { WordError, MatrixError } {
+    let pair = word_pair(model.tokenizer,query,passage)?
+    let rows = pair.ids.len()
+    let embeddings: Vec<f32> = Vec.with_capacity(rows*384)
+    for i in 0..rows {
+        let word = model.words.row(pair.ids[i])?
+        let segment = model.segments.row(if i < pair.split { 0 } else { 1 })?
+        let position = model.positions.row(i)?
+        for j in 0..384 { embeddings.push(word[j]+segment[j]+position[j]) }
+    }
+    let input = Matrix.from_vec(rows,384,move embeddings,ENCODE_BYTES)?
+    let x = bert_norm(input,model.norm)?
+    for block in model.blocks { x = bert_block(x,block)? }
+    let cls = Matrix.from_vec(1,384,Vec.from_fn(384) { j => x.values[j] },1536)?
+    let pooled = bert_linear(cls,model.pool)?
+    for j in 0..384 { pooled.values[j] = pooled.values[j].to_f64().tanh().to_f32() }
+    let output = bert_linear(pooled,model.classifier)?
+    CrossScore { logit:output.values[0], clipped:pair.clipped }
+}

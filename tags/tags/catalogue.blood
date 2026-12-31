@@ -1,0 +1,203 @@
+namespace tags
+
+// Object handles are append-only. Tag slots are internal to the current projection.
+@derive(Eq, std.Json)
+priv struct ExternalKey {
+    kind: str
+    owner: str
+    account: str
+    key: str
+}
+
+@derive(Eq)
+priv struct Object {
+    id: str
+    kind: str
+    binding: Option<ExternalKey> = .None
+    tags: Vec<u64> = []
+}
+
+@derive(Eq)
+priv struct Tag {
+    ids: Vec<str>
+    retired: Vec<str> = []
+    name: str
+    aliases: Vec<str> = []
+}
+
+@derive(Eq)
+priv struct Catalogue {
+    journal: Journal = Journal { replica: circulation.Replica.new(0) }
+    objects: Vec<Object> = []
+    tags: Vec<Tag> = []
+    revision: u32 = 0
+}
+
+priv fn valid(name: str) -> bool {
+    !name.is_empty() && !name.starts_with("/") && !name.ends_with("/") && !name.contains("//")
+}
+
+priv fn resolve(c: Catalogue, name: str) -> Option<u64> {
+    for i in 0..c.tags.len() {
+        if c.tags[i].name == name || c.tags[i].aliases.contains(name) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_objects(c: Catalogue, query: str) -> Vec<u64> {
+    let path = if resolve(c, query) is .Some(t) { c.tags[t].name.clone() } else { query.clone() }
+    let ids: Vec<u64> = []
+    for i in 0..c.objects.len() {
+        for t in c.objects[i].tags {
+            if matches(c.tags[t].name, path) {
+                ids.push(i)
+                break
+            }
+        }
+    }
+    // Shorter IDs first, so one device's 10th item follows its 9th.
+    ids.sort_by { a, b =>
+        let x = c.objects[a].id.clone()
+        let y = c.objects[b].id.clone()
+        if x.len() == y.len() { x.cmp(y) } else { x.len().cmp(y.len()) }
+    }
+    ids
+}
+
+priv fn describe(c: Catalogue, i: u64, details: bool = false) -> str {
+    let names: Vec<str> = []
+    for t in c.objects[i].tags { names.push(c.tags[t].name.clone()) }
+    let .Some(k) = c.objects[i].binding else {
+        return "#$i ${c.objects[i].kind} (unbound) [${std.text.join(names, ", ")}]"
+    }
+    let binding = if details { " ${k.owner} ${k.account} ${k.key}" } else { "" }
+    "#$i ${k.kind}$binding [${std.text.join(names, ", ")}]"
+}
+
+priv fn change_pair(mut obj: Object, tag: u64, add: bool) -> bool {
+    for i in 0..obj.tags.len() {
+        if obj.tags[i] == tag {
+            if add { return false }
+            let _ = obj.tags.try_remove(i)
+            return true
+        }
+    }
+    if add { obj.tags.push(tag) }
+    add
+}
+
+priv fn object_id(c: Catalogue, raw: str) -> Option<u64> {
+    let i = std.num.parse_u64(raw) ?? { return .None }
+    if i < c.objects.len() { .Some(i) } else { .None }
+}
+
+priv fn lookup_binding(c: Catalogue, key: ExternalKey) -> Option<u64> {
+    for i in 0..c.objects.len() {
+        if c.objects[i].binding == .Some(key.clone()) { return .Some(i) }
+    }
+    .None
+}
+
+// Both callers check their revision and resolve an existing binding first.
+priv fn register(mut c: Catalogue, move key: ExternalKey) -> u64 fails { Refusal } {
+    let id = c.objects.len()
+    let uid = next_id(c)
+    record(mut c, Operation { id: uid.clone(), verb: "create", kind: key.kind.clone() })?
+    c.objects.push(Object { id: move uid, kind: key.kind.clone(), binding: .Some(move key) })
+    id
+}
+
+priv enum TagTarget { Existing(u64), New(str) }
+
+priv fn membership(mut c: Catalogue, i: u64, target: TagTarget, add: bool) -> bool fails { Refusal } {
+    match target {
+        .Existing(t) => {
+            if c.objects[i].tags.contains(t) == add { return false }
+            let tag = c.tags[t].ids[0].clone()
+            record(mut c, Operation { id: next_id(c), verb: if add { "assign" } else { "remove" }, object: c.objects[i].id.clone(), tag })?
+            change_pair(mut c.objects[i], t, add)
+        },
+        .New(name) => {
+            if !add { return false }
+            // The tag and its first use are separate entries, so carrying the
+            // tag never says what it was made for. Save both or neither.
+            let trial = c.clone()
+            let id = next_id(trial)
+            record(mut trial, Operation { id: id.clone(), verb: "assign", tag: id.clone(), name: name.clone() })?
+            trial.tags.push(Tag { ids: [move id], name: name.clone() })
+            let slot = trial.tags.len() - 1
+            let _ = membership(mut trial, i, .Existing(slot), true)?
+            c = move trial
+            true
+        },
+    }
+}
+
+// Each complete command freezes the target and revision together. Validate
+// before writing. Only a changed catalogue advances the revision.
+priv fn edit(mut c: Catalogue, args: Vec<str>) -> str fails { Refusal } {
+    if args.len() < 2 { fail Refusal { reason: "error: expected revision" } }
+    let expected = std.num.parse_u32(args[1]) ?? { fail Refusal { reason: "error: invalid revision" } }
+    if !fresh(c.revision, expected) { fail Refusal { reason: "error: stale revision" } }
+    if c.revision == std.u32.MAX { fail Refusal { reason: "error: revision exhausted" } }
+    let op = args[0]
+    if op == "create" { return create(mut c, args)? }
+    if args.len() != 4 || !valid(args[3]) { fail Refusal { reason: "error: expected target and tag path" } }
+    match op {
+        "alias" | "rename" | "merge" => retag(mut c, op, args[2], args[3])?,
+        "assign" | "remove" | "create-tag" => tag_object(mut c, op, args[2], args[3])?,
+        _ => fail Refusal { reason: "error: unknown command" },
+    }
+}
+
+priv fn create(mut c: Catalogue, args: Vec<str>) -> str fails { Refusal } {
+    if args.len() != 6 { fail Refusal { reason: "error: expected kind namespace account key" } }
+    if !known_kind(args[2]) { fail Refusal { reason: "error: invalid kind" } }
+    let key = ExternalKey {
+        kind: args[2].clone()
+        owner: args[3].clone()
+        account: args[4].clone()
+        key: args[5].clone()
+    }
+    if lookup_binding(c, key) is .Some(i) { return "existing #$i" }
+    let id = register(mut c, move key)?
+    "created #$id"
+}
+
+// Change a tag itself: its spellings, or its merge into another tag.
+priv fn retag(mut c: Catalogue, op: str, target: str, name: str) -> str fails { Refusal } {
+    let .Some(t) = resolve(c, target) else { fail Refusal { reason: "error: unknown tag" } }
+    let change = Operation { id: next_id(c), verb: op.clone(), tag: c.tags[t].ids[0].clone() }
+    if op == "merge" {
+        let .Some(survivor) = resolve(c, name) else { fail Refusal { reason: "error: unknown survivor" } }
+        if t == survivor { return "unchanged" }
+        change.survivor = c.tags[survivor].ids[0].clone()
+        record(mut c, change)?
+        merge_tags(mut c, t, survivor)
+    } else {
+        if resolve(c, name) is .Some(other) {
+            if t != other { fail Refusal { reason: "error: name collision" } }
+            if op == "alias" || c.tags[t].name == name { return "unchanged" }
+        }
+        change.name = name.clone()
+        record(mut c, change)?
+        spell(mut c, t, name, op == "rename")
+    }
+    "ok"
+}
+
+priv fn tag_object(mut c: Catalogue, op: str, object: str, name: str) -> str fails { Refusal } {
+    let .Some(i) = object_id(c, object) else { fail Refusal { reason: "error: unknown object" } }
+    let target: TagTarget = match resolve(c, name) {
+        .Some(slot) => {
+            if op == "create-tag" { fail Refusal { reason: "error: name taken" } }
+            .Existing(slot)
+        },
+        .None => {
+            if op == "remove" { return "unchanged" }
+            if op != "create-tag" { fail Refusal { reason: "error: unknown tag; use create-tag" } }
+            .New(name.clone())
+        },
+    }
+    if membership(mut c, i, target, op != "remove")? { "ok" } else { "unchanged" }
+}

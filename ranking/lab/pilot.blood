@@ -1,0 +1,33 @@
+namespace ranking
+
+priv fn passage(id: str, text: str) -> Passage {
+    Passage { id: id.clone(), text: text.clone() }
+}
+
+priv fn batch(corpus: [Passage], cases: [Judgment]) -> u64 {
+    let found: u64 = 0
+    for item in cases {
+        let hits = lexical(item.question, 5, corpus) ?? { return 0 }
+        for h in hits {
+            if h.id == item.source { found += 1 }
+        }
+    }
+    found
+}
+
+pub fn bench_garden(mut b: std.perf.Bencher) -> u64 {
+    let corpus = garden()
+    let cases = judgments()
+    let sum: u64 = 0
+    while b.step() {
+        sum += batch(corpus, cases)
+    }
+    sum
+}
+
+pub fn main() -> u8 {
+    let corpus = garden()
+    let cases = judgments()
+    if batch(corpus, cases) != 5 { return 1 }
+    0
+}

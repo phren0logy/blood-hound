@@ -1,0 +1,168 @@
+namespace tags
+
+priv fn request(mut c: Catalogue, raw: str) -> Reply {
+    let .Some(req) = editor_request(raw) ?? .None else { return Reply { code: "invalid_request" } }
+    editor(mut c, req)
+}
+
+test "registered draft resolves after lost reply and restart without exposing bindings" {
+    let c = offline(31)
+    let registration = r#"{"version":1,"op":"register","revision":0,"app":"marrow","account":"lib-a","key":"d7"}"#
+    let _ = request(mut c, registration)
+    let .Some(restored) = decode_store(encode_store(c)) else { assert false; return }
+    let response = request(mut restored, registration)
+    assert std.json.encode(response) == r#"{"version":1,"code":"ok","revision":1,"objects":[{"id":"31:1","kind":"draft","tags":[]}],"capabilities":[]}"#
+    assert restored == c
+    let new_key = registration.replace("lib-a", "lib-b")
+    assert request(mut restored, new_key).code == "stale"
+    assert request(mut restored, new_key.replace("revision\":0", "revision\":1")).objects[0].id == "31:2"
+}
+
+test "stale editor selections and retired IDs never retarget a write" {
+    let c = trio()
+    let assign = r#"{"version":1,"op":"assign","revision":8,"id":"10:2","tag":"10:3"}"#
+    assert request(mut c, assign).code == "ok"
+    let before = c.clone()
+    assert request(mut c, assign).code == "stale"
+    assert c == before
+    let read = request(mut c, r#"{"version":1,"op":"get","id":"10:2"}"#)
+    assert read.objects[0].tags[0].name == "a" && read.objects[0].tags[0].id == "10:3"
+    let _ = command(mut c, "merge 9 a b")
+    let after = c.clone()
+    assert request(mut c, r#"{"version":1,"op":"remove","revision":10,"id":"10:2","tag":"10:3"}"#).code == "retired_tag"
+    assert request(mut c, r#"{"version":1,"op":"create_tag","revision":10,"id":"10:2","name":"a"}"#).code == "name_taken"
+    assert c == after
+    let removed = request(mut c, r#"{"version":1,"op":"remove","revision":10,"id":"10:2","tag":"10:5"}"#)
+    assert removed.revision == 11 && removed.objects[0].tags.is_empty()
+}
+
+test "editor rejects malformed unknown duplicate and content fields without echo or mutation" {
+    let c = offline(40)
+    let before = c.clone()
+    for raw in [
+        "{", "null", "[]", "{}", r#"{"version":1,"op":"capabilities"}{}"#,
+        r#"{"version":1,"op":"get","id":"40:1","id":"40:2"}"#,
+        r#"{"version":1,"op":"capabilities","body":"sensitive"}"#,
+        r#"{"version":1,"op":"capabilities","op":"capabilities"}"#,
+        r#"{"version":1,"op":"register","app":"marrow","account":"lib","key":"sensitive"}"#,
+        r#"{"version":1,"op":"register","revision":0,"app":"app","account":"lib","key":"/sensitive"}"#,
+        r#"{"version":1,"op":"register","revision":0,"app":"app","account":"lib","key":"d7","body":"sensitive"}"#,
+        r#"{"version":1,"op":"create_tag","revision":4294967296,"id":"40:1","name":"a"}"#,
+        r#"{"version":1,"op":"find","name":"a//b"}"#,
+        r#"{"version":1,"op":"lookup","app":"app","account":"lib","keys":[]}"#,
+        r#"{"version":1,"op":"lookup","app":"app","account":"lib","keys":"sensitive"}"#,
+        r#"{"version":1,"op":"lookup","app":"app","account":"lib","keys":[7]}"#,
+        r#"{"version":1,"op":"lookup","app":"app","account":"lib","keys":["a","/sensitive"]}"#,
+        r#"{"version":1,"op":"lookup","app":"app","account":"lib","keys":["a","\u0061"]}"#,
+        r#"{"version":1,"op":"lookup","app":"app","account":"/sensitive","keys":["a"]}"#,
+        r#"{"version":1,"op":"lookup","app":"app","account":"lib","keys":["a"],"revision":0}"#,
+        r#"{"version":1,"op":"lookup","app":"app","keys":["a"]}"#,
+        r#"{"version":2,"op":"capabilities"}"#
+    ] {
+        let reply = request(mut c, raw)
+        assert reply.code == "invalid_request"
+        assert !std.json.encode(reply).contains("sensitive")
+        assert c == before
+    }
+}
+
+test "reference results omit local URLs paths and accounts even after restart" {
+    let .Some(c) = decode_store(encode_store(example_catalogue())) else { assert false; return }
+    let result = request(mut c, r#"{"version":1,"op":"find","name":"home"}"#)
+    assert result.objects.len() == 3
+    let json = std.json.encode(result)
+    for value in ["unavailable", "supplier", "https", "alice", "saved-draft", "editor"] {
+        assert !json.contains(value)
+    }
+}
+
+test "editor assignment follows a live tag ID through rename and agrees with CLI alias" {
+    let c = trio()
+    assert command(mut c, "rename 8 a kitchen") == "ok"
+    let expected = c.clone()
+    assert command(mut expected, "assign 9 1 a") == "ok"
+    let reply = request(mut c, r#"{"version":1,"op":"assign","revision":9,"id":"10:2","tag":"10:3"}"#)
+    assert reply.code == "ok" && reply.revision == 10
+    assert reply.objects[0].tags[0].id == "10:3" && reply.objects[0].tags[0].name == "kitchen"
+    assert c == expected
+}
+
+test "resolve unassigned tag by alias without disclosing a draft or resurrecting a typo" {
+    let c = trio()
+    assert command(mut c, "rename 8 a kitchen") == "ok"
+    assert command(mut c, "remove 9 0 kitchen") == "ok"
+    let before = c.clone()
+    assert command(mut c, "assign 10 1 kitchn") == "error: unknown tag; use create-tag"
+    assert command(mut c, "create-tag 10 1 a") == "error: name taken"
+    assert command(mut c, "find a") == "no matches"
+    let alias = request(mut c, r#"{"version":1,"op":"resolve_tag","name":"a"}"#)
+    let canonical = request(mut c, r#"{"version":1,"op":"resolve_tag","name":"kitchen"}"#)
+    assert std.json.encode(alias) == r#"{"version":1,"code":"ok","revision":10,"objects":[],"capabilities":[],"tag":{"id":"10:3","name":"kitchen"}}"#
+    assert std.json.encode(canonical) == std.json.encode(alias)
+    assert request(mut c, r#"{"version":1,"op":"resolve_tag","name":"kit"}"#).code == "unknown_tag"
+    assert c == before
+    assert request(mut c, r#"{"version":1,"op":"assign","revision":10,"id":"10:2","tag":"10:3"}"#).revision == 11
+}
+
+test "lost assign and remove acknowledgements never replay across undo or unrelated writes" {
+    let c = trio()
+    let add = r#"{"version":1,"op":"assign","revision":8,"id":"10:2","tag":"10:3"}"#
+    let remove = r#"{"version":1,"op":"remove","revision":10,"id":"10:2","tag":"10:3"}"#
+    assert request(mut c, add).code == "ok"
+    assert command(mut c, "rename 9 c unrelated") == "ok"
+    let assigned = c.clone()
+    assert request(mut c, add).code == "stale" && c == assigned
+    assert request(mut c, remove).code == "ok"
+    let removed = c.clone()
+    assert request(mut c, add).code == "stale" && c == removed
+    assert command(mut c, "assign 11 1 a") == "ok"
+    let restored = c.clone()
+    assert request(mut c, remove).code == "stale" && c == restored
+    assert request(mut c, remove.replace("10,", "99,")).code == "stale" && c == restored
+    c.revision = std.u32.MAX
+    let exhausted = c.clone()
+    assert request(mut c, remove.replace("10,", "4294967295,")).code == "revision_exhausted"
+    assert c == exhausted
+}
+
+test "lost creation cannot retarget a renamed or merged tag through its former spelling" {
+    let c = trio()
+    let create = r#"{"version":1,"op":"create_tag","revision":8,"id":"10:2","name":"garden"}"#
+    assert request(mut c, create).code == "ok"
+    assert command(mut c, "rename 10 garden yard") == "ok"
+    assert command(mut c, "merge 11 yard a") == "ok"
+    let before = c.clone()
+    assert request(mut c, create).code == "stale"
+    assert request(mut c, create.replace("8", "12")).code == "name_taken"
+    let read = request(mut c, r#"{"version":1,"op":"get","id":"10:2"}"#)
+    assert read.objects[0].tags[0].id == "10:3" && c == before
+    let other = trio()
+    assert command(mut other, "rename 8 a garden") == "ok"
+    let snapshot = other.clone()
+    assert request(mut other, create).code == "stale" && other == snapshot
+    assert other.objects[1].tags.is_empty()
+}
+
+test "lookup answers each draft key in order without writing or naming other accounts" {
+    let c = offline(31)
+    for (i, account, key) in [(0u32, "mine", "7"), (1, "other", "8"), (2, "mine", "9")] {
+        assert request(mut c, "{\"version\":1,\"op\":\"register\",\"revision\":$i,\"app\":\"marrow\",\"account\":\"$account\",\"key\":\"$key\"}").code == "ok"
+    }
+    assert request(mut c, r#"{"version":1,"op":"create_tag","revision":3,"id":"31:1","name":"home/kitchen"}"#).code == "ok"
+    assert request(mut c, r#"{"version":1,"op":"create_tag","revision":5,"id":"31:2","name":"hidden"}"#).code == "ok"
+    let before = c.clone()
+    let look = r#"{"version":1,"op":"lookup","app":"marrow","account":"mine","keys":["9","8","7"]}"#
+    assert std.json.encode(request(mut c, look)) == r#"{"version":1,"code":"ok","revision":7,"objects":[{"id":"31:3","kind":"draft","tags":[]},{"id":"","kind":"draft","tags":[]},{"id":"31:1","kind":"draft","tags":[{"id":"31:4","name":"home/kitchen"}]}],"capabilities":[]}"#
+    // Another app or account finds nothing, and an empty ID leads nowhere.
+    for other in [look.replace("mine", "nobody"), look.replace("marrow", "editor")] {
+        let reply = request(mut c, other)
+        assert reply.objects.len() == 3
+        for obj in reply.objects { assert obj.id.is_empty() && obj.tags.is_empty() }
+    }
+    assert request(mut c, r#"{"version":1,"op":"get","id":""}"#).code == "invalid_request"
+    assert c == before
+    // The same tag keeps its ID through a rename, at a new revision.
+    let _ = command(mut c, "rename 7 home/kitchen home/galley")
+    let renamed = request(mut c, look)
+    assert renamed.revision == 8 && renamed.objects[2].tags[0].id == "31:4" && renamed.objects[2].tags[0].name == "home/galley"
+}

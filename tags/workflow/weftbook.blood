@@ -1,0 +1,145 @@
+namespace tags_workflow
+
+// The source JSON is checked as an explicit fixture input. No link is followed.
+priv const VAULT: str = "integration/weftbook"
+priv const MORNING: str = "The morning survey is pending."
+priv const FRIDAY: str = "The morning survey is scheduled for Friday."
+
+priv fn pilot_file(path: str) -> str needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(path, 4096) ?? { return "" }
+    raw.to_str() ?? ""
+}
+
+priv fn pilot_bytes(dir: str, edited: bool, proposal: bool) -> bool needs { std.sys.Fs } {
+    if !dir.starts_with("/") || dir.contains("\n") || dir.contains("\r") || dir.trim() != dir { return false }
+    let path = ""
+    for part in dir[1..].clone().split("/") {
+        if part == "." || part == ".." || part.is_empty() { return false }
+        path.push("/$part")
+        let info = std.sys.Fs.lstat(path) ?? { return false }
+        if info.kind != .Dir { return false }
+    }
+    if !proposal {
+        let entries = std.sys.Fs.list(dir) ?? { return false }
+        for entry in entries { if entry.name == "Proposal.md" { return false } }
+    }
+    let source = std.sys.Fs.lstat("$dir/sources") ?? { return false }
+    if source.kind != .Dir { return false }
+    for name in ["Decision.md", "Pond.md", "sources/pond-received.json", "Proposal.md"] {
+        if name == "Proposal.md" && !proposal { continue }
+        let original = pilot_file("$VAULT/$name")
+        if original.is_empty() { return false }
+        let expected = if name == "Decision.md" && edited { original.replace(MORNING, FRIDAY) } else { original.clone() }
+        if pilot_file("$dir/$name") != expected { return false }
+    }
+    true
+}
+
+priv fn pilot_setup(dir: str) -> str {
+    "create 0 file local - decision\ncreate 1 file local - pond\ncollection $dir\nallow 0 Decision.md\nallow 1 Pond.md\n"
+}
+
+priv fn pilot_read(dir: str, edited: bool, proposal: bool) -> bool
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if !pilot_bytes(dir, edited, proposal) { return false }
+    let input = pilot_setup(dir)
+    if proposal { input.push("create 2 file local - proposal\nallow 2 Proposal.md\n") }
+    input.push("search-all original capture\nsearch-all rationale\nshow 1\nsearch-all sighting\nshow 1\nsearch-all survey\nshow 1\nshow 2\nquit\n")
+    let out = session(input)?
+    let morning = if edited { "[303..346] $FRIDAY" } else { "[303..333] $MORNING" }
+    let evening = if edited { "[361..391]" } else { "[348..378]" }
+    if !out.contains("allowed #0 · Current\n") || !out.contains("allowed #1 · Review\n") ||
+        (proposal && !out.contains("allowed #2 · Review\n")) ||
+        !out.contains("Link Decision.md#Rationale [171]") ||
+        !out.contains("Link reference only · JSON not opened") ||
+        !out.contains("Decision.md · Evidence $morning · Duplicate heading") ||
+        !out.contains("Decision.md · Evidence $evening The evening survey is pending. · Duplicate heading") ||
+        out.contains("#1 file") || out.contains("#2 file") { return false }
+    pilot_bytes(dir, edited, proposal)
+}
+
+priv fn open_morning(mut child: std.sys.IoChild, dir: str) -> bool fails { std.sys.IoError } {
+    expect(mut child, "${pilot_setup(dir)}search-all morning\nshow 1\n", "Decision.md · Evidence [303..333] $MORNING")?
+}
+
+priv fn stale_morning(mut child: std.sys.IoChild) -> bool fails { std.sys.IoError } {
+    expect(mut child, "show 1\nshow 1\n", "stale source; review collection and allow changed notes again\nrev 2\npreview unavailable\nrev 2\n")?
+}
+
+priv fn weftbook(dir: str, phase: str) -> bool
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    if phase == "watch" {
+        if !pilot_read(dir, false, false)? { return false }
+        let child = std.sys.spawn_io(std.sys.command("./build/tags"), std.sys.SpawnOptions.piped())?
+        defer std.sys.IoChild.abort(move child)
+        if !open_morning(mut child, dir)? { return false }
+        std.sys.Stdio.eprintln("Ready. Save the Friday edit in the disposable copy, then press Enter.")
+        let line = std.bytes.Bytes.new()
+        if std.sys.Stdio.read_in(mut line)? == 0 || !stale_morning(mut child)? { return false }
+        if !pilot_read(dir, true, false)? { return false }
+    } else {
+        if phase != "before" && phase != "after" && phase != "proposal" { return false }
+        if !pilot_read(dir, phase != "before", phase == "proposal")? { return false }
+    }
+    std.sys.Stdio.eprintln("ok: Weftbook $phase · exact files, decision evidence and pending drafts")
+    true
+}
+
+// Other programs save by writing into the same file or by swapping in a new one.
+// Neither may turn a granted draft into evidence or end an unrelated grant.
+priv fn promoted_draft(dir: str) -> bool needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let draft = pilot_file("$VAULT/Proposal.md")
+    let approved = draft.replace("status: draft", "status: approved")
+    if draft == approved { return false }
+    for in_place in [true, false] {
+        let child = std.sys.spawn_io(std.sys.command("./build/tags"), std.sys.SpawnOptions.piped())?
+        defer std.sys.IoChild.abort(move child)
+        let input = "${pilot_setup(dir)}create 2 file local - proposal\nallow 2 Proposal.md\nsearch-all against\n"
+        if !expect(mut child, input, "allowed #2 · Review\nrev 3\nTagged 0 · Passages 0\nno hits\n")? { return false }
+        if in_place {
+            let fd = std.sys.Fs.open("$dir/Proposal.md", .ReadWriteCreateTrunc)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, std.bytes.of_str(approved))?
+        } else { std.sys.write_text("$dir/Proposal.md", approved)? }
+        if !expect(mut child, "search-all against\nsearch-all against\nsearch-all evening\n", "stale source; review collection and allow changed notes again\nrev 3\nTagged 0 · Passages 0\nno hits\nrev 3\nTagged 0 · Passages 1\n")? { return false }
+        if pilot_file("$dir/Proposal.md") != approved { return false }
+        std.sys.write_text("$dir/Proposal.md", draft)?
+    }
+    true
+}
+
+// Only this generated temporary root is ever written. Exercise interruption,
+// an equal-length replacement, the agreed edit and a real directory move.
+priv fn pilot_control() -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let temp = std.r#test.TempDir.with_prefix("fibril-vault")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let dir = temp.join("vault")?
+    std.sys.Fs.make_dir_all("$dir/sources")?
+    for file in ["Pond.md", "Decision.md", "sources/pond-received.json"] {
+        std.sys.write_text("$dir/$file", pilot_file("$VAULT/$file"))?
+    }
+    let original = pilot_file("$VAULT/Decision.md")
+    for change in ["The morning survey is planned.", FRIDAY] {
+        if !pilot_read(dir, false, false)? { return false }
+        let child = std.sys.spawn_io(std.sys.command("./build/tags"), std.sys.SpawnOptions.piped())?
+        defer std.sys.IoChild.abort(move child)
+        if !open_morning(mut child, dir)? { return false }
+        std.sys.write_text("$dir/Decision.md", original.replace(MORNING, change))?
+        if !stale_morning(mut child)? { return false }
+        if change != FRIDAY {
+            if pilot_read(dir, true, false)? { return false }
+            std.sys.write_text("$dir/Decision.md", original)?
+        }
+    }
+    if !pilot_read(dir, true, false)? { return false }
+    std.sys.write_text("$dir/Proposal.md", "---\nstatus: draft\n---\n# Pond")?
+    if pilot_read(dir, true, true)? || pilot_read(dir, true, false)? { return false }
+    std.sys.write_text("$dir/Proposal.md", pilot_file("$VAULT/Proposal.md"))?
+    if !pilot_read(dir, true, true)? || !promoted_draft(dir)? { return false }
+    let moved = temp.join("moved")?
+    std.sys.Fs.rename(dir, moved)?
+    if !pilot_read(moved, true, true)? { return false }
+    std.sys.write_text("$moved/sources/pond-received.json", "{}")?
+    !pilot_read(moved, true, true)?
+}

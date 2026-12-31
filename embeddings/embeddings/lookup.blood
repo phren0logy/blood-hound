@@ -1,0 +1,25 @@
+namespace embeddings
+
+/// Decode only selected rows in token order, including repeated ids.
+/// The checked span already bounds row count times width times four.
+priv fn token_rows(t: Tensors, ids: [u64], limit: u64) -> Matrix fails { MatrixError, TensorError } {
+    let name = "language_model.embed_tokens.weight"
+    let table = t.spans.get_view(name) ?? { fail .Missing }
+    if table.dtype != "F32" { fail .Dtype }
+    if table.shape.len() != 2 { fail .Shape }
+    let width = table.shape[1]
+    let count = element_count(ids.len(), width) ?? { fail .InvalidShape }
+    check_buffers(count, 0, limit)?
+    for id in ids {
+        if id >= table.shape[0] { fail .RowOutOfBounds }
+    }
+    let values: Vec<f32> = Vec.with_capacity(count)
+    let bytes = t.file[table.start..table.end]
+    for id in ids {
+        let start = id * width * 4
+        for j in 0..width {
+            values.push(std.f32.from_bits(std.bytes.load_u32_le(bytes, start + j * 4)))
+        }
+    }
+    Matrix.from_vec(ids.len(), width, move values, limit)?
+}

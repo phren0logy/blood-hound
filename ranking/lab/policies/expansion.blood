@@ -1,0 +1,67 @@
+namespace ranking
+
+@derive(Copy)
+priv struct Cost {
+    count: u64 = 0
+    initial: u64 = 0
+    extra: u64 = 0
+    repeated: u64 = 0
+    clicks: u64 = 0
+    ties: u64 = 0
+    first_tied: u64 = 0
+}
+
+priv fn record(mut cost: Cost, e: Exposure) {
+    cost.count += 1
+    cost.initial += e.initial
+    cost.extra += e.extra
+    cost.repeated += e.repeated
+    cost.clicks += e.clicks
+    cost.ties += e.ties
+    if e.first_tied { cost.first_tied += 1 }
+}
+
+priv fn summary(label: str, c: Cost) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("$label n=${c.count} initial=${c.initial} extra=${c.extra} repeats=${c.repeated} clicks=${c.clicks} ties=${c.ties} first_tied=${c.first_tied}")
+}
+
+priv fn evaluate(mode: str, start: u64, local: bool) needs { std.sys.Stdio } fails { std.sys.IoError, InputError } {
+    let corpus = reserve_sources()
+    let questions = reserve_questions()
+    let ids: Map<str, str> = Map.new()
+    if local { ids = assign_ids(mut corpus, 0) }
+    else { for p in corpus { ids.insert(p.id.clone(), p.id.clone()) } }
+    let initial = Cost {}
+    let tied = Cost {}
+    let lower = Cost {}
+    let miss = Cost {}
+    for i in 0..questions.len() {
+        let q = questions[i]
+        let target = ids.get(q.source) ?? { fail .EmptyId }
+        let e = exposure(q.question, corpus, target, start)?
+        if e.rank == 0 { record(mut miss, e) }
+        else if e.clicks == 0 { record(mut initial, e) }
+        else if e.same_score { record(mut tied, e) }
+        else { record(mut lower, e) }
+        std.sys.Stdio.write_out("$mode,Q${i + 1},${q.source},$target,${e.rank},${e.initial},${e.extra},${e.repeated},${e.clicks},${e.ties},${e.first_tied},${e.same_score}\n")?
+    }
+    summary("$mode initial", initial)
+    summary("$mode tied", tied)
+    summary("$mode lower", lower)
+    summary("$mode miss", miss)
+}
+
+priv fn expansion(rotate: bool) needs { std.sys.Stdio } fails { std.sys.IoError, InputError } {
+    if rotate {
+        std.sys.Stdio.write_out("shift,first,five,ten,inclusive_first,inclusive_five,inclusive_ten,all\n")?
+        for shift in 0..25 {
+            let c = rotation(shift)?
+            std.sys.Stdio.write_out("$shift,${c.first},${c.five},${c.ten},${c.tied_first},${c.tied_five},${c.tied_ten},${c.found}\n")?
+        }
+        return
+    }
+    std.sys.Stdio.write_out("mode,question,source,id,rank,initial,extra,repeated,clicks,tie_prompts,first_prompt_tied,recovered_at_original_cutoff_score\n")?
+    evaluate("cli", 10, true)?
+    evaluate("frozen", 5, false)?
+    evaluate("local5", 5, true)?
+}

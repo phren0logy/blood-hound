@@ -1,0 +1,79 @@
+namespace embeddings_workflow
+
+// Replay the pinned Fibril workers in CLAIMS.md. Their diagnostics name
+// their original dependency, even when this test runs in Hound.
+
+priv fn refusal(worker: str, home: str, request: str, expected: u64, diagnostic: str)
+    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    let cmd = std.sys.command(worker)
+    cmd.cwd = home.clone()
+    cmd.env = .Some(["HOME=$home"])
+    cmd.timeout_ns = 5000000000
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    defer std.sys.IoChild.abort(move child)
+    child.write_all(std.bytes.of_str(request))?
+    child.close_stdin()
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    assert child.read_stdout_some(mut out)? == 0
+    while child.read_stderr_some(mut err)? > 0 { assert err.len() <= 4096 }
+    let .Some(.Code { code }) = child.wait_within(5000000000)? else { assert false; return }
+    assert code == expected
+    assert err.to_str()?.trim() == diagnostic
+}
+
+// Opt-in only. Use an explicitly supplied worker in a disposable checkout.
+test "worker refuses corrupt projection without a protocol reply" {
+    provide { std.sys.Host } {
+        let worker = std.sys.Env.var("AFFINITY_TEST_WORKER") ?? ""
+        assert worker.starts_with("/")
+        let dir = std.r#test.TempDir.with_prefix("affinity-refusal")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        let root = "$home/.cache/blood-affinity/7bba8e7cf2075dec747fa8557f41eb90e70361ed"
+        std.sys.Fs.make_dir_all("$root/1_Dense")?
+        std.sys.write_text("$root/tokenizer.json", "{}")?
+        std.sys.write_text("$root/model.safetensors", "invented")?
+        let path = "$root/1_Dense/model.safetensors"
+        let corrupt: Vec<u8> = Vec.filled(524376, 0)
+        std.sys.Fs.write(path, corrupt)?
+        refusal(worker, home, "cobalt lighthouse\np7 invented buoy\n", 1, "blood failure: affinity.AssetError")?
+        assert std.sys.Fs.read(path)? == corrupt
+        assert std.sys.Fs.read_text("$root/tokenizer.json")? == "{}"
+        assert std.sys.Fs.read_text("$root/model.safetensors")? == "invented"
+    }
+}
+
+// Only use the synthetic lookup worker described in CLAIMS.md.
+test "worker preflight distinguishes a reserved suffix from truncation before lookup" {
+    provide { std.sys.Host } {
+        let worker = std.sys.Env.var("AFFINITY_LOOKUP_WORKER") ?? ""
+        assert worker.starts_with("/")
+        let dir = std.r#test.TempDir.with_prefix("affinity-preflight")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        let root = "$home/.cache/blood-affinity/7bba8e7cf2075dec747fa8557f41eb90e70361ed"
+        std.sys.Fs.make_dir_all("$root/1_Dense")?
+        let data = std.sys.Fs.read(".affinity-lab/tokenizer.json")?
+        std.sys.Fs.write("$root/tokenizer.json", data)?
+        std.sys.write_text("$root/model.safetensors", "fixture")?
+        std.sys.write_text("$root/1_Dense/model.safetensors", "fixture")?
+        let unit = std.text.from_scalar(0x1D160)
+        let full = std.text.repeat(unit, 455)
+        let question = std.text.repeat(unit, 114)
+        for suffix in ["", "[D] x"] {
+            let doc = "move 1\np1 move\np2 move $full 1$suffix\n"
+            let query = "move $question 1$suffix\np1 move\np2 move 1\n"
+            assert doc.len() == 1846 + suffix.len() && query.len() == 482 + suffix.len()
+            for request in [doc, query] {
+                if suffix.is_empty() { refusal(worker, home, request, 4, "")? }
+                else { refusal(worker, home, request, 1, "blood failure: affinity.TokenError")? }
+            }
+        }
+        // All inputs fit. The tiny table cannot supply the query marker.
+        refusal(worker, home, "move 1\np1 move\np2 $full\n", 1, "blood failure: affinity.MatrixError")?
+        assert std.sys.Fs.read("$root/tokenizer.json")? == data
+        assert std.sys.Fs.read_text("$root/model.safetensors")? == "fixture"
+        assert std.sys.Fs.read_text("$root/1_Dense/model.safetensors")? == "fixture"
+    }
+}

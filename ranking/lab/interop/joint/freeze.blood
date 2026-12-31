@@ -1,0 +1,49 @@
+namespace joint
+
+priv struct Judgment {
+    id: str
+    target: Option<str>
+}
+
+// Custodian inputs, never extracted from the submission being graded.
+// Only the development cohort is wired to the command line.
+priv struct Freeze {
+    sources: str
+    answers: u64
+    controls: u64
+    orders: str
+    judgments: str
+}
+
+priv fn digest(text: str) -> str {
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(text)))
+}
+
+priv fn development_freeze(orders: str) -> Freeze {
+    Freeze {
+        sources: "sources-sha256 48b9104c78dcdceb0aaa03c903d078722cc321c52d57f1adce93a66bfc6f6f1e\n",
+        answers: 3, controls: 0, orders: orders.clone(),
+        judgments: "245b4ddaa6b3781fabbcea8c55a9333478a4535c5293d1ba05c095e4c7f95876"
+    }
+}
+
+priv fn grade_frozen(docs: [ranking.Passage], questions: [Prompt], raw: str, key: str, freeze: Freeze) -> str fails { TrialError } {
+    if docs.is_empty() || freeze.answers > questions.len() ||
+        questions.len() - freeze.answers != freeze.controls { fail .Incomplete }
+    if source_header(docs, questions) != freeze.sources { fail .FreezeMismatch }
+    if digest(raw) != freeze.orders || digest(key) != freeze.judgments { fail .FreezeMismatch }
+    let batch = parse_orders(docs, raw, questions)?
+    let labels: Vec<Judgment> = []
+    let unanswered: u64 = 0
+    if !key.ends_with("\n") { fail .InvalidQuestion }
+    for line in key[..key.len()-1].clone().split("\n") {
+        let pair = line.split(" ")
+        if pair.len() != 2 || pair[1].is_empty() { fail .InvalidQuestion }
+        let target: Option<str> = .None
+        if pair[1] == "-" { unanswered += 1 }
+        else { target = .Some(pair[1].clone()) }
+        labels.push(Judgment { id: pair[0].clone(), target: move target })
+    }
+    if unanswered != freeze.controls { fail .Incomplete }
+    grade_batch(batch, labels)?
+}

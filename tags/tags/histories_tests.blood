@@ -1,0 +1,16 @@
+namespace tags
+
+// Longer histories than the finite models cover. A failure prints a token that
+// replays it exactly. `tags_workflow.main -- campaign` runs 512 of them.
+@tag("histories")
+test "long random histories keep membership, revisions and search scope" (seed: u64, mut tape: std.Tape) {
+    let edits: Vec<str> = ["a", "b", "A", "B", "s", "c"]
+    let path = ""
+    for _ in 0..16 { path.push(edits[tape.pick(6)]) }
+    let events: Vec<str> = ["d", "r", "m", "s", "c"]
+    let schedule = ""
+    for _ in 0..12 { schedule.push(events[tape.pick(5)]) }
+    // Draw everything first, so a token recorded from a failure still runs after the fix.
+    assert history_matches(path, false)
+    assert scope_matches(schedule)
+}

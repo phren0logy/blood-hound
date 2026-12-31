@@ -1,0 +1,262 @@
+namespace picker
+
+test "browsing goes on with the new tags after the catalogue changes, without the notes" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/db")?
+        std.sys.write_text("/db/a.md", "move sink")?
+        seed("create 0 file local - one\ncreate-tag 1 0 home")?
+        let b = tags.browser("/db", ["/db", "0", "a.md"])
+        let p = State { active: true, notes: true, query: "sink", pending: true }
+        assert settle(mut p, mut b)
+        assert p.notes && p.results is .Some(found) && found.passages == 1
+        seed_more("create-tag 3 0 urgent")?
+        // The open row belongs to the old catalogue. It is refused, not read.
+        let _ = act(mut p, .Accept)
+        assert settle(mut p, mut b)
+        assert !p.notes && p.preview.is_none()
+        assert notice(p) is .Some((title, _)) && title == "Tags or notes changed"
+        let _ = act(mut p, .Accept)
+        assert settle(mut p, mut b)
+        assert notice(p) is .Some((closed, _)) && closed == "No notes open to search"
+        let _ = act(mut p, .Changed("#urgent"))
+        let _ = act(mut p, .Accept)
+        assert settle(mut p, mut b)
+        assert p.results is .Some(tagged) && row_label(tagged.rows[0]) == "file · home, urgent" && tagged.rows.len() == 1 && tagged.passages == 0
+        assert notice(p).is_none() && !p.notes
+    }
+}
+
+test "a name typed from its middle is offered but still has to be selected" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/db")?
+        let id = draft()?
+        assert tags.selection("/db", id) is .Some(bare) && !bare.tagged && bare.choices.is_empty()
+        assert notice(State { source: tags.selection("/db", id) }) is .Some((none, _)) && none == "No tags yet"
+        seed_more("create 1 file local - seed\ncreate-tag 2 1 home/Kitchen\ncreate-tag 4 1 kit\ncreate-tag 6 1 recipes\nalias 8 recipes home/cooking")?
+        let store = std.sys.Fs.read("/db/catalogue.fibril")?
+        let p = State { source: tags.selection("/db", id), active: true }
+        let .Some(source) = p.source.clone() else { assert false; return }
+        // Names that start this way come alone.
+        let _ = act(mut p, .Changed("kit"))
+        assert [choice_label(p, source, i) for i in 0..p.matches.len()] == ["kit"]
+        let _ = act(mut p, .Changed("kitch"))
+        assert [choice_label(p, source, i) for i in 0..p.matches.len()] == ["home/Kitchen"]
+        let _ = act(mut p, .Apply)
+        assert p.chosen.is_none() && !p.closed
+        let _ = act(mut p, .Changed("COOK"))
+        assert [choice_label(p, source, i) for i in 0..p.matches.len()] == ["recipes  ·  alias home/cooking"]
+        let _ = act(mut p, .Down)
+        let _ = act(mut p, .Changed("cookies"))
+        assert p.matches.is_empty() && notice(p) is .Some((missing, _)) && missing == "No matching tags"
+        let _ = act(mut p, .Down)
+        let _ = act(mut p, .Apply)
+        assert p.chosen.is_none() && !p.closed
+        let _ = act(mut p, .Dismiss)
+        assert p.closed && p.chosen.is_none() && std.sys.Fs.read("/db/catalogue.fibril")? == store
+        // Every tag already on the draft reads differently from no tags at all.
+        for _ in 0..3 {
+            let .Some(now) = tags.selection("/db", id) else { assert false; return }
+            assert tags.attach(now, 0) == "ok"
+        }
+        let full = State { source: tags.selection("/db", id), active: true }
+        filter_rows(mut full)
+        assert notice(full) is .Some((all, _)) && all == "The draft has every tag"
+    }
+}
+
+// Greek writes a final sigma differently, and lowercasing keeps the two apart.
+test "a name in capitals is found by its lowercase spelling with a final sigma" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/db")?
+        let id = draft()?
+        seed_more("create 1 file local - seed\ncreate-tag 2 1 ΟΔΟΣ\ncreate-tag 4 1 paths\nalias 6 paths ΔΡΟΜΟΣ")?
+        let p = State { source: tags.selection("/db", id), active: true }
+        let .Some(source) = p.source.clone() else { assert false; return }
+        for (query, label) in [("οδος", "ΟΔΟΣ"), ("δρομος", "paths  ·  alias ΔΡΟΜΟΣ")] {
+            let _ = act(mut p, .Changed(query.clone()))
+            assert [choice_label(p, source, i) for i in 0..p.matches.len()] == [label.clone()]
+        }
+    }
+}
+
+test "a narrower search leaves nothing of the wider one behind" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/db")?
+        // The first two passages tie on the words, in different notes.
+        std.sys.write_text("/db/a.md", "# One\nred blue sink pond\n\n# Two\nred blue")?
+        std.sys.write_text("/db/b.md", "# Three\nblue red")?
+        seed("create 0 file local - a\ncreate 1 file local - b\ncreate-tag 2 0 home\nassign 4 1 home\ncreate-tag 5 1 home/last")?
+        let b = tags.browser("/db", ["/db", "0", "a.md", "1", "b.md"])
+        let p = State { active: true, notes: true }
+        for (query, rows, last) in [("red blue sink pond", 3u64, "blue red"), ("#home red blue", 3, "blue red"), ("#home/last red blue", 1, "blue red")] {
+            let _ = act(mut p, .Changed(query.clone()))
+            assert p.results.is_none() && p.preview.is_none() && p.cursor == 0
+            let _ = act(mut p, .Accept)
+            assert settle(mut p, mut b)
+            assert p.results is .Some(r) && r.passages == rows && r.rows.len() == rows
+            // The last row always opens the note the narrowest search keeps.
+            let _ = act(mut p, .Last)
+            let _ = act(mut p, .Accept)
+            assert settle(mut p, mut b)
+            assert (p.preview ?? "").ends_with(last)
+            let _ = act(mut p, .Dismiss)
+        }
+        let .Some(kept) = b else { assert false; return }
+        assert tags.read_passage(mut kept, 2).is_none()
+    }
+}
+
+// Avidity's case. The two notes differ only after the text that a row can show.
+test "rows under the same heading name their note and open their own notes, also after a narrower search" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/db")?
+        let same = "red blue. red blue. red blue. red blue. red blue. red blue. red blue. red blue. "
+        std.sys.write_text("/db/a.md", "# Plan\n${same}north")?
+        std.sys.write_text("/db/b.md", "# Plan\n${same}south")?
+        seed("create 0 file local - a\ncreate 1 file local - b\ncreate-tag 2 1 home")?
+        let b = tags.browser("/db", ["/db", "0", "a.md", "1", "b.md"])
+        let p = State { active: true, notes: true, query: "red blue", pending: true }
+        for number in [0u64, 1] {
+            assert settle(mut p, mut b)
+            assert p.results is .Some(r) && r.passages == 2 && r.rows[0].text == r.rows[1].text
+            let _ = act(mut p, .Pick(number))
+            assert row(p).starts_with(if number == 0 { "#0 a.md · Plan · red blue." } else { "#1 b.md · Plan · red blue." })
+            let _ = act(mut p, .Accept)
+            assert settle(mut p, mut b)
+            let own = if number == 0 { ("a.md · Plan [", "north") } else { ("b.md · Plan [", "south") }
+            assert (p.preview ?? "").starts_with(own.0) && (p.preview ?? "").ends_with(own.1)
+            let _ = act(mut p, .Dismiss)
+            let _ = act(mut p, .Changed("red blue"))
+            let _ = act(mut p, .Accept)
+        }
+        assert settle(mut p, mut b)
+        let _ = act(mut p, .Pick(0))
+        let _ = act(mut p, .Changed("#home red blue"))
+        let _ = act(mut p, .Accept)
+        assert settle(mut p, mut b)
+        assert p.results is .Some(one) && one.rows.len() == 1 && row(p).starts_with("#1 Plan · ")
+        // A row from the wider list cannot be picked.
+        let _ = act(mut p, .Pick(1))
+        assert p.cursor == 0
+        let _ = act(mut p, .Accept)
+        assert settle(mut p, mut b)
+        assert (p.preview ?? "").starts_with("b.md · Plan [") && (p.preview ?? "").ends_with("south")
+        // A model's ranking names them too.
+        seed_more("assign 4 0 home")?
+        let .Some(both) = tags.browser("/db", ["/db", "0", "a.md", "1", "b.md"]) else { assert false; return }
+        let job = tags.prepare(mut both, "#home red")?
+        let page = tags.finish_job(mut both, move job, .Local, ["p2 2\np1 1\n"])?
+        assert [r.title.clone() for r in page.rows] == ["b.md · Plan", "a.md · Plan"]
+    }
+}
+
+test "passages of a section that start alike show where they differ" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/db")?
+        seed("create 0 file local - a\ncreate-tag 1 0 home")?
+        let same = "red blue. red blue. red blue. red blue. red blue. red blue. red blue. red blue. "
+        let han = "東京駅前の喫茶店で朝食を食べてから友人と待ち合わせ"
+        let cases: Vec<(str, str, Vec<str>)> = [
+            ("red", "${same}north\n\n${same}south", ["…north", "…south"]),
+            // One passage is the start of another.
+            ("red", "The red door by the old mill\n\nThe red door by the old mill is locked", ["…mill", "…mill is locked"]),
+            // The first two share more than either shares with the third.
+            ("red", "The red door by the old mill is open\n\nThe red door by the old mill is shut\n\nThe red door by the old barn", ["…open", "…shut", "…barn"]),
+            // The same words twice leave only the place.
+            ("red", "The red door\n\nThe red door", ["The red door [7..19]", "The red door [21..33]"]),
+            // Avidity's case. Two pairs differ in the middle but end alike.
+            ("red", "${same}first north\n\n${same}first south\n\n${same}second north\n\n${same}second south",
+                ["…north [7..98]", "…south [100..191]", "…north [193..285]", "…south [287..379]"]),
+            // A short shared start stays whole.
+            ("red", "The red door\n\nThe red gate", ["The red door", "The red gate"]),
+            // Without spaces the cut keeps whole characters, accents included.
+            ("red", "red ${han}山\n\nred ${han}川", ["…べてから友人と待ち合わせ山", "…べてから友人と待ち合わせ川"]),
+            ("red", "red door by the old cafe\u{301}\n\nred door by the old cafe\u{300}", ["…cafe\u{301}", "…cafe\u{300}"]),
+        ]
+        for (query, body, expected) in cases {
+            std.sys.write_text("/db/a.md", "# Plan\n$body")?
+            let b = tags.browser("/db", ["/db", "0", "a.md"])
+            let p = State { active: true, notes: true, query: "#home $query", pending: true }
+            assert settle(mut p, mut b)
+            let page = p.results.clone() ?? { assert false; return }
+            assert std.text.join([r.text.clone() for r in page.rows], " | ") == std.text.join(expected, " | ")
+            for i in 0..page.rows.len() {
+                let _ = act(mut p, .Pick(i))
+                let _ = act(mut p, .Accept)
+                assert settle(mut p, mut b)
+                // The opened passage is the row's own, by range and last word.
+                assert (p.preview ?? "").contains(page.rows[i].place[5..])
+                let end = page.rows[i].text.find(" [") ?? page.rows[i].text.len()
+                let words = page.rows[i].text[..end].clone()
+                assert (p.preview ?? "").ends_with(words.replace("…", ""))
+                let _ = act(mut p, .Dismiss)
+            }
+        }
+    }
+}
+
+test "listed note text goes as soon as its note changes, with no key pressed" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/db")?
+        std.sys.write_text("/db/a.md", "move sink")?
+        std.sys.write_text("/db/b.md", "other sink")?
+        seed("create 0 file local - a\ncreate 1 file local - b\ncreate-tag 2 0 home")?
+        let b = tags.browser("/db", ["/db", "0", "a.md", "1", "b.md"])
+        let p = State { active: true, notes: true, query: "sink", pending: true }
+        assert settle(mut p, mut b) && expire(mut p, mut b)
+        assert p.results is .Some(both) && [row_label(row) for row in both.rows] == ["a.md · move sink", "b.md · other sink"]
+        std.sys.write_text("/db/a.md", "move tile")?
+        assert expire(mut p, mut b)
+        assert p.preview.is_none() && notice(p) is .Some((title, _)) && title == "Tags or notes changed"
+        // The unchanged note is still open.
+        let _ = act(mut p, .Accept)
+        assert settle(mut p, mut b) && expire(mut p, mut b)
+        assert p.notes && p.results is .Some(one) && [row_label(row) for row in one.rows] == ["b.md · other sink"]
+        // A tag list holds no note text, so an idle window leaves it alone.
+        let _ = act(mut p, .Changed(""))
+        let _ = act(mut p, .Accept)
+        assert settle(mut p, mut b)
+        seed_more("create-tag 4 0 urgent")?
+        assert expire(mut p, mut b) && notice(p).is_none()
+    }
+}
+
+test "backing out during a catalogue change still returns to the row afterwards" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/db")?
+        seed("create 0 file local - one\ncreate-tag 1 0 home\ncreate-tag 3 0 urgent")?
+        let b = tags.browser("/db", [])
+        let p = State { active: true, pending: true }
+        assert settle(mut p, mut b)
+        let _ = act(mut p, .Pick(1))
+        let _ = act(mut p, .Accept)
+        assert settle(mut p, mut b) && p.query == "#urgent"
+        seed_more("create-tag 5 0 garden")?
+        let _ = act(mut p, .Dismiss)
+        assert settle(mut p, mut b)
+        assert notice(p) is .Some((title, _)) && title == "Tags or notes changed"
+        let _ = act(mut p, .Accept)
+        assert settle(mut p, mut b)
+        assert row(p) == "#urgent" && p.cursor == 2
+    }
+}
+
+test "an unreadable catalogue says so until it is back" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/db")?
+        seed("create 0 file local - one\ncreate-tag 1 0 home")?
+        let store = std.sys.Fs.read("/db/catalogue.fibril")?
+        let b = tags.browser("/db", [])
+        let p = State { active: true, query: "#home" }
+        std.sys.write_text("/db/catalogue.fibril", "damaged")?
+        for _ in 0..3 {
+            let _ = act(mut p, .Accept)
+            assert settle(mut p, mut b)
+            assert notice(p) is .Some((title, _)) && title == "The catalogue cannot be read"
+        }
+        std.sys.Fs.write("/db/catalogue.fibril", store)?
+        let _ = act(mut p, .Accept)
+        assert settle(mut p, mut b)
+        assert row(p) == "#0 file · home"
+    }
+}

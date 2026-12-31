@@ -1,0 +1,589 @@
+namespace desktop
+
+// Slots for the faces the design uses. A missing family keeps the system face.
+priv const MONO: u8 = 16
+priv const STRONG: u8 = 17
+priv const SERIF: u8 = 18
+// Longer names appear once, whole, in their list row.
+priv const LONG: u64 = 90
+
+priv fn load_fonts(mut sh: ui.Window) needs { ui.WindowHost } {
+    let mono: Vec<str> = ["JetBrainsMono Nerd Font", "JetBrains Mono", "Menlo", "monospace"]
+    let serif: Vec<str> = ["Georgia-Italic", "LiberationSerif-Italic", "DejaVuSerif-Italic"]
+    for name in mono { if sh.font(MONO, name, ui.FACE_REGULAR) { break } }
+    for name in mono { if sh.font(STRONG, name, ui.FACE_BOLD) { break } }
+    for name in serif { if sh.font(SERIF, name, ui.FACE_REGULAR) { break } }
+}
+
+priv fn modifier() -> str { if std.os.macos() { "Cmd" } else { "Ctrl" } }
+
+// Every color comes from the four the desktop theme supplies.
+priv struct Paint { mode: picker.Layout, bg: ui.Color, ink: ui.Color, accent: ui.Color, shade: ui.Color, panel: ui.Color, rule: ui.Color, dim: ui.Color, glow: ui.Color }
+
+priv fn paint(p: picker.State) -> Paint {
+    let c = p.look.palette
+    let (bg, ink, accent, shade) = (ui.Color.from_rgb(c.bg, 1.0), ui.Color.from_rgb(c.ink, 1.0), ui.Color.from_rgb(c.accent, 1.0), ui.Color.from_rgb(c.selection, 1.0))
+    Paint {
+        mode: picker.layout(p), bg, ink, accent, shade,
+        panel: ui.Color.mix_srgb(bg, shade, 0.5), rule: ui.Color.mix_srgb(bg, ink, 0.22), dim: ui.Color.mix_srgb(bg, ink, 0.73), glow: ui.Color.mix_srgb(bg, accent, 0.1)
+    }
+}
+
+priv fn pen(mut v: ui.View<picker.Act>, ink: ui.Color, face: u8, size_pt: f32) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(ink), font: ui.Font { face, size_pt } })
+}
+
+priv fn fill(mut v: ui.View<picker.Act>, bg: ui.Color) -> ui.StyleId { v.style(ui.Style { bg: .Some(bg), clip_children: true }) }
+
+priv fn line(mut v: ui.View<picker.Act>, key: str, c: Paint) {
+    v.rect(key, ui.Box { h: .Fixed(1.0), style: fill(mut v, c.rule) })
+}
+
+// Accent when it can act, outlined when it cannot. It always shows its key.
+priv fn button(mut v: ui.View<picker.Act>, key: str, label: str, c: Paint, ready: bool, move msg: picker.Act) {
+    let style = if ready { ui.Style { bg: .Some(c.accent) } } else { ui.Style { border: .Some(c.rule), border_w: 1.0 } }
+    v.row(key, ui.Box { w: .Hug, style: v.style(style) }.with_pad_xy(12.0, 8.0)) { mut v =>
+        v.text("label", label, pen(mut v, if ready { c.bg } else { c.dim }, STRONG, 11.0))
+    }
+    if ready { v.on_click(move msg) }
+}
+
+priv fn link(mut v: ui.View<picker.Act>, key: str, label: str, c: Paint, move msg: picker.Act) {
+    v.row(key, ui.Box.hug()) { mut v => v.text("label", label, pen(mut v, c.dim, MONO, 10.0)) }
+    v.on_click(move msg)
+}
+
+// A hairline box with accent corners.
+priv fn framed(mut v: ui.View<picker.Act>, key: str, c: Paint, b: ui.Box, body: |mut ui.View<picker.Act>| -> ()) {
+    v.stack(key, ui.Box { w: b.w, h: b.h, max_w: b.max_w }) { mut v =>
+        v.col("edge", ui.Box { h: b.h, gap: b.gap, pad: b.pad, style: v.style(ui.Style { bg: .Some(c.bg), border: .Some(c.rule), border_w: 1.0, clip_children: true }) }) { mut v => body(mut v) }
+        for (tick, end) in [("tick0", false), ("tick1", true)] {
+            let at: ui.Align = if end { .End } else { .Start }
+            v.col(tick, ui.Box { h: .Fill, align: at, justify: if end { .End } else { .Start } }) { mut v =>
+                v.canvas_static("mark", ui.Size.new(9.0, 9.0)) { mut ctx =>
+                    let st = ui.canvas.StrokeStyle { ink: c.accent, width: 2.0 }
+                    let near: f32 = if end { 8.0 } else { 1.0 }
+                    ctx.line(ui.canvas.Pt { x: near, y: 0.0 }, ui.canvas.Pt { x: near, y: 9.0 }, st)
+                    ctx.line(ui.canvas.Pt { x: 0.0, y: near }, ui.canvas.Pt { x: 9.0, y: near }, st)
+                }
+            }
+        }
+    }
+}
+
+priv fn meter(mut v: ui.View<picker.Act>, c: Paint, width: f32, height: f32) {
+    v.canvas_static("meter", ui.Size.new(width, height)) { mut ctx =>
+        let x: f32 = 0.0
+        while x < width {
+            for (at, w) in [(0.0f32, 2.0f32), (5.0, 1.0), (9.0, 5.0)] {
+                if x + at + w > width { break }
+                let mid = x + at + w * 0.5
+                ctx.line(ui.canvas.Pt { x: mid, y: 0.0 }, ui.canvas.Pt { x: mid, y: height }, ui.canvas.StrokeStyle { ink: c.accent, width: w })
+            }
+            x += 17.0
+        }
+    }
+}
+
+priv fn stripes(mut v: ui.View<picker.Act>, key: str, c: Paint, size: ui.Size, count: u64, slant: f32, width: f32) {
+    v.canvas_static(key, size) { mut ctx =>
+        let step = (size.w - slant) / count.to_f32()
+        for i in 0..count {
+            let x = step * (i.to_f32() + 0.5)
+            ctx.line(ui.canvas.Pt { x: x + slant, y: 0.0 }, ui.canvas.Pt { x, y: size.h }, ui.canvas.StrokeStyle { ink: c.accent, width })
+        }
+    }
+}
+
+priv fn draw(p: picker.State, mut v: ui.View<picker.Act>) {
+    let c = paint(p)
+    let shell = v.style(ui.Style { bg: .Some(c.bg), border: .Some(c.accent), border_w: 1.0, clip_children: true })
+    v.col("picker", ui.Box { h: .Fill, style: shell }.with_pad_all(1.0)) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Dismiss)
+        v.key(.Char { ch: 'l' }, ui.Mods { cmd: true }, .Layout)
+        v.key(.Char { ch: 'l' }, ui.Mods { cmd: true, shift: true }, .LayoutAll)
+        if p.source is .Some(src) { draw_choices(p, src, c, mut v) } else { draw_search(p, c, mut v) }
+        line(mut v, "rule-foot", c)
+        draw_foot(p, c, mut v)
+    }
+}
+
+priv fn draw_foot(p: picker.State, c: Paint, mut v: ui.View<picker.Act>) {
+    v.row("foot", ui.Box { h: .Fixed(35.0), gap: 18.0, align: .Center }.with_pad_xy(14.0, 0.0)) { mut v =>
+        let state = if p.look.unsaved { "■ LAYOUT NOT SAVED" } else if p.source.is_some() { "■ NOTHING ATTACHED YET" } else if p.file is .Some(f) { if f.incoming { "■ NOTHING SAVED YET" } else { "■ NOTHING WRITTEN YET" } } else { "■ READ ONLY" }
+        v.row("state", ui.Box {}) { mut v => v.text("label", state, pen(mut v, c.accent, STRONG, 10.0)) }
+        if p.active && p.notes && p.selection != .Composing { link(mut v, "revoke", "${modifier()}+R  Close notes", c, .Revoke) }
+        link(mut v, "leave", "Esc  ${picker.escape(p)}", c, .Dismiss)
+        // A narrow foot has no room for both this and closing notes.
+        if (v.width() >= 700.0 || !p.notes) && picker.carriable(p).is_some() && p.job.is_none() && p.selection != .Composing { link(mut v, "carry", "${modifier()}+S  Carry tag", c, .Carry) }
+        // The same for opening one, which matters most when there are no tags yet.
+        let wide = v.width() >= (if p.notes { 900.0 } else { 700.0 })
+        if (wide || (!p.notes && picker.carriable(p).is_none())) && picker.receivable(p) && p.source.is_none() && p.active && p.selection != .Composing {
+            link(mut v, "files", "${modifier()}+O  Open tag file", c, .Files)
+        }
+        link(mut v, "look", "${modifier()}+L  ${picker.layout_name(c.mode)}", c, .Layout)
+        if v.width() >= 700.0 { link(mut v, "all", "+Shift  Use for all", c, .LayoutAll) }
+    }
+}
+
+// Shown until the first key is known to reach this window.
+priv fn draw_start(p: picker.State, c: Paint, mut v: ui.View<picker.Act>) {
+    let again = p.selection == .Suspended
+    v.key(.Char { ch: 'k' }, ui.Mods { cmd: true }, .Focus)
+    v.col("start", ui.Box { h: .Fill, gap: 14.0, justify: .Center }.with_pad_all(24.0)) { mut v =>
+        v.text("title", if again { "Focus changed" } else { "Ready" }, title_pen(mut v, c, 0))
+        v.text("help", if again { "Resume, then review your choice." } else { "Wait for the search field before typing." }, body_pen(mut v, c))
+        button(mut v, "go", if again { "RESUME  ${modifier()}+K" } else { "START  ${modifier()}+K" }, c, true, .Focus)
+    }
+}
+
+priv fn title_pen(mut v: ui.View<picker.Act>, c: Paint, len: u64) -> ui.StyleId {
+    // A long name stays whole at a smaller size.
+    let long = len > 28
+    match c.mode {
+        .Relay => pen(mut v, c.ink, STRONG, if long { 15.0 } else { 24.0 }),
+        .Sonar => pen(mut v, c.ink, SERIF, if long { 18.0 } else { 29.0 }),
+        .Press => pen(mut v, c.ink, ui.FACE_BOLD, if long { 20.0 } else { 37.0 }),
+    }
+}
+
+priv fn body_pen(mut v: ui.View<picker.Act>, c: Paint) -> ui.StyleId {
+    pen(mut v, c.ink, if c.mode == .Relay { MONO } else { ui.FACE_REGULAR }, if c.mode == .Press { 15.0 } else { 14.0 })
+}
+
+priv fn entry(p: picker.State, c: Paint, mut v: ui.View<picker.Act>, hint: str, height: f32, size_pt: f32) {
+    let font = ui.Font { face: if c.mode == .Relay { MONO } else { ui.FACE_REGULAR }, size_pt }
+    let style = v.style(ui.Style { bg: .Some(c.bg), color: .Some(c.ink), caret_ink: .Some(c.accent), font })
+    v.field("query", hint, p.query, ui.FieldSpec { h: .Fixed(height), style }) { move text => .Changed(move text) }
+}
+
+// › is selected and ○ is only suggested. Sonar adds each other row's distance.
+priv fn draw_row(p: picker.State, j: u64, chosen: bool, label: str, meta: str, tall: bool, c: Paint, mut v: ui.View<picker.Act>) {
+    let here = j == p.cursor
+    let lit = here && chosen
+    let press = c.mode == .Press
+    let bg = if !lit { ui.Color.clear() } else if press { c.ink } else { c.glow }
+    let ink = if !lit { c.ink } else if press { c.bg } else { c.accent }
+    let quiet = pen(mut v, if lit && press { c.bg } else { c.dim }, MONO, 10.0)
+    let mark = if here { if chosen { "›" } else { "○" } } else if c.mode != .Sonar { "" } else if j < p.cursor { "−${p.cursor - j}" } else { "+${j - p.cursor}" }
+    v.row("row$j", ui.Box { style: v.style(ui.Style { bg: .Some(bg) }) }) { mut v =>
+        v.rect("bar", ui.Box { w: .Fixed(3.0), h: .Fill, style: v.style(ui.Style { bg: .Some(if lit { c.accent } else { ui.Color.clear() }) }) })
+        v.row("item", ui.Box { gap: 6.0 }.with_pad_xy(11.0, if tall { 9.0 } else { 4.0 })) { mut v =>
+            v.col("at", ui.Box { w: .Fixed(18.0) }) { mut v => v.text("mark", mark, if here { pen(mut v, ink, MONO, 12.0) } else { quiet }) }
+            v.col("label", ui.Box { gap: 3.0 }) { mut v =>
+                v.text("name", label, pen(mut v, ink, if lit && press { STRONG } else { MONO }, 12.0))
+                if tall && !meta.is_empty() { v.text("meta", meta, quiet) }
+            }
+            if !tall { v.text("meta", meta, quiet) }
+        }
+    }
+    v.on_click(.Pick(j))
+}
+
+// Lines a text of this many bytes needs. Bytes never undercount characters.
+priv fn lines(bytes: u64, size_pt: f32, width: f32) -> f32 {
+    let per = std.num.max((width / (size_pt * 0.62)).to_u64(), 1)
+    (bytes / per + 1).to_f32()
+}
+
+priv fn row_height(bytes: u64, width: f32, tall: bool) -> f32 {
+    lines(bytes, 12.0, width - 80.0) * 17.0 + (if tall { 37.0 } else { 8.0 })
+}
+
+// The rows of this page that fit, always with the highlighted one. Rows
+// above it give way first to a long name, then those below.
+priv fn window_of(cursor: u64, count: u64, room: f32, width: f32, tall: bool, bytes: |u64| -> u64) -> (u64, u64) {
+    let first = cursor / picker.PAGE * picker.PAGE
+    let used = row_height(bytes(cursor), width, tall)
+    let start = cursor
+    while start > first && used + row_height(bytes(start - 1), width, tall) <= room { start -= 1; used += row_height(bytes(start), width, tall) }
+    let end = cursor + 1
+    while end < count && end < first + picker.PAGE && used + row_height(bytes(end), width, tall) <= room { used += row_height(bytes(end), width, tall); end += 1 }
+    (start, end)
+}
+
+priv fn draw_choices(p: picker.State, source: tags.Selection, c: Paint, mut v: ui.View<picker.Act>) {
+    v.row("head", ui.Box { h: .Fixed(41.0), gap: 14.0, align: .Center }.with_pad_xy(14.0, 0.0)) { mut v =>
+        v.row("name", ui.Box {}) { mut v => v.text("label", "ADD TAG", pen(mut v, c.accent, STRONG, 11.0)) }
+        v.text("draft", "DRAFT / #${source.handle}", pen(mut v, c.dim, MONO, 10.0))
+        v.row("close", ui.Box.hug().with_pad_xy(4.0, 4.0)) { mut v => v.text("label", "×", pen(mut v, c.ink, MONO, 13.0)) }
+        v.on_click(.Dismiss)
+    }
+    line(mut v, "rule-head", c)
+    if !p.active { draw_start(p, c, mut v); return }
+    let count = p.matches.len()
+    let chosen = p.selection == .Selected
+    let room = v.width() - 32.0
+    let named = if count == 0 { 0 } else { source.choices[p.matches[p.cursor]].name.len() }
+    // What the head, entry, target, button and foot leave.
+    let left = v.height() - 222.0 - lines(if named > LONG { 0 } else { named }, 12.0, room - 120.0) * 17.0 - (match c.mode { .Relay => 0.0, .Sonar => 35.0, .Press => 20.0 })
+    let (start, end) = if count == 0 { (0u64, 0u64) } else { window_of(p.cursor, count, left, room, false) { j => picker.choice_label(p, source, j).len() } }
+    if c.mode == .Press { v.col("proof", ui.Box {}.with_pad(ui.Insets { left: 15.0, top: 12.0, right: 15.0, bottom: 0.0, specified: true })) { mut v => meter(mut v, c, room, 8.0) } }
+    v.col("entry", ui.Box {}.with_pad_xy(7.0, 6.0)) { mut v =>
+        entry(p, c, mut v, "Tag name or alias", 40.0, if c.mode == .Relay { 16.0 } else { 17.0 })
+    }
+    if p.selection != .Composing && picker.notice(p) is .Some((title, help)) {
+        v.col("notice", ui.Box { h: .Fill, gap: 10.0 }.with_pad_xy(15.0, 14.0)) { mut v => draw_notice(title, help, c, mut v) }
+        return
+    }
+    v.col("rows", ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        for j in start..end {
+            draw_row(p, j, chosen, picker.choice_label(p, source, j), "", false, c, mut v)
+        }
+    }
+    let status = if p.selection == .Composing { "Finish composing before selecting a tag" } else { "" }
+    // The highlighted row already shows a very long name in full.
+    let name = if !status.is_empty() { status } else if named > LONG { "The highlighted tag above" } else { "#${tags.tag_label(source.choices[p.matches[p.cursor]].name)}" }
+    let place = if status.is_empty() { "TAG  /  ${p.cursor + 1} OF $count" } else { "TAG" }
+    v.col("end", ui.Box { gap: 10.0 }.with_pad(ui.Insets { left: 15.0, top: 8.0, right: 15.0, bottom: 12.0, specified: true })) { mut v =>
+        let label = pen(mut v, if chosen { c.accent } else { c.dim }, STRONG, 12.0)
+        let small = pen(mut v, c.dim, MONO, 10.0)
+        if c.mode == .Sonar {
+            framed(mut v, "target", c, ui.Box { gap: 3.0 }.with_pad_xy(13.0, 9.0)) { mut v =>
+                v.text("place", place, small)
+                v.text("name", name, label)
+            }
+        } else {
+            v.row("target", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+                if c.mode == .Press { v.text("place", place, small) }
+                else { v.text("mark", if chosen { "›" } else { "○" }, label) }
+                v.col("name", ui.Box { align: if c.mode == .Press { .End } else { .Start } }) { mut v => v.text("label", name, label) }
+                if c.mode == .Relay { v.text("place", place, small) }
+            }
+        }
+        line(mut v, "rule", c)
+        v.row("keys", ui.Box { align: .Center }) { mut v =>
+            let help = if p.selection == .Composing { "" } else if chosen { "✓ SELECTED" } else { "↓ OR CLICK TO SELECT" }
+            v.row("help", ui.Box {}) { mut v => v.text("label", help, pen(mut v, c.dim, MONO, 10.0)) }
+            button(mut v, "attach", "ATTACH  ${modifier()}+Enter", c, chosen, .Apply)
+        }
+    }
+    if p.selection == .Composing { return }
+    navigation(mut v)
+    v.key(.Enter, ui.Mods { cmd: true }, .Apply)
+}
+
+// Nothing is listed. Say why, and what to do next.
+priv fn draw_notice(title: str, help: str, c: Paint, mut v: ui.View<picker.Act>) {
+    v.text("title", title, title_pen(mut v, c, LONG))
+    if !help.is_empty() { v.text("help", help, body_pen(mut v, c)) }
+}
+
+priv fn navigation(mut v: ui.View<picker.Act>) {
+    v.key(.PageUp, ui.Mods {}, .Previous)
+    v.key(.PageDown, ui.Mods {}, .Next)
+    v.key(.PageUp, ui.Mods { cmd: true }, .First)
+    v.key(.PageDown, ui.Mods { cmd: true }, .Last)
+}
+
+priv fn draw_search(p: picker.State, c: Paint, mut v: ui.View<picker.Act>) {
+    let roomy = v.width() >= 800.0 && v.height() >= 420.0
+    let count = if p.results is .Some(r) { r.rows.len() } else { 0 }
+    v.row("head", ui.Box { h: .Fixed(41.0), gap: 14.0, align: .Center }.with_pad_xy(14.0, 0.0)) { mut v =>
+        stripes(mut v, "logo", c, ui.Size.new(27.0, 15.0), 3, 4.5, 5.6)
+        v.row("brand", ui.Box { w: .Hug, gap: 3.0 }) { mut v =>
+            for letter in ["F", "I", "B", "R", "I2", "L"] { v.text(letter, letter[..1], pen(mut v, c.accent, STRONG, 11.0)) }
+        }
+        v.row("where", ui.Box { justify: .Center }) { mut v =>
+            if roomy { v.text("label", heading(p, c, count), pen(mut v, c.accent, STRONG, 11.0)) }
+        }
+        if p.active && p.job.is_none() {
+            v.canvas_static("glass", ui.Size.new(13.0, 13.0)) { mut ctx =>
+                let st = ui.canvas.StrokeStyle { ink: c.ink, width: 1.3 }
+                ctx.arc(pt(5.0, 5.0), 4.0, 0.0, 6.2831, st)
+                ctx.line(pt(8.0, 8.0), pt(12.0, 12.0), st)
+            }
+            v.col("entry", ui.Box { w: .Fixed(if roomy { 300.0 } else { 260.0 }) }) { mut v => entry(p, c, mut v, "#tag, words, or #tag words", 30.0, 13.0) }
+        }
+    }
+    line(mut v, "rule-head", c)
+    if !p.active { draw_start(p, c, mut v); return }
+    if p.selection != .Composing {
+        v.key(.Enter, ui.Mods {}, .Accept)
+        navigation(mut v)
+    }
+    v.key(.Char { ch: 'r' }, ui.Mods { cmd: true }, .Revoke)
+    v.key(.Char { ch: 's' }, ui.Mods { cmd: true }, .Carry)
+    v.key(.Char { ch: 'o' }, ui.Mods { cmd: true }, .Files)
+    v.row("reading", ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        if !roomy { draw_narrow(p, c, mut v) }
+        else { match c.mode { .Relay => draw_relay(p, c, mut v), .Sonar => draw_sonar(p, c, mut v), .Press => draw_press(p, c, mut v) } }
+    }
+    if p.file is .Some(f) { draw_approval(f, c, mut v) } else { draw_model(p, c, mut v) }
+}
+
+// The only button that writes or accepts a tag file, below its review.
+priv fn draw_approval(f: tags.TagFile, c: Paint, mut v: ui.View<picker.Act>) {
+    line(mut v, "rule-model", c)
+    v.key(.Enter, ui.Mods { cmd: true }, .Approve)
+    v.row("model", ui.Box { gap: 14.0, align: .Center, style: fill(mut v, c.panel) }.with_pad_xy(14.0, 7.0)) { mut v =>
+        v.text("limit", "${picker.approval(f)} · nothing is sent", pen(mut v, c.dim, MONO, 10.0))
+        button(mut v, "approve", "${if f.incoming { "ACCEPT TAGS" } else { "WRITE FILE" }}  ${modifier()}+Enter", c, true, .Approve)
+    }
+}
+
+priv fn asks(p: picker.State) -> bool { p.file.is_some() || !p.worker.is_empty() || p.service.is_some() }
+
+// Between the head and the foot, above any model search strip.
+priv fn body_height(p: picker.State, height: f32) -> f32 { height - 80.0 - (if asks(p) { 55.0 } else { 0.0 }) }
+
+priv fn heading(p: picker.State, c: Paint, count: u64) -> str {
+    if p.file is .Some(f) { return if f.incoming { "ACCEPT TAGS" } else { "CARRY TAG" } }
+    if p.job is .Some(job) { return if job is .Carry { "CARRY TAG" } else { "ACCEPT TAGS" } }
+    if p.listing { return "TAG FILES" }
+    if p.preview.is_some() { return "PASSAGE" }
+    if count == 0 { return "TAGS AND PASSAGES" }
+    let what = if p.query.trim().is_empty() { "TAGS" } else { "RESULTS" }
+    match c.mode { .Relay => "[ $what ]", .Sonar => "MAP  /  $count $what", .Press => "$what  ${p.cursor + 1} / $count" }
+}
+
+// Model and online search. The host is named before anything can be sent.
+priv fn draw_model(p: picker.State, c: Paint, mut v: ui.View<picker.Act>) {
+    if p.selection == .Composing || !asks(p) { return }
+    line(mut v, "rule-model", c)
+    v.key(.Enter, ui.Mods { cmd: true }, .Semantic)
+    let name = match p.method { .Local => "Local", .Online => "Online", .Hybrid => "Local + online" }
+    v.row("model", ui.Box { gap: 14.0, align: .Center, style: fill(mut v, c.panel) }.with_pad_xy(14.0, 7.0)) { mut v =>
+        v.col("about", ui.Box { gap: 3.0 }) { mut v =>
+            if p.running { v.text("running", "$name search…   Esc  Cancel", pen(mut v, c.accent, STRONG, 10.0)); return }
+            v.text("limit", "$name · #tag words · up to 8 passages", pen(mut v, c.dim, MONO, 10.0))
+            if p.method != .Local && p.service is .Some(service) {
+                v.text("sends", "Sends those words and passages to ${service.host}", pen(mut v, c.accent, STRONG, 10.0))
+            }
+        }
+        if p.running { return }
+        if !p.worker.is_empty() && p.service.is_some() {
+            v.key(.Char { ch: 't' }, ui.Mods { cmd: true }, .Method)
+            link(mut v, "method", "${modifier()}+T  Local, online or both", c, .Method)
+        }
+        button(mut v, "ask", "ASK  ${modifier()}+Enter", c, true, .Semantic)
+    }
+}
+
+// What plain Enter does now, if anything.
+priv fn action(p: picker.State) -> str {
+    if p.preview.is_some() { return "" }
+    if p.job.is_some() { return "REVIEW" }
+    let .Some(r) = p.results else { return "SEARCH" }
+    if r.rows.is_empty() { return "SEARCH" }
+    if p.query.trim().is_empty() { "OPEN" } else if p.cursor < r.passages { "READ" } else { "" }
+}
+
+priv fn enter_button(p: picker.State, c: Paint, mut v: ui.View<picker.Act>) {
+    let what = action(p)
+    if !what.is_empty() && p.selection != .Composing { button(mut v, "enter", "$what  Enter", c, true, .Accept) }
+}
+
+// The heading of a passage, or the kind of an item. The full row stays listed.
+priv fn row_title(r: tags.Results, i: u64) -> str {
+    let row = r.rows[i]
+    let title = tags.tag_label(row.title)
+    if i < r.passages || row.item.is_none() { title } else { "${picker.row_id(row)} $title" }
+}
+
+// Tall rows are for a list with the whole side of the window to itself.
+priv fn draw_results(p: picker.State, r: tags.Results, width: f32, room: f32, tall: bool, c: Paint, mut v: ui.View<picker.Act>) {
+    let count = r.rows.len()
+    if count == 0 { return }
+    let (start, end) = window_of(p.cursor, count, room, width, tall) { i => picker.row_label(r.rows[i]).len() }
+    v.col("rows", ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        for i in start..end {
+            let row = r.rows[i]
+            let id = picker.row_id(row)
+            draw_row(p, i, true, picker.row_label(row), if tall && !row.rank.is_empty() { "$id  ·  ${row.rank}" } else { id }, tall, c, mut v)
+            if tall { line(mut v, "rule$i", c) }
+        }
+    }
+}
+
+// The selected row, or the open passage, with the way onward.
+priv fn draw_article(p: picker.State, c: Paint, list: bool, mut v: ui.View<picker.Act>) {
+    let .Some(r) = p.results else {
+        v.text("title", "Find a tag or passage", title_pen(mut v, c, 0))
+        v.text("copy", "Type a #tag, words, or both. Leave it empty to list every tag.", body_pen(mut v, c))
+        enter_button(p, c, mut v)
+        return
+    }
+    if picker.notice(p) is .Some((title, help)) {
+        draw_notice(title, help, c, mut v)
+        enter_button(p, c, mut v)
+        return
+    }
+    if p.cursor < r.rows.len() {
+        let row = r.rows[p.cursor]
+        let place = "${p.cursor + 1} OF ${r.rows.len()}"
+        if row.item.is_some() { place = "ITEM ${picker.row_id(row)}  /  $place" }
+        if !row.rank.is_empty() { place = "$place  /  ${row.rank}" }
+        v.text("place", place, pen(mut v, c.dim, MONO, 10.0))
+        // The list already shows a very long name in full.
+        let title = row_title(r, p.cursor)
+        if title.len() <= LONG { v.text("title", title, title_pen(mut v, c, title.len())) }
+    }
+    if p.preview is .Some(text) {
+        v.scroll("excerpt", ui.Box { h: .Fill }) { mut v => v.text("passage", text, body_pen(mut v, c)) }
+        return
+    }
+    v.text("status", r.status, pen(mut v, c.dim, MONO, 11.0))
+    if list {
+        let width = v.width() * 0.45
+        let title = if p.cursor < r.rows.len() { row_title(r, p.cursor).len() } else { 0 }
+        let head = if title > LONG { 0.0 } else if title > 28 { lines(title, 20.0, width) * 26.0 + 12.0 } else { 58.0 }
+        draw_results(p, r, width, body_height(p, v.height()) - 160.0 - head - lines(r.status.len(), 11.0, width) * 16.0, false, c, mut v)
+    }
+    enter_button(p, c, mut v)
+}
+
+// Tags to visit next. Only names already in the catalogue appear.
+priv fn draw_tag(i: u64, name: str, c: Paint, node: bool, mut v: ui.View<picker.Act>) {
+    let style = v.style(ui.Style { bg: .Some(if node { c.panel } else { c.bg }), border: .Some(c.rule), border_w: 1.0 })
+    v.row("tag$i", ui.Box { w: .Hug, gap: 6.0, max_w: 230.0, style }.with_pad_xy(7.0, if node { 7.0 } else { 4.0 })) { mut v =>
+        v.text("slot", "${i + 1}", pen(mut v, c.accent, STRONG, 10.0))
+        v.text("name", "#${tags.tag_label(name)}", pen(mut v, if node { c.ink } else { c.accent }, MONO, if node { 10.0 } else { 11.0 }))
+    }
+    v.on_click(.Follow(i))
+    v.key(.Char { ch: '1' + i.to_u32() }, ui.Mods { cmd: true }, .Follow(i))
+}
+
+priv fn draw_relay(p: picker.State, c: Paint, mut v: ui.View<picker.Act>) {
+    let side = (v.width() * 0.31)
+    v.col("aside", ui.Box { w: .Fixed(side), h: .Fill, style: fill(mut v, c.panel) }) { mut v =>
+        v.row("count", ui.Box { h: .Fixed(39.0), align: .Center }.with_pad_xy(13.0, 0.0)) { mut v =>
+            let count = if p.results is .Some(r) { r.rows.len() } else { 0 }
+            v.row("name", ui.Box {}) { mut v => v.text("label", if p.listing { "FILES / $count" } else if p.query.trim().is_empty() { "TAGS / $count" } else { "RESULTS / $count" }, pen(mut v, c.accent, STRONG, 12.0)) }
+            stripes(mut v, "stripe", c, ui.Size.new(60.0, 10.0), 10, 6.0, 2.0)
+        }
+        line(mut v, "rule", c)
+        if p.results is .Some(r) { draw_results(p, r, side, body_height(p, v.height()) - 40.0, true, c, mut v) }
+    }
+    v.rect("rule", ui.Box { w: .Fixed(1.0), h: .Fill, style: fill(mut v, c.rule) })
+    v.col("main", ui.Box { h: .Fill }.with_pad_all(14.0)) { mut v =>
+        framed(mut v, "frame", c, ui.Box { h: .Fill, gap: 14.0 }.with_pad_all(24.0)) { mut v =>
+            draw_article(p, c, false, mut v)
+            draw_tags(p, c, mut v)
+        }
+    }
+}
+
+priv fn draw_tags(p: picker.State, c: Paint, mut v: ui.View<picker.Act>) {
+    let names = picker.links(p)
+    // Pairs keep long names on the page.
+    for at in 0..(names.len() + 1) / 2 {
+        v.row("tags$at", ui.Box { gap: 7.0 }) { mut v =>
+            for i in at*2..std.num.min(at*2+2, names.len()) { draw_tag(i, names[i], c, false, mut v) }
+        }
+    }
+}
+
+priv fn draw_press(p: picker.State, c: Paint, mut v: ui.View<picker.Act>) {
+    let count = if p.results is .Some(r) { r.rows.len() } else { 0 }
+    v.col("rail", ui.Box { w: .Fixed(74.0), h: .Fill, align: .Center, justify: .Center, style: fill(mut v, c.accent) }) { mut v =>
+        let big = pen(mut v, c.bg, ui.FACE_BOLD, 34.0)
+        v.text("at", if count == 0 { "0" } else { "${p.cursor + 1}" }, big)
+        v.text("of", "/", big)
+        v.text("count", "$count", big)
+    }
+    v.col("main", ui.Box { h: .Fill, gap: 12.0 }.with_pad_all(24.0)) { mut v => draw_article(p, c, true, mut v) }
+    v.rect("rule", ui.Box { w: .Fixed(1.0), h: .Fill, style: fill(mut v, c.rule) })
+    let side = v.width() * 0.31
+    v.col("aside", ui.Box { w: .Fixed(side), h: .Fill, gap: 12.0, style: fill(mut v, c.panel) }.with_pad_all(14.0)) { mut v =>
+        meter(mut v, c, side - 28.0, 29.0)
+        let names = picker.links(p)
+        v.text("about", if p.listing { "FROM YOUR OTHER DEVICE" } else if p.file.is_some() { "ONLY THIS TAG IS CARRIED" } else if names.is_empty() { "NO FURTHER TAGS" } else { "GO TO TAG" }, pen(mut v, c.dim, MONO, 10.0))
+        for i in 0..names.len() {
+            v.row("tag$i", ui.Box { gap: 8.0 }.with_pad_xy(3.0, 6.0)) { mut v =>
+                v.text("slot", "${i + 1}", pen(mut v, c.accent, STRONG, 12.0))
+                v.col("name", ui.Box {}) { mut v => v.text("label", "#${tags.tag_label(names[i])}", pen(mut v, c.ink, MONO, 12.0)) }
+            }
+            v.on_click(.Follow(i))
+            v.key(.Char { ch: '1' + i.to_u32() }, ui.Mods { cmd: true }, .Follow(i))
+            line(mut v, "rule$i", c)
+        }
+    }
+}
+
+// Tags lie around the selected row. A line marks each tag it leads to.
+priv fn draw_sonar(p: picker.State, c: Paint, mut v: ui.View<picker.Act>) {
+    let names = picker.links(p)
+    let (w, h) = (v.width() - 2.0, body_height(p, v.height()))
+    v.stack("map", ui.Box { h: .Fill, style: fill(mut v, c.bg) }) { mut v =>
+        draw_ground(names.len(), c, w, h, mut v)
+        v.col("center", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.stack("card", ui.Box { w: .Fixed(w * 0.54), h: .Fixed(h - 32.0) }) { mut v =>
+                v.col("shadow", ui.Box { h: .Fill }.with_pad(ui.Insets { left: 6.0, top: 6.0, right: 0.0, bottom: 0.0, specified: true })) { mut v =>
+                    v.rect("shade", ui.Box { h: .Fill, style: fill(mut v, c.shade) })
+                }
+                v.col("page", ui.Box { h: .Fill }.with_pad(ui.Insets { left: 0.0, top: 0.0, right: 6.0, bottom: 6.0, specified: true })) { mut v =>
+                    framed(mut v, "frame", c, ui.Box { h: .Fill, gap: 10.0 }.with_pad_all(20.0)) { mut v => draw_article(p, c, true, mut v) }
+                }
+            }
+        }
+        for i in 0..names.len() {
+            let (right, y) = spot(i, h)
+            v.col("spot$i", ui.Box { h: .Fill, align: if right { .End } else { .Start } }.with_pad(ui.Insets { left: 14.0, top: y, right: 14.0, bottom: 0.0, specified: true })) { mut v =>
+                draw_tag(i, names[i], c, true, mut v)
+            }
+        }
+    }
+}
+
+priv fn spot(i: u64, h: f32) -> (bool, f32) {
+    (i % 2 == 1, h * [0.06f32, 0.15, 0.44, 0.52, 0.78, 0.86][i])
+}
+
+priv fn pt(x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt { x, y } }
+
+priv fn draw_ground(count: u64, c: Paint, w: f32, h: f32, mut v: ui.View<picker.Act>) {
+    v.canvas_static("ground", ui.Size.new(w, h)) { mut ctx =>
+        let grid = ui.canvas.StrokeStyle { ink: c.rule }
+        let x: f32 = 0.5
+        while x < w { ctx.line(pt(x, 0.0), pt(x, h), grid); x += 32.0 }
+        let y: f32 = 0.5
+        while y < h { ctx.line(pt(0.0, y), pt(w, y), grid); y += 32.0 }
+        let scale = std.num.max(w / 700.0, h / 330.0)
+        let (dx, dy) = ((w - 700.0 * scale) * 0.5, (h - 330.0 * scale) * 0.5)
+        let wave = ui.canvas.StrokeStyle { ink: ui.Color.mix_srgb(c.bg, c.accent, 0.35) }
+        for i in 0..22 {
+            let k = i.to_f32()
+            let points = [(-10.0f32, 30.0 + 12.0 * k), (144.0, 36.0 + 17.0 * k), (350.0, 86.0 + 11.0 * k), (560.0, 35.0 + 14.0 * k), (720.0, -16.0 + 14.0 * k)]
+            let (cx, cy) = (70.0f32, -50.0 + 15.0 * k)
+            for j in 0..4 {
+                let (a, b) = (points[j], points[j+1])
+                ctx.quad_bezier(ui.canvas.Pt { x: a.0 * scale + dx, y: a.1 * scale + dy }, ui.canvas.Pt { x: cx * scale + dx, y: cy * scale + dy }, ui.canvas.Pt { x: b.0 * scale + dx, y: b.1 * scale + dy }, wave)
+                cx = 2.0 * b.0 - cx
+                cy = 2.0 * b.1 - cy
+            }
+        }
+        ctx.arc(ui.canvas.Pt { x: 350.0 * scale + dx, y: 165.0 * scale + dy }, 150.0 * scale, 0.0, 6.2831, ui.canvas.StrokeStyle { ink: ui.Color.mix_srgb(c.bg, c.accent, 0.55) })
+    }
+    v.canvas_static("links", ui.Size.new(w, h)) { mut ctx =>
+        let st = ui.canvas.StrokeStyle { ink: c.accent }
+        for i in 0..count {
+            let (right, y) = spot(i, h)
+            let from = pt(if right { w - 40.0 } else { 40.0 }, y + 14.0)
+            // Forty dashes reach the middle of the card, which covers the rest.
+            for j in 0..40 {
+                let (a, b) = (j.to_f32() / 40.0, (j.to_f32() + 0.5) / 40.0)
+                let (dx, dy) = (w * 0.5 - from.x, h * 0.5 - from.y)
+                ctx.line(pt(from.x + dx * a, from.y + dy * a), pt(from.x + dx * b, from.y + dy * b), st)
+            }
+        }
+    }
+}
+
+// Too small for panels: the list, or the passage, on its own.
+priv fn draw_narrow(p: picker.State, c: Paint, mut v: ui.View<picker.Act>) {
+    v.col("main", ui.Box { h: .Fill, gap: 8.0 }.with_pad_xy(0.0, 10.0)) { mut v =>
+        if p.preview is .Some(text) {
+            v.scroll("excerpt", ui.Box { h: .Fill }.with_pad_xy(15.0, 0.0)) { mut v => v.text("passage", text, body_pen(mut v, c)) }
+            return
+        }
+        let shown = p.results is .Some(some) && !some.rows.is_empty()
+        if !shown { v.col("empty", ui.Box { h: .Fill, gap: 14.0 }.with_pad_xy(15.0, 8.0)) { mut v => draw_article(p, c, false, mut v) }; return }
+        let .Some(r) = p.results else { return }
+        v.row("about", ui.Box { gap: 12.0, align: .Center }.with_pad_xy(14.0, 0.0)) { mut v =>
+            v.col("line", ui.Box {}) { mut v => v.text("status", r.status, pen(mut v, c.dim, MONO, 10.0)) }
+            v.text("place", "${p.cursor + 1} / ${r.rows.len()}", pen(mut v, c.accent, STRONG, 10.0))
+        }
+        draw_results(p, r, v.width(), body_height(p, v.height()) - 28.0 - lines(r.status.len(), 10.0, v.width() - 120.0) * 16.0, false, c, mut v)
+    }
+}

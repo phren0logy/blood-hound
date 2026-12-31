@@ -1,0 +1,54 @@
+namespace embeddings
+
+@derive(Copy)
+pub enum Role { Query, Document }
+
+pub struct Metadata {
+    pub role: Role
+    pub positions: Vec<u64>
+    pub truncated: bool
+    pub model_revision: str
+    pub space_id: str
+}
+
+@derive(Copy)
+pub enum EmbeddingError {
+    EmptyRevision
+    EmptySpace
+    PositionCount
+    PositionOrder
+    NonUnitRow
+}
+
+/// A checked v1 result. The producer supplies the identity of the encoder pair.
+pub struct Embedding {
+    priv matrix: Matrix
+    priv metadata: Metadata
+}
+
+priv fn validate_metadata(metadata: Metadata, rows: u64) fails { EmbeddingError } {
+    if metadata.model_revision.is_empty() { fail .EmptyRevision }
+    if metadata.space_id.is_empty() { fail .EmptySpace }
+    if metadata.positions.len() != rows { fail .PositionCount }
+    for i in 1..metadata.positions.len() {
+        if metadata.positions[i] <= metadata.positions[i - 1] { fail .PositionOrder }
+    }
+}
+
+pub fn Embedding.new(move matrix: Matrix, move metadata: Metadata) -> Embedding fails { EmbeddingError } {
+    validate_metadata(metadata, matrix.rows())?
+    let values = matrix.values()
+    for i in 0..matrix.rows() {
+        let start = i * matrix.width()
+        let squared: f64 = 0.0
+        for value in values[start..start + matrix.width()] {
+            let x = value.to_f64()
+            squared += x * x
+        }
+        if (squared - 1.0).abs() > 0.00001 { fail .NonUnitRow }
+    }
+    Embedding { matrix: move matrix, metadata: move metadata }
+}
+
+pub fn Embedding.matrix(e: Embedding) -> view Matrix { e.matrix }
+pub fn Embedding.metadata(e: Embedding) -> view Metadata { e.metadata }

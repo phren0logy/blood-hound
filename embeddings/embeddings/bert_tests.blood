@@ -1,0 +1,121 @@
+namespace embeddings
+
+test "BERT norm centers each row before gain and bias" {
+    let x = Matrix.from_vec(3, 2, [2.0,6.0,7.0,7.0,-1e-6,1e-6], 24)?
+    let norm = BertNorm {
+        weight: Matrix.from_vec(1, 2, [2.0,-3.0], 8)?,
+        bias: Matrix.from_vec(1, 2, [1.0,4.0], 8)?
+    }
+    let actual = bert_norm(x, norm)?
+    // The third row has variance equal to epsilon.
+    assert close_rows(actual, [-1.0,1.0,1.0,4.0,-0.414213562373095,1.878679656440357])
+    norm.bias = identity_pair()?
+    assert (try bert_norm(x, norm)) is .Err(.InvalidShape)
+    assert x.values() == [2.0,6.0,7.0,7.0,-1e-6,1e-6]
+}
+
+test "BERT linear broadcasts bias and rejects overflow" {
+    provide { std.tasks.PoolTasks } {
+        let x = identity_pair()?
+        let linear = BertLinear {
+            weight: Matrix.from_vec(1, 2, [2.0,-3.0], 8)?,
+            bias: Matrix.from_vec(1, 1, [4.0], 4)?
+        }
+        assert bert_linear(x, linear)?.values() == [6.0,1.0]
+        linear.bias = identity_pair()?
+        assert (try bert_linear(x, linear)) is .Err(.InvalidShape)
+        linear.bias = Matrix.from_vec(1, 1, [3e38], 4)?
+        linear.weight = Matrix.from_vec(1, 2, [3e38,1.0], 8)?
+        assert (try bert_linear(x, linear)) is .Err(.Nonfinite)
+    }
+}
+
+test "BERT GELU agrees with Gaussian probabilities" {
+    assert bert_gelu(0.0) == 0.0
+    assert (bert_gelu(1.0).to_f64() - 0.841344746068543).abs() < 1e-7
+    assert (bert_gelu(-1.0).to_f64() + 0.158655253931457).abs() < 1e-7
+    assert (bert_gelu(-3.0).to_f64() + 0.004049694094890).abs() < 1e-8
+    assert (bert_gelu(-8.0).to_f64() + 4.97676845941743e-15).abs() < 1e-20
+}
+
+priv fn bert_test_linear(rows: u64, width: u64, diagonal: f32) -> BertLinear fails { MatrixError } {
+    let values: Vec<f32> = Vec.filled(rows*width, 0.0)
+    for i in 0..std.num.min(rows,width) { values[i*width+i] = diagonal }
+    BertLinear {
+        weight: Matrix.from_vec(rows, width, move values, BERT_BYTES)?,
+        bias: Matrix.from_vec(1, rows, Vec.filled(rows, 0.0), BERT_BYTES)?
+    }
+}
+
+test "BERT block mixes both tokens and normalizes after both residuals" {
+    provide { std.tasks.PoolTasks } {
+        let norm = BertNorm {
+            weight: Matrix.from_vec(1, 384, Vec.filled(384, 1.0), BERT_BYTES)?,
+            bias: Matrix.from_vec(1, 384, Vec.filled(384, 0.0), BERT_BYTES)?
+        }
+        let block = BertBlock {
+            query: bert_test_linear(384,384,0.0)?,
+            key: bert_test_linear(384,384,0.0)?,
+            value: bert_test_linear(384,384,1.0)?,
+            output: bert_test_linear(384,384,1.0)?,
+            attention_norm: norm.clone(),
+            intermediate: bert_test_linear(1536,384,1.0)?,
+            down: bert_test_linear(384,1536,-1.0)?,
+            output_norm: move norm
+        }
+        let values: Vec<f32> = Vec.from_fn(768) { i =>
+            if i < 384 { 0.0 } else if i%2 == 0 { 2.0 } else { -2.0 }
+        }
+        let x = Matrix.from_vec(2,384,move values,BERT_BYTES)?
+        for j in 0..192 {
+            block.output.bias.values[2*j] = -1.5
+            block.output.bias.values[2*j+1] = 1.5
+            block.down.bias.values[2*j] = 0.375
+            block.down.bias.values[2*j+1] = -0.375
+        }
+        // Uniform attention contributes half of row two. After the first
+        // residual and bias, even-minus-odd gaps are -1 and 3. Normalization
+        // gives -2 and 2. GELU(1)-GELU(-1)=1, so the second residual has
+        // gaps -2+1+0.75 and 2-1+0.75, opposite in sign.
+        let y = bert_block(x,block)?
+        for i in 0..192 {
+            assert y.values()[2*i] == -1.0 && y.values()[2*i+1] == 1.0
+            assert y.values()[384+2*i] == 1.0 && y.values()[385+2*i] == -1.0
+        }
+        let too_long = Matrix.from_vec(513,384,Vec.filled(513*384,0.0),BERT_BYTES)?
+        assert (try bert_block(too_long,block)) is .Err(.InvalidShape)
+        block.query = bert_test_linear(352,384,0.0)?
+        assert (try bert_block(x,block)) is .Err(.InvalidShape)
+    }
+}
+
+test "MiniLM pool preserves small signed logits and recovers after overflow" {
+    provide { std.tasks.PoolTasks } {
+        // Zero embeddings and no blocks isolate the pool bias. Classifier reads lane zero.
+        let zero = bert_test_linear(1,384,0.0)?
+        let model = MiniLm {
+            tokenizer: toy_wordpiece(),
+            words: bert_test_linear(106,384,0.0)?.weight,
+            positions: bert_test_linear(5,384,0.0)?.weight,
+            segments: bert_test_linear(2,384,0.0)?.weight,
+            norm: BertNorm { weight: zero.weight.clone(), bias: move zero.weight },
+            blocks: [], pool: bert_test_linear(384,384,0.0)?,
+            classifier: bert_test_linear(1,384,1.0)?
+        }
+        model.pool.bias.values[0] = 20.0
+        model.classifier.weight.values[0] = 3e38
+        model.classifier.bias.values[0] = 3e38
+        assert try { let _ = model.score("a","ab")?; false } catch { MatrixError.Nonfinite => true, _ => ? }
+        model.classifier = bert_test_linear(1,384,1.0)?
+        // tanh(1) = (e²-1)/(e²+1). At 2^-20 the cubic correction
+        // rounds away in f32. At 20 the result rounds to one.
+        for x in [0.0f32,0.00000095367431640625,1.0,20.0] {
+            for sign in [-1.0f32,1.0] {
+                model.pool.bias.values[0] = sign*x
+                let result = model.score("a","ab")?
+                let expected: f32 = if x == 1.0 { 0.76159416 } else if x == 20.0 { 1.0 } else { x }
+                assert !result.clipped && result.logit == sign*expected
+            }
+        }
+    }
+}

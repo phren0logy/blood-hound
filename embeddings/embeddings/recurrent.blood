@@ -1,0 +1,127 @@
+namespace embeddings
+
+/// Q and K use equal head counts. Each pair serves a contiguous group of value heads.
+priv struct DeltaInput {
+    priv qkv: Matrix
+    priv convolution: Matrix
+    priv a: Matrix
+    priv b: Matrix
+    priv log_rate: Matrix
+    priv bias: Matrix
+}
+
+/// Depthwise causal cross-correlation. Reverse traversal preserves past inputs.
+priv fn causal_silu(move x: Matrix, kernel: Matrix) -> Matrix fails { MatrixError } {
+    if kernel.rows() != x.width() { fail .InvalidShape }
+    for back in 0..x.rows() {
+        let i = x.rows() - 1 - back
+        let taps = std.num.min(i + 1, kernel.width())
+        for c in 0..x.width() {
+            let weights = kernel.row(c)?
+            let sum: f64 = 0.0
+            for lag in 0..taps {
+                sum += weights[kernel.width() - 1 - lag].to_f64() * x.row(i - lag)?[c].to_f64()
+            }
+            let result = (sum * sigmoid(sum)).to_f32()
+            if !result.is_finite() { fail .Nonfinite }
+            x.values[i * x.width() + c] = result
+        }
+    }
+    move x
+}
+
+/// exp(-exp(log_rate) * softplus(x)), combining the two factors in log space.
+priv fn decay_factor(log_rate: f64, x: f64) -> f64 {
+    let log_softplus = if x < -36.0 {
+        x
+    } else if x > 36.0 {
+        x.ln()
+    } else {
+        x.exp().log1p().ln()
+    }
+    (-(log_rate + log_softplus).exp()).exp()
+}
+
+priv fn delta_channel(x: Matrix, start: u64, width: u64, normalize: bool, limit: u64) -> Matrix fails { MatrixError } {
+    if start >= x.width() || width == 0 || width > x.width() - start { fail .InvalidShape }
+    let count = x.rows() * width
+    check_buffers(count, 0, limit)?
+    let values: Vec<f32> = Vec.with_capacity(count)
+    for i in 0..x.rows() {
+        let row = x.row(i)?
+        let slice = row[start..start + width]
+        let divisor = if normalize { (dot_product(slice, slice) + 0.000001).sqrt() } else { 1.0 }
+        for value in slice { values.push((value.to_f64() / divisor).to_f32()) }
+    }
+    Matrix.from_vec(x.rows(), width, move values, limit)?
+}
+
+priv fn recurrent(input: Matrix, weights: DeltaInput, width: u64, limit: u64) -> Matrix needs { std.tasks.Tasks } fails { MatrixError, GateError } {
+    let heads = weights.a.rows()
+    let block = element_count(heads,width) ?? { fail .InvalidShape }
+    if weights.qkv.rows() <= block || (weights.qkv.rows()-block)%2 != 0 { fail .InvalidShape }
+    let keys = (weights.qkv.rows()-block)/2
+    if keys%width != 0 || block%keys != 0 || weights.b.rows() != heads ||
+        weights.log_rate.rows() != 1 || weights.log_rate.width() != heads ||
+        weights.bias.rows() != 1 || weights.bias.width() != heads { fail .InvalidShape }
+    let group = block/keys
+    let packed = causal_silu(dense(input, weights.qkv, limit)?, weights.convolution)?
+    let a = dense(input, weights.a, limit)?
+    let b = dense(input, weights.b, limit)?
+    let output: Vec<f32> = Vec.filled(input.rows() * block, 0.0)
+    for h in 0..heads {
+        let start = h * width
+        let shared = (h/group)*width
+        let q = delta_channel(packed, shared, width, true, limit)?
+        let k = delta_channel(packed, keys + shared, width, true, limit)?
+        let v = delta_channel(packed, 2 * keys + start, width, false, limit)?
+        let pairs: Vec<f32> = Vec.with_capacity(input.rows() * 2)
+        for i in 0..input.rows() {
+            let x = a.row(i)?[h].to_f64() + weights.bias.values[h].to_f64()
+            pairs.push(decay_factor(weights.log_rate.values[h].to_f64(), x).to_f32())
+            pairs.push(sigmoid(b.row(i)?[h].to_f64()).to_f32())
+        }
+        let gates = Matrix.from_vec(input.rows(), 2, move pairs, limit)?
+        let result = delta_attention(q,k,v,gates,limit)?
+        for i in 0..input.rows() {
+            let row = result.row(i)?
+            for j in 0..width { output[i * block + start + j] = row[j] }
+        }
+    }
+    Matrix.from_vec(input.rows(), block, move output, limit)?
+}
+
+priv struct DeltaLayer {
+    priv pre: Matrix
+    priv input: DeltaInput
+    priv z: Matrix
+    priv gain: Matrix
+    priv output: Matrix
+    priv mlp: Mlp
+}
+
+priv fn apply_delta(layer: DeltaLayer, input: Matrix, limit: u64) -> Matrix needs { std.tasks.Tasks } fails { MatrixError, GateError } {
+    let norm = rms(input, layer.pre, limit)?
+    let state = recurrent(norm, layer.input, layer.gain.width(), limit)?
+    let width = state.width() / layer.input.a.rows()
+    if layer.gain.rows() != 1 || layer.gain.width() != width || layer.z.rows() != state.width() {
+        fail .InvalidShape
+    }
+    let gate = dense(norm, layer.z, limit)?
+    for h in 0..(state.values.len() / width) {
+        let start = h * width
+        let head = state.values[start..start + width]
+        let divisor = (dot_product(head, head) / width.to_f64() + 0.000001).sqrt()
+        for j in 0..width {
+            let index = start + j
+            let z = gate.values[index].to_f64()
+            // This norm uses direct gain, unlike the offset gains on the residual stream.
+            let scaled = state.values[index].to_f64() / divisor * layer.gain.values[j].to_f64()
+            let value = (scaled * z * sigmoid(z)).to_f32()
+            if !value.is_finite() { fail .Nonfinite }
+            state.values[index] = value
+        }
+    }
+    let skip = residual(input, dense(state, layer.output, limit)?)?
+    feed_forward(layer.mlp, skip, limit)?
+}

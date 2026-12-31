@@ -1,0 +1,6 @@
+Package {
+    name: "picker"
+    version: "0.1.0"
+    caps: [.Process, .Stdio, .Env, .Fs, .Random]
+    deps: [Dep { name: "tags", caps: [.Env, .Fs, .Random, .Stdio] }]
+}

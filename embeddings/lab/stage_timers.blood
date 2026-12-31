@@ -1,0 +1,37 @@
+namespace embeddings
+
+// Opt-in instrumentation for the disposable full-document build only.
+// Rename the four original definitions to the inner_* names below.
+// Keep operation inputs out of diagnostics. See DESIGN.md for replay.
+priv fn stamp(stage: str, elapsed: u64) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("$stage $elapsed")
+}
+
+priv fn dense(input: Matrix, weights: Matrix, limit: u64) -> Matrix needs { std.tasks.Tasks, std.sys.Stdio } fails { MatrixError } {
+    let start = std.perf.now_ns()
+    let result = inner_dense(input,weights,limit)?
+    let elapsed = std.perf.now_ns()-start
+    stamp("dense-${weights.width()}-${weights.rows()}",elapsed)
+    move result
+}
+
+priv fn delta_attention(q: Matrix, k: Matrix, v: Matrix, gates: Matrix, limit: u64) -> Matrix needs { std.sys.Stdio } fails { MatrixError, GateError } {
+    let start = std.perf.now_ns()
+    let result = inner_delta(q,k,v,gates,limit)?
+    stamp("delta",std.perf.now_ns()-start)
+    move result
+}
+
+priv fn full_attention(q: Matrix, k: Matrix, v: Matrix, width: u64, limit: u64) -> Matrix needs { std.tasks.Tasks, std.sys.Stdio } fails { MatrixError } {
+    let start = std.perf.now_ns()
+    let result = inner_full(q,k,v,width,limit)?
+    stamp("full",std.perf.now_ns()-start)
+    move result
+}
+
+priv fn causal_silu(move x: Matrix, kernel: Matrix) -> Matrix needs { std.sys.Stdio } fails { MatrixError } {
+    let start = std.perf.now_ns()
+    let result = inner_conv(move x,kernel)?
+    stamp("conv",std.perf.now_ns()-start)
+    move result
+}

@@ -1,0 +1,13 @@
+Package {
+    name: "mobile"
+    version: "0.1.0"
+    ffi: Ffi { symbols: ["fibril_open", "fibril_result",
+        "blood_ios_open", "blood_ios_event", "blood_ios_snapshot", "blood_ios_close"] }
+    caps: [.Process, .Stdio, .Env, .Fs, .Random]
+    deps: [
+        Dep { name: "tags", caps: [.Env, .Fs, .Random, .Stdio] }
+        Dep { name: "picker", caps: [.Process, .Stdio, .Env, .Fs, .Random] }
+        Dep { name: "ui.doc", source: .Blood }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+    ]
+}

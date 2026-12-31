@@ -1,0 +1,86 @@
+namespace ranking
+
+// Each synthetic document has 64 unit rows of width 128. Only the last
+// document contains the query direction. Pool construction is outside timing.
+priv struct Storage {
+    values: Vec<f32>
+    positions: Vec<u64>
+}
+
+priv fn matrix(rows: u64, axis: u64) -> Storage {
+    let values: Vec<f32> = Vec.filled(rows * 128, 0.0)
+    let positions: Vec<u64> = []
+    for i in 0..rows {
+        values[i * 128 + axis] = 1.0
+        positions.push(i)
+    }
+    Storage { values: move values, positions: move positions }
+}
+
+priv fn tokens(s: Storage, role: Role) -> TokenView from { s } {
+    TokenView {
+        role, rows: s.positions.len(), width: 128,
+        values: s.values.view_of(), positions: s.positions.view_of(),
+        truncated: false, model_revision: "toy", space_id: "unit"
+    }
+}
+
+priv struct Entry {
+    id: str
+    data: Storage
+}
+
+priv fn borrow(e: Entry) -> Candidate from { e } {
+    Candidate { id: e.id, document: tokens(e.data, .Document) }
+}
+
+priv fn run(mut b: std.perf.Bencher, q: Storage, docs: [Entry]) -> u64 {
+    let pool: Vec<Candidate> = []
+    for i in 0..docs.len() { pool.push(borrow(docs[i])) }
+    let query = tokens(q, .Query)
+    let sum: u64 = 0
+    while b.step() {
+        let hits = rerank(query, 1, pool) ?? { return 0 }
+        sum += hits[0].score.to_u64()
+    }
+    sum
+}
+
+priv fn entries(n: u64) -> Vec<Entry> {
+    let docs: Vec<Entry> = []
+    for i in 0..n {
+        let axis: u64 = if i + 1 == n { 0 } else { 1 }
+        docs.push(Entry { id: "p$i", data: matrix(64, axis) })
+    }
+    move docs
+}
+
+pub fn bench_pool_5(mut b: std.perf.Bencher) -> u64 { run(mut b, matrix(8, 0), entries(5)) }
+pub fn bench_pool_20(mut b: std.perf.Bencher) -> u64 { run(mut b, matrix(8, 0), entries(20)) }
+pub fn bench_pool_50(mut b: std.perf.Bencher) -> u64 { run(mut b, matrix(8, 0), entries(50)) }
+pub fn bench_pool_512(mut b: std.perf.Bencher) -> u64 { run(mut b, matrix(8, 0), entries(512)) }
+
+priv fn check(q: Storage, docs: [Entry], limit: u64) needs { std.sys.Stdio } fails { InputError, VectorError, std.sys.IoError } {
+    let pool: Vec<Candidate> = []
+    for i in 0..docs.len() { pool.push(borrow(docs[i])) }
+    let query = tokens(q, .Query)
+    let before = std.perf.heap_bytes()
+    let hits = rerank(query, limit, pool)?
+    let bytes = std.perf.heap_bytes() - before
+    assert hits.len() == limit && hits[0].id == docs[docs.len() - 1].id && hits[0].score == 8.0
+    for i in 1..hits.len() {
+        assert hits[i].score == 0.0
+        if i > 1 { assert hits[i-1].id < hits[i].id }
+    }
+    std.sys.Stdio.write_out("${docs.len()} $limit $bytes\n")?
+}
+
+pub fn main() needs { std.sys.Stdio } fails { InputError, VectorError, std.sys.IoError } {
+    let sizes: Vec<u64> = [5, 20, 50, 512]
+    for n in sizes {
+        let q = matrix(8, 0)
+        let docs = entries(n)
+        check(q, docs, 1)?
+        check(q, docs, n)?
+    }
+}

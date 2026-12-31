@@ -1,0 +1,28 @@
+namespace embeddings
+
+// Copy into embeddings/ as the only main in the disposable timing workspace.
+// Synthetic full-size QKV projection. Times exclude setup and verification.
+pub fn main() fails { MatrixError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let w = Matrix.from_vec(6144,1024,Vec.from_fn(6144*1024) { i =>
+            (i/1024+1).to_f32()
+        },ENCODE_BYTES)?
+        for rows in [4086u64,4087,4096] {
+            let input = Matrix.from_vec(rows,1024,Vec.from_fn(rows*1024) { i =>
+                (i/1024+1).to_f32()
+            },ENCODE_BYTES)?
+            let start = std.sys.Clock.now()
+            let output = dense(input,w,ENCODE_BYTES)?
+            let elapsed = std.sys.Clock.now() - start
+            assert output.rows() == rows && output.width() == 6144
+            for i in 0..rows {
+                let row = output.row(i)?
+                for j in 0..6144 {
+                    // Integer products and their 1024-term sums are exact in f64.
+                    assert row[j] == ((i+1)*(j+1)*1024).to_f32()
+                }
+            }
+            std.sys.Stdio.eprintln("rows=$rows dense_ns=$elapsed")
+        }
+    }
+}

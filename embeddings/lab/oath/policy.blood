@@ -1,0 +1,7 @@
+namespace policy
+
+// Single-character vocabulary IDs for ! to /, : to @, [ to ` and { to ~.
+@oath
+pub fn punctuation(id: u64) -> bool {
+    id <= 14 || (25 <= id && id <= 31) || (58 <= id && id <= 63) || (90 <= id && id <= 93)
+}

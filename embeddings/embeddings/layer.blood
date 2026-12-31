@@ -1,0 +1,199 @@
+namespace embeddings
+
+/// Each unpadded head has projection rows [query; gate].
+priv struct FullLayer {
+    priv rotary_width: u64
+    priv pre: Matrix
+    priv query_gate: Matrix
+    priv key: Matrix
+    priv value: Matrix
+    priv query_norm: Matrix
+    priv key_norm: Matrix
+    priv output: Matrix
+    priv mlp: Mlp
+}
+
+priv struct Mlp {
+    priv post: Matrix
+    priv gate: Matrix
+    priv up: Matrix
+    priv down: Matrix
+}
+
+priv fn rms(input: Matrix, offset: Matrix, limit: u64) -> Matrix fails { MatrixError } {
+    if offset.rows() != 1 || offset.width() != input.width() { fail .InvalidShape }
+    let count = input.values().len()
+    check_buffers(count, 0, limit)?
+    let result = input.clone()
+    normalize_heads(mut result, offset)?
+    move result
+}
+
+priv fn packed_dot(packed: [simd<f64,4>], weights: [f32]) -> simd<f64,4> {
+    let sum = std.simd.f64x4.splat(0.0)
+    for k in 0..packed.len() {
+        sum = sum.add(packed[k].mul(std.simd.f64x4.splat(weights[k].to_f64())))
+    }
+    sum
+}
+
+// The output count has already passed check_buffers. Only scratch is optional.
+priv fn can_pack(width: u64, channels: u64, count: u64, limit: u64, chunks: u64 = 1) -> bool {
+    width >= 128 && width + channels <= (limit - count * 4) / 32 / chunks
+}
+
+priv fn dense(input: Matrix, weights: Matrix, limit: u64) -> Matrix needs { std.tasks.Tasks } fails { MatrixError } {
+    if weights.width() != input.width() { fail .InvalidShape }
+    let count = element_count(input.rows(), weights.rows()) ?? { fail .ByteOverflow }
+    check_buffers(count, 0, limit)?
+    let values: Vec<f32> = Vec.filled(count,0.0)
+    let i: u64 = 0
+    // Four independent rows share each weight, preserving left-to-right f64 sums.
+    let pack = can_pack(input.width(), weights.rows(), count, limit)
+    while pack && input.rows() - i >= 2 {
+        let block = std.num.min(4,input.rows() - i)
+        let a = input.row(i)?
+        let b = input.row(i+1)?
+        let c = input.row(i + std.num.min(2,block-1))?
+        let d = input.row(i + block-1)?
+        let packed: Vec<simd<f64,4>> = Vec.from_fn(a.len()) { k =>
+            std.simd.f64x4.from_array([a[k].to_f64(),b[k].to_f64(),c[k].to_f64(),d[k].to_f64()])
+        }
+        let sums = Vec.filled(weights.rows(),std.simd.f64x4.splat(0.0))
+        let data = weights.values()
+        let width = a.len()
+        std.tasks.par_for_chunks_mut(mut sums,128) { index, mut chunk =>
+            for j in 0..chunk.len() {
+                let start = (index*128+j)*width
+                chunk[j] = packed_dot(packed,data[start..start+width])
+            }
+        }
+        for j in 0..weights.rows() {
+            let lanes = sums[j].to_array()
+            for lane in 0..block { values[(i+lane)*weights.rows()+j] = lanes[lane].to_f32() }
+        }
+        i += block
+    }
+    for r in i..input.rows() {
+        let row = input.row(r)?
+        for j in 0..weights.rows() {
+            values[r*weights.rows()+j] = dot_product(row, weights.row(j)?).to_f32()
+        }
+    }
+    Matrix.from_vec(input.rows(), weights.rows(), move values, limit)?
+}
+
+priv fn residual(input: Matrix, move update: Matrix) -> Matrix fails { MatrixError } {
+    if input.rows() != update.rows() || input.width() != update.width() { fail .InvalidShape }
+    for i in 0..input.values.len() {
+        let x = input.values[i] + update.values[i]
+        if !x.is_finite() { fail .Nonfinite }
+        update.values[i] = x
+    }
+    move update
+}
+
+priv fn sigmoid(x: f64) -> f64 {
+    if x >= 0.0 { return 1.0 / (1.0 + (-x).exp()) }
+    let e = x.exp()
+    e / (1.0 + e)
+}
+
+priv fn feed_forward(layer: Mlp, input: Matrix, limit: u64) -> Matrix needs { std.tasks.Tasks } fails { MatrixError } {
+    let norm = rms(input, layer.post, limit)?
+    let gate = dense(norm, layer.gate, limit)?
+    let up = dense(norm, layer.up, limit)?
+    if gate.width() != up.width() { fail .InvalidShape }
+    for i in 0..gate.values.len() {
+        let g = gate.values[i].to_f64()
+        let value = (g * sigmoid(g) * up.values[i].to_f64()).to_f32()
+        if !value.is_finite() { fail .Nonfinite }
+        up.values[i] = value
+    }
+    residual(input, dense(up, layer.down, limit)?)?
+}
+
+
+priv fn apply_layer(layer: FullLayer, input: Matrix, limit: u64) -> Matrix needs { std.tasks.Tasks } fails { MatrixError } {
+    let attention = mix(layer, input, limit)?
+    feed_forward(layer.mlp, attention, limit)?
+}
+
+
+priv fn rotate_pair(mut m: Matrix, a: u64, b: u64, c: f64, s: f64) fails { MatrixError } {
+    let x = m.values[a].to_f64()
+    let y = m.values[b].to_f64()
+    let first = (x * c - y * s).to_f32()
+    let second = (x * s + y * c).to_f32()
+    if !first.is_finite() || !second.is_finite() { fail .Nonfinite }
+    m.values[a] = first
+    m.values[b] = second
+}
+
+priv fn normalize_heads(mut m: Matrix, offset: Matrix) fails { MatrixError } {
+    let width = offset.width()
+    if offset.rows() != 1 || m.width() % width != 0 { fail .InvalidShape }
+    for h in 0..(m.values.len() / width) {
+        let start = h * width
+        let head = m.values[start..start + width]
+        let divisor = (dot_product(head, head) / width.to_f64() + 0.000001).sqrt()
+        for j in 0..width {
+            let x = m.values[start + j].to_f64() / divisor * (1.0 + offset.values[j].to_f64())
+            let f = x.to_f32()
+            if !f.is_finite() { fail .Nonfinite }
+            m.values[start + j] = f
+        }
+    }
+}
+
+/// Contiguous text positions share one coordinate across the three RoPE axes.
+priv fn rotate_text(mut m: Matrix, width: u64, rotary: u64) fails { MatrixError } {
+    if width == 0 || m.width() % width != 0 || rotary > width || rotary % 2 != 0 { fail .InvalidShape }
+    let half = rotary / 2
+    let theta: f64 = 10000000.0
+    for j in 0..half {
+        let frequency = theta.pow(-j.to_f64() / half.to_f64())
+        for i in 1..m.rows() {
+            let angle = i.to_f64() * frequency
+            let c = angle.cos()
+            let s = angle.sin()
+            for head in 0..(m.width() / width) {
+                let at = i * m.width() + head * width + j
+                rotate_pair(mut m, at, at + half, c, s)?
+            }
+        }
+    }
+}
+
+priv fn mix(layer: FullLayer, input: Matrix, limit: u64) -> Matrix needs { std.tasks.Tasks } fails { MatrixError } {
+    let width = layer.query_norm.width()
+    let kv = layer.key.rows()
+    let queries = layer.query_gate.rows() / 2
+    if layer.key_norm.width() != width || kv % width != 0 || layer.value.rows() != kv ||
+        layer.query_gate.rows() % 2 != 0 || queries % kv != 0 || layer.output.width() != queries ||
+        layer.output.rows() != input.width() { fail .InvalidShape }
+    let norm = rms(input, layer.pre, limit)?
+    let packed = dense(norm, layer.query_gate, limit)?
+    let query: Vec<f32> = Vec.with_capacity(packed.values.len() / 2)
+    for i in 0..input.rows() {
+        let row = packed.row(i)?
+        for j in 0..queries { query.push(row[j + (j / width) * width]) }
+    }
+    let q = Matrix.from_vec(input.rows(), queries, move query, limit)?
+    let k = dense(norm, layer.key, limit)?
+    normalize_heads(mut q, layer.query_norm)?
+    rotate_text(mut q, width, layer.rotary_width)?
+    normalize_heads(mut k, layer.key_norm)?
+    rotate_text(mut k, width, layer.rotary_width)?
+    let v = dense(norm, layer.value, limit)?
+    let mixed = full_attention(q, k, v, width, limit)?
+    for i in 0..input.rows() {
+        let row = packed.row(i)?
+        for j in 0..queries {
+            let index = i * queries + j
+            let gate = row[j + (1 + j / width) * width]
+            mixed.values[index] = (mixed.values[index].to_f64() * sigmoid(gate.to_f64())).to_f32()
+        }
+    }
+    residual(input, dense(mixed, layer.output, limit)?)?
+}

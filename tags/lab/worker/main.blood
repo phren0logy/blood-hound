@@ -1,0 +1,116 @@
+namespace worker
+
+priv fn borrowed(e: embeddings.Embedding) -> ranking.TokenView from { e } {
+    let m = e.matrix()
+    let meta = e.metadata()
+    ranking.TokenView {
+        role: match meta.role { .Query => .Query, .Document => .Document },
+        rows: m.rows(), width: m.width(), values: m.values(),
+        positions: meta.positions.view_of(), truncated: meta.truncated,
+        model_revision: meta.model_revision, space_id: meta.space_id
+    }
+}
+
+priv fn paired(p: ranking.Passage, e: embeddings.Embedding) -> ranking.Candidate from { p, e } {
+    ranking.Candidate { id: p.id, document: borrowed(e) }
+}
+
+// At most eight passages. Share only exact document inputs within one
+// request. The query always has its own encoding.
+priv struct Documents {
+    first: Vec<u64> = []
+    slots: Vec<u64> = []
+}
+
+priv fn documents(passages: [ranking.Passage]) -> Documents {
+    let docs = Documents {}
+    for i in 0..passages.len() {
+        let slot = docs.first.len()
+        for j in 0..docs.first.len() {
+            if passages[docs.first[j]].text == passages[i].text { slot = j; break }
+        }
+        if slot == docs.first.len() { docs.first.push(i) }
+        docs.slots.push(slot)
+    }
+    docs
+}
+
+priv fn candidates(passages: [ranking.Passage], docs: Documents, vectors: [embeddings.Embedding])
+    -> Vec<ranking.Candidate> from { passages, vectors } {
+    let pool: Vec<ranking.Candidate> = []
+    for i in 0..passages.len() { pool.push(paired(passages[i], vectors[docs.slots[i]])) }
+    move pool
+}
+
+priv fn rank(q: embeddings.Embedding, passages: [ranking.Passage], docs: Documents, vectors: [embeddings.Embedding])
+    -> Vec<ranking.MaxSimHit> fails { ranking.InputError, ranking.VectorError } {
+    ranking.rerank(borrowed(q), passages.len(), candidates(passages, docs, vectors))?
+}
+
+priv fn valid_id(id: str) -> bool {
+    if !id.starts_with("p") || id.len() < 2 || id.len() > 21 { return false }
+    for j in 1..id.len() { if id.byte(j) < 48 || id.byte(j) > 57 { return false } }
+    true
+}
+
+test "only decimal passage handles reach ranking" {
+    assert valid_id("p12")
+    for id in ["p", "2", "p1.md", "p-1", "p2 3", "p000000000000000000000"] { assert !valid_id(id) }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed, embeddings.AssetError, embeddings.TensorError, embeddings.TokenError,
+            embeddings.MatrixError, embeddings.GateError, embeddings.EmbeddingError, embeddings.ProjectionError,
+            ranking.InputError, ranking.VectorError } {
+    let args = std.os.args()
+    if !args.is_empty() { provide { std.tasks.PoolTasks } { return answers(args)? } }
+    let raw = std.sys.Stdio.read_all_bytes(4096)?.to_str()?
+    if !raw.ends_with("\n") || raw.contains("\r") { return 2 }
+    let lines = raw[..raw.len()-1].clone().split("\n")
+    if lines.len() < 2 || lines.len() > 9 || lines[0].trim().is_empty() { return 2 }
+    let passages: Vec<ranking.Passage> = []
+    for i in 1..lines.len() {
+        let split = lines[i].find(" ") ?? { return 2 }
+        let id = lines[i][..split].clone()
+        if !valid_id(id) || split+1 == lines[i].len() { return 2 }
+        passages.push(ranking.Passage { id: move id, text: lines[i][split+1..].clone() })
+    }
+    let .Some(model) = load()? else { return 3 }
+    provide { std.tasks.PoolTasks } {
+        let .Some(e) = encode(model, lines[0], passages)? else { return 4 }
+        let hits = rank(e.query, passages, e.docs, e.vectors)?
+        for h in hits { std.sys.Stdio.write_out("${h.id} ${h.score}\n")? }
+        0
+    }
+}
+
+priv fn load() -> Option<embeddings.LateCpu> needs { std.sys.Env, std.sys.Fs }
+    fails { std.sys.IoError, embeddings.AssetError, embeddings.TensorError, embeddings.TokenError, embeddings.MatrixError } {
+    let home = std.sys.Env.var("HOME") ?? { return .None }
+    let root = "$home/.cache/blood-affinity/7bba8e7cf2075dec747fa8557f41eb90e70361ed"
+    let tokenizer = std.sys.Fs.read("$root/tokenizer.json")?
+    let dense = std.sys.Fs.read("$root/1_Dense/model.safetensors")?
+    let base = std.sys.Fs.read("$root/model.safetensors")?
+    .Some(embeddings.LateCpu.load(move base, move dense, tokenizer)?)
+}
+
+priv struct Encoded {
+    query: embeddings.Embedding
+    docs: Documents
+    vectors: Vec<embeddings.Embedding>
+}
+
+priv fn encode(model: embeddings.LateCpu, query: str, passages: [ranking.Passage]) -> Option<Encoded>
+    needs { std.tasks.Tasks }
+    fails { embeddings.TokenError, embeddings.TensorError, embeddings.MatrixError,
+        embeddings.GateError, embeddings.EmbeddingError, embeddings.ProjectionError } {
+    // Refuse an over-long text before the model runs on any of them.
+    let prepared = model.prepare_complete(.Query, query)? ?? { return .None }
+    let docs = documents(passages)
+    let inputs: Vec<embeddings.CompleteInput> = []
+    for index in docs.first { inputs.push(model.prepare_complete(.Document, passages[index].text)? ?? { return .None }) }
+    let q = model.encode_prepared(move prepared)?
+    let vectors: Vec<embeddings.Embedding> = []
+    for input in move inputs { vectors.push(model.encode_prepared(move input)?) }
+    .Some(Encoded { query: move q, docs: move docs, vectors: move vectors })
+}

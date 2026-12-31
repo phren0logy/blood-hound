@@ -1,0 +1,62 @@
+namespace ranking
+
+// Same set, same first hit and same lexical score in every slot. Only the IDs
+// within a tied suffix may change. Check the full order before taking a prefix.
+priv fn check_alternatives(query: str, corpus: [Passage]) -> Vec<Hit> fails { InputError } {
+    let original = lexical(query, std.u64.MAX, corpus)?
+    let sorted = alternatives(query, corpus)?
+    assert sorted.len() == original.len()
+    if sorted.is_empty() { return [] }
+    assert sorted[0] == original[0]
+    let remaining: Map<str, u64> = Map.new()
+    for h in original { remaining.insert(h.id.clone(), h.score) }
+    for i in 0..sorted.len() {
+        assert sorted[i].score == original[i].score
+        assert remaining.remove(sorted[i].id) == .Some(sorted[i].score)
+    }
+    assert remaining.len() == 0
+    move sorted
+}
+
+test "tied alternatives retain the first hit and every festival tie boundary" {
+    let corpus = reserve_sources()
+    let ranks: Vec<u64> = []
+    for item in reserve_questions() {
+        let hits = check_alternatives(item.question, corpus)?
+        let rank: u64 = 0
+        for i in 0..hits.len() {
+            if hits[i].id == item.source { rank = i + 1 }
+        }
+        ranks.push(rank)
+    }
+    assert ranks == [
+        6,1,1,1,18,3,1,0,1,3, 0,14,0,0,10,5,3,2,13,4,
+        4,21,14,1,19,12,6,1,5,1, 6,6,4,5,0,2,3,6,5,3,
+        9,1,0,18,3,7,1,1,4,1
+    ]
+}
+
+test "a pinned tie still makes the same nine unanswered offers" {
+    for query in unanswered() { assert !check_alternatives(query, ferry())?.is_empty() }
+    for query in museum_controls() { assert !check_alternatives(query, museum())?.is_empty() }
+}
+
+test "scope changes can reorder alternatives but cannot displace a tied leader" {
+    let query = "red brass"
+    let corpus = [
+        passage("a", "red"), passage("b", "red"), passage("c", "brass"),
+        passage("d", "brass"), passage("e", "red red")
+    ]
+    // Remove e and both terms have frequency two. In full scope brass is rarer.
+    let narrow = [hit("a", 1), hit("b", 1), hit("c", 1), hit("d", 1)]
+    assert check_alternatives(query, corpus[0..4])? == narrow
+    assert check_alternatives(query, corpus)? == [
+        hit("a", 1), hit("c", 1), hit("d", 1), hit("b", 1), hit("e", 1)
+    ]
+    assert check_alternatives(query, corpus[0..4])? == narrow
+    corpus[4].text = "brass"
+    assert check_alternatives(query, corpus[0..4])? == narrow
+    assert check_alternatives(query, corpus[1..3])? == [hit("b", 1), hit("c", 1)]
+    assert check_alternatives(query, corpus[2..3])? == [hit("c", 1)]
+    assert check_alternatives(query, [])?.is_empty()
+}

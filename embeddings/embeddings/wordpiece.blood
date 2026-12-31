@@ -1,0 +1,81 @@
+namespace embeddings
+
+@derive(Copy)
+pub enum WordError { InvalidVocabulary, UnsupportedText, SpecialToken, EmptyInput, QueryTooLong }
+
+priv struct WordPiece { vocab: Map<str,u64> }
+priv struct BertInput { ids: Vec<u64>, split: u64, clipped: bool }
+
+priv fn load_wordpiece(data: [u8]) -> WordPiece fails { WordError } {
+    if !matches_asset(data,231508,"07eced375cec144d27c900241f3e339478dec958f92fddbc551f295c992038a3") {
+        fail .InvalidVocabulary
+    }
+    let source = std.text.from_utf8(data.to_vec()) catch { std.Malformed { .. } => { fail .InvalidVocabulary } }
+    let vocab: Map<str,u64> = Map.new()
+    for token in source.lines() {
+        let id = vocab.len()
+        vocab.insert(token.clone(),id)
+    }
+    if vocab.len() != 30522 { fail .InvalidVocabulary }
+    WordPiece { vocab:move vocab }
+}
+
+// Roll back partial pieces if any suffix cannot be segmented.
+priv fn word_ids(t: WordPiece, word: str, mut ids: Vec<u64>) {
+    if word.len() > 100 { ids.push(100); return }
+    let before = ids.len()
+    let at: u64 = 0
+    while at < word.len() {
+        let end = word.len()
+        while end > at {
+            let piece = word[at..end]
+            let key = if at == 0 { piece } else { "##$piece" }
+            if t.vocab.lookup(key) is .Some(id) {
+                ids.push(id)
+                break
+            }
+            end -= 1
+        }
+        if end == at { ids.truncate(before); ids.push(100); return }
+        at = end
+    }
+}
+
+// Validate even the suffix beyond the token budget. Reject raw control
+// characters outside the whitespace supported by the uncased ASCII path.
+priv fn word_side(t: WordPiece, text: str, limit: u64, mut ids: Vec<u64>) -> bool fails { WordError } {
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b != 9 && b != 10 && b != 13 && (b < 32 || b > 126) { fail .UnsupportedText }
+    }
+    let lower = std.text.ascii_lower_str(text)
+    for marker in ["[cls]","[sep]","[pad]","[mask]","[unk]"] {
+        if lower.contains(marker) { fail .SpecialToken }
+    }
+    let before = ids.len()
+    let i: u64 = 0
+    while i < lower.len() {
+        let b = lower.byte(i)
+        let start = i
+        i += 1
+        if std.text.is_ascii_space(b) { continue }
+        if std.text.is_ascii_alnum(b) {
+            while i < lower.len() && std.text.is_ascii_alnum(lower.byte(i)) { i += 1 }
+        }
+        word_ids(t,lower[start..i],mut ids)
+        if ids.len() > limit { ids.truncate(limit); return true }
+    }
+    if ids.len() == before { fail .EmptyInput }
+    false
+}
+
+// [CLS] query [SEP] passage [SEP]. Segment 1 begins at split.
+priv fn word_pair(t: WordPiece, query: str, passage: str) -> BertInput fails { WordError } {
+    let ids: Vec<u64> = [101]
+    if word_side(t,query,509,mut ids)? { fail .QueryTooLong }
+    ids.push(102)
+    let split = ids.len()
+    let clipped = word_side(t,passage,511,mut ids)?
+    ids.push(102)
+    BertInput { ids:move ids, split, clipped }
+}

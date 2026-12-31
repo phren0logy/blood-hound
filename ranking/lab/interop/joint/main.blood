@@ -1,0 +1,95 @@
+namespace joint
+
+// Explicit opt-in only. No application data, model downloads or automatic fallback.
+pub fn main() fails {
+    std.sys.IoError, std.Malformed, embeddings.AssetError, embeddings.TensorError, embeddings.TokenError,
+    embeddings.MatrixError, embeddings.GateError, embeddings.EmbeddingError,
+    embeddings.ProjectionError, ranking.InputError, ranking.VectorError, TrialError
+} {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args == ["window"] { time_window()?; return }
+        if args == ["synthetic"] {
+            let docs = notes()
+            let q = prompts()
+            std.sys.Stdio.write_out(raw_orders(synthetic_rankings(docs, q)?, q, docs)?)?
+            return
+        }
+        if args.len() == 4 && args[0] == "grade" {
+            let raw = std.sys.Fs.read_text(args[1])?
+            let freeze = development_freeze(args[3])
+            if digest(raw) != freeze.orders { fail .FreezeMismatch }
+            let key = std.sys.Fs.read_text(args[2])?
+            std.sys.Stdio.write_out(grade_frozen(notes(), prompts(), raw, key, freeze)?)?
+            return
+        }
+        if !args.is_empty() && args != ["archive"] && args != ["unicode"] { fail .InvalidArchive }
+        let home = std.sys.Env.var("HOME") ?? ""
+        assert !home.is_empty()
+        let root = "$home/.cache/blood-affinity/7bba8e7cf2075dec747fa8557f41eb90e70361ed"
+        let start = std.sys.Clock.now()
+        let tokenizer = std.sys.Fs.read("$root/tokenizer.json")?
+        if args == ["unicode"] {
+            check_dimensions(embeddings.Late.load(tokenizer)?)?
+            std.sys.Stdio.write_out("Checked 1005 query rows and two 4096-row documents. Word search recovered the deciding digit beyond both token limits.\n")?
+            return
+        }
+        let dense = std.sys.Fs.read("$root/1_Dense/model.safetensors")?
+        let base = std.sys.Fs.read("$root/model.safetensors")?
+        let model = embeddings.LateCpu.load(move base, move dense, tokenizer)?
+        let load_ns = std.sys.Clock.now() - start
+        let decomposed = "cafe"
+        std.text.push_scalar(mut decomposed, 0x301)
+        let q = check_spelling(model, .Query, decomposed)?
+        let d = check_spelling(model, .Document, decomposed)?
+        let _ = ranking.maxsim(borrowed(q), borrowed(d))?
+        // Change only the space tag so failure cannot be caused by row data.
+        let invalid = borrowed(d)
+        invalid.space_id = "pplx-embed-v2-late-0.6b:7bba8e7cf2075dec747fa8557f41eb90e70361ed:affinity-bidir-v1"
+        let mixed = [ranking.Candidate { id: "valid", document: borrowed(d) },
+            ranking.Candidate { id: "old", document: move invalid }]
+        assert try { let _ = ranking.rerank(borrowed(q), 1, mixed)?; false }
+            catch { ranking.VectorError.IncompatibleSpace => true, _ => ? }
+
+        let docs = notes()
+        let docs_start = std.sys.Clock.now()
+        let vectors: Vec<embeddings.Embedding> = []
+        for d in docs {
+            let e = model.encode(.Document, d.text)?
+            assert e.matrix().width() == 128
+            vectors.push(move e)
+        }
+        let docs_ns = std.sys.Clock.now() - docs_start
+        let batch: Vec<Ranking> = []
+        let timings = "load_ns=$load_ns docs_ns=$docs_ns\nquestion,query_ns,ranking_ns\n"
+        let questions = prompts()
+        for q in questions {
+            let query_start = std.sys.Clock.now()
+            let query = model.encode(.Query, q.text)?
+            let encoded = std.sys.Clock.now()
+            batch.push(rank_pools(docs, vectors, q.id, q.text, query)?)
+            let end = std.sys.Clock.now()
+            timings.push("${q.id},${encoded - query_start},${end - encoded}\n")
+        }
+        let report = raw_orders(batch, questions, docs)?
+        if !args.is_empty() { std.sys.Stdio.write_out(report)?; return }
+        report.push(timings)
+        std.sys.Stdio.write_out(report)?
+    }
+}
+
+priv fn check_spelling(model: embeddings.LateCpu, role: embeddings.Role, decomposed: str) -> embeddings.Embedding
+    needs { std.tasks.Tasks }
+    fails { embeddings.TokenError, embeddings.TensorError, embeddings.MatrixError,
+        embeddings.GateError, embeddings.EmbeddingError, embeddings.ProjectionError } {
+    assert try { let _ = model.encode(role, "bike[D] price")?; false }
+        catch { embeddings.TokenError.SpecialToken => true, _ => ? }
+    let a = model.encode(role, "café")?
+    let b = model.encode(role, decomposed)?
+    let space = "pplx-embed-v2-late-0.6b:7bba8e7cf2075dec747fa8557f41eb90e70361ed:affinity-bidir-nfc9-v2"
+    assert a.metadata().space_id == space && b.metadata().space_id == space
+    assert !a.metadata().truncated && !b.metadata().truncated
+    assert a.metadata().positions == b.metadata().positions
+    assert a.matrix().values() == b.matrix().values()
+    move a
+}

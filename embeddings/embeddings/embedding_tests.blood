@@ -1,0 +1,134 @@
+namespace embeddings
+
+priv fn toy(role: Role, move positions: Vec<u64>) -> Metadata {
+    Metadata { role, positions: move positions, truncated: false, model_revision: "toy-1", space_id: "axes-v1" }
+}
+
+priv fn axes(role: Role, move positions: Vec<u64>, values: Vec<f32>) -> Embedding fails { MatrixError, EmbeddingError } {
+    let matrix = Matrix.new(positions.len(), 2, values, 16)?
+    Embedding.new(move matrix, toy(role, move positions))?
+}
+
+test "axes-v1 preserves the query and three signed document fixtures" {
+    let query = axes(.Query, [1, 3], [1.0, 0.0, 0.0, 1.0])?
+    let both = axes(.Document, [2, 5], [1.0, 0.0, 0.0, 1.0])?
+    let x = axes(.Document, [2], [1.0, 0.0])?
+    let minus_x = axes(.Document, [2], [-1.0, 0.0])?
+    assert query.metadata().role is .Query
+    assert query.metadata().positions == [1, 3]
+    assert both.metadata().positions == [2, 5]
+    assert x.metadata().positions == [2]
+    assert minus_x.metadata().positions == [2]
+    let identity: Vec<f32> = [1.0, 0.0, 0.0, 1.0]
+    let positive: Vec<f32> = [1.0, 0.0]
+    let negative: Vec<f32> = [-1.0, 0.0]
+    assert query.matrix().values() == identity.view_of()
+    assert both.matrix().values() == identity.view_of()
+    assert x.matrix().values() == positive.view_of()
+    assert minus_x.matrix().values() == negative.view_of()
+    for e in [move query, move both, move x, move minus_x] {
+        assert e.metadata().space_id == "axes-v1"
+        assert e.metadata().model_revision == "toy-1"
+        assert !e.metadata().truncated
+        assert e.matrix().width() == 2
+        assert e.matrix().rows() == e.metadata().positions.len()
+        if e.metadata().positions[0] == 2 { assert e.metadata().role is .Document }
+    }
+}
+
+test "reject incomplete provenance and mismatched or unordered positions" {
+    let values: Vec<f32> = [1.0, -1.0]
+    let m = Matrix.new(2, 1, values, 8)?
+    let info = toy(.Document, [0, 2])
+    info.space_id = ""
+    assert (try Embedding.new(m.clone(), move info)) is .Err(.EmptySpace)
+    let other = toy(.Query, [0, 1])
+    other.model_revision = ""
+    assert (try Embedding.new(m.clone(), move other)) is .Err(.EmptyRevision)
+    assert (try Embedding.new(m.clone(), toy(.Query, [0]))) is .Err(.PositionCount)
+    assert (try Embedding.new(m.clone(), toy(.Query, [0, 1, 2]))) is .Err(.PositionCount)
+    assert (try Embedding.new(m.clone(), toy(.Query, [0, 0]))) is .Err(.PositionOrder)
+    assert (try Embedding.new(move m, toy(.Query, [3, 2]))) is .Err(.PositionOrder)
+}
+
+test "unit check is per row and preserves tolerated drift and truncation" {
+    let values: Vec<f32> = [1.000004, 0.999996]
+    let info = toy(.Query, [0, 4])
+    info.truncated = true
+    let e = Embedding.new(Matrix.new(2, 1, values, 8)?, move info)?
+    assert e.metadata().truncated
+    assert e.matrix().values()[0] == values[0] && e.matrix().values()[1] == values[1]
+    for bad in [std.f32.MAX, 0.0, 0.999994, 1.000006] {
+        let m = Matrix.from_vec(2, 1, [1.0, bad], 8)?
+        assert (try Embedding.new(move m, toy(.Query, [0, 1]))) is .Err(.NonUnitRow)
+    }
+}
+
+test "small squared terms survive widening before accumulation" {
+    // Each term would round away at 1 in f32. Together they add about 0.000012.
+    let values: Vec<f32> = Vec.filled(301, 0.0002)
+    values[0] = 1.0
+    let m = Matrix.from_vec(1, 301, move values, 1204)?
+    assert (try Embedding.new(move m, toy(.Document, [0]))) is .Err(.NonUnitRow)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn adopt(move values: Vec<f32>, move info: Metadata) -> Embedding fails { MatrixError, EmbeddingError } {
+    let m = Matrix.from_vec(2, 128, move values, 1024)?
+    Embedding.new(move m, move info)?
+}
+
+test "adopt two projected rows without allocating or copying a buffer" {
+    let values: Vec<f32> = Vec.with_capacity(512)
+    for _ in 0..256 { values.push(0.0) }
+    values[127] = 1.0
+    values[128] = -1.0
+    let e = adopt(move values, toy(.Document, [2, 5]))?
+    assert e.matrix().row(0)?[127] == 1.0
+    assert e.matrix().row(1)?[0] == -1.0
+    assert e.metadata().positions[1] == 5
+}
+
+test "widen before squaring at the upper unit tolerance" {
+    // In units of 2^-48 the excess is 82 * 2^25 + 82^2 + k^2.
+    // At k = 7954 and 7955 this straddles 2^48 / 100000.
+    // Squaring x in f32 loses 82^2 and incorrectly accepts both.
+    let scale: f32 = 16777216.0
+    let x: f32 = 1.0 + 82.0 / scale
+    let inside = Matrix.from_vec(1, 2, [x, 7954.0 / scale], 8)?
+    let outside = Matrix.from_vec(1, 2, [x, 7955.0 / scale], 8)?
+    let e = Embedding.new(move inside, toy(.Query, [0]))?
+    assert e.matrix().values()[0] == x
+    assert (try Embedding.new(move outside, toy(.Query, [0]))) is .Err(.NonUnitRow)
+}
+
+test "adjacent f32 components straddle both unit bounds" {
+    let scale: f32 = 16777216.0
+    for good in [1.0 + 82.0 / scale, 1.0 - 83.0 / scale] {
+        let m = Matrix.from_vec(1, 1, [good], 4)?
+        let e = Embedding.new(move m, toy(.Query, [0]))?
+        assert e.matrix().values()[0] == good
+    }
+    for bad in [1.0 + 84.0 / scale, 1.0 - 84.0 / scale] {
+        let m = Matrix.from_vec(1, 1, [bad], 4)?
+        assert (try Embedding.new(move m, toy(.Query, [0]))) is .Err(.NonUnitRow)
+    }
+    let low: f32 = 1.0 - 84.0 / scale
+    let inside = Matrix.from_vec(1, 2, [low, 1.0 / 8192.0], 8)?
+    let outside = Matrix.from_vec(1, 2, [low, 1.0 / 16384.0], 8)?
+    assert (try Embedding.new(move inside, toy(.Document, [0]))) is .Ok(_)
+    assert (try Embedding.new(move outside, toy(.Document, [0]))) is .Err(.NonUnitRow)
+}
+
+test "exact binary fractions add 34 or 42 units of two to the minus 22" {
+    let a: f32 = 1.0 / 512.0
+    let b: f32 = 1.0 / 1024.0
+    let c: f32 = 1.0 / 2048.0
+    // In units of c squared, a squared contributes 16 and b squared 4.
+    let denominator: u64 = 4194304
+    assert 34 * 100000 < denominator && 42 * 100000 > denominator
+    let inside = Matrix.from_vec(1, 5, [1.0, a, a, c, c], 20)?
+    let outside = Matrix.from_vec(1, 7, [1.0, a, a, b, b, c, c], 28)?
+    assert (try Embedding.new(move inside, toy(.Query, [0]))) is .Ok(_)
+    assert (try Embedding.new(move outside, toy(.Query, [0]))) is .Err(.NonUnitRow)
+}

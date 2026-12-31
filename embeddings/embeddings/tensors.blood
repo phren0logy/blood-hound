@@ -1,0 +1,148 @@
+namespace embeddings
+
+/// Exact, trusted inventory for a nonempty tensor file.
+pub struct TensorSpec {
+    pub name: str
+    pub dtype: str
+    pub shape: Vec<u64>
+}
+
+@derive(Copy)
+pub enum TensorError { Header, Inventory, Shape, Dtype, Layout, Missing }
+
+@derive(Copy)
+priv struct Span { priv start: u64, priv end: u64 }
+
+priv struct Entry {
+    priv start: u64
+    priv end: u64
+    priv shape: Vec<u64>
+    priv dtype: str
+}
+
+pub struct Tensors {
+    priv file: Vec<u8>
+    priv spans: Map<str, Entry>
+}
+
+pub fn Tensors.bytes(t: Tensors, name: str) -> [u8] fails { TensorError } {
+    let span = t.spans.get_view(name) ?? { fail .Missing }
+    t.file[span.start..span.end]
+}
+
+priv fn tensor_bytes(spec: TensorSpec) -> u64 fails { TensorError } {
+    let size: u64 = match spec.dtype {
+        "F32" => 4
+        "I64" => 8
+        "F16" | "BF16" => 2
+        _ => { fail .Dtype }
+    }
+    if spec.shape.is_empty() { fail .Shape }
+    for dim in spec.shape {
+        if dim == 0 { fail .Shape }
+        size = size.checked_mul(dim) ?? { fail .Shape }
+    }
+    size
+}
+
+priv fn validate_spec(spec: TensorSpec, mut field: std.json.Cursor) -> Span fails { TensorError, std.json.Bad } {
+    let seen: Set<str> = Set.new()
+    let span = Span { start: 0, end: 0 }
+    let size = tensor_bytes(spec)?
+    while field.next_field()? is .Some(f) {
+        let key = f.key_str()?
+        if seen.contains(key) { fail .Header }
+        match key {
+            "dtype" => {
+                if f.value.as_str()? != spec.dtype { fail .Dtype }
+            }
+            "shape" => {
+                let dims = f.value
+                for expected in spec.shape {
+                    let dim = dims.next_elem()? ?? { fail .Shape }
+                    if dim.as_u64()? != expected { fail .Shape }
+                }
+                if dims.next_elem()? is .Some(_) { fail .Shape }
+            }
+            "data_offsets" => {
+                let offsets = f.value
+                let first = offsets.next_elem()? ?? { fail .Layout }
+                let last = offsets.next_elem()? ?? { fail .Layout }
+                if offsets.next_elem()? is .Some(_) { fail .Layout }
+                span = Span { start: first.as_u64()?, end: last.as_u64()? }
+            }
+            _ => { fail .Header }
+        }
+        let _ = seen.insert(move key)
+    }
+    if seen.len() != 3 { fail .Header }
+    if span.end < span.start || span.end - span.start != size { fail .Layout }
+    span
+}
+
+priv fn validate_tensor_metadata(mut value: std.json.Cursor) fails { TensorError, std.json.Bad } {
+    let keys: Set<str> = Set.new()
+    while value.next_field()? is .Some(pair) {
+        if !keys.insert(pair.key_str()?) { fail .Header }
+        let _ = pair.value.as_str()?
+    }
+}
+
+priv fn parse_header(header: [u8], specs: [TensorSpec], base: u64, length: u64) -> Map<str, Entry> fails { TensorError, std.json.Bad } {
+    let pending: Map<str, u64> = Map.new()
+    if specs.len() == 0 { fail .Inventory }
+    for i in 0..specs.len() {
+        let name = specs[i].name
+        if name.is_empty() || name == "__metadata__" || pending.contains(name) { fail .Inventory }
+        pending.insert(name.clone(), i)
+    }
+    let stream = std.json.Cursor.new(header)
+    let root = stream.next_doc()? ?? { fail .Header }
+    for byte in header[stream.offset()..header.len()] {
+        if byte != 32 { fail .Header }
+    }
+    let spans: Map<str, Entry> = Map.new()
+    let ordered: Vec<Span> = []
+    let metadata = false
+    while root.next_field()? is .Some(f) {
+        let name = f.key_str()?
+        let value = f.value
+        if name == "__metadata__" {
+            if metadata { fail .Header }
+            metadata = true
+            validate_tensor_metadata(mut value)?
+            continue
+        }
+        let index = pending.remove(name) ?? { fail .Inventory }
+        let span = validate_spec(specs[index], mut value)?
+        if span.end > length - base { fail .Layout }
+        ordered.push(span)
+        spans.insert(move name, Entry {
+            start: base + span.start, end: base + span.end,
+            shape: specs[index].shape.clone(), dtype: specs[index].dtype.clone()
+        })
+    }
+    if pending.len() != 0 { fail .Missing }
+    ordered.sort_by { a, b => a.start.cmp(b.start) }
+    let next: u64 = 0
+    for span in ordered {
+        if span.start != next { fail .Layout }
+        next = span.end
+    }
+    if next != length - base { fail .Layout }
+    move spans
+}
+
+/// Validate the complete SafeTensors envelope before exposing borrowed payloads.
+pub fn Tensors.open(move file: Vec<u8>, specs: [TensorSpec], max_header: u64) -> Tensors fails { TensorError } {
+    if file.len() < 9 { fail .Header }
+    let n = std.bytes.load_u64_le(file, 0)
+    if n == 0 || n > max_header || n > file.len() - 8 || file[8] != '{' { fail .Header }
+    let header = file[8..8 + n]
+    if !std.bytes.is_valid_utf8(header) { fail .Header }
+    let spans = parse_header(header, specs, 8 + n, file.len()) catch {
+        std.json.Bad { .. } => { fail .Header }
+        _ => ?
+    }
+    Tensors { file: move file, spans: move spans }
+}

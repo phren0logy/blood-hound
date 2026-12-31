@@ -1,0 +1,26 @@
+namespace embeddings_workflow
+
+// Run only in a disposable checkout. Restore each source before reporting.
+priv fn probe(file: str, name: str, original: str, change: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let path = "embeddings/$file.blood"
+    let source = std.sys.Fs.read_text(path)?
+    assert source.split(original).len() == 2
+    std.sys.write_text(path, source.replace(original,change))?
+    let cmd = std.sys.command("blood")
+    cmd.args = ["test","embeddings","--engine","vm"]
+    let result = std.sys.Process.run_status(cmd)?
+    std.sys.write_text(path, source)?
+    std.sys.Stdio.eprintln("$name ${result.stdout}${result.stderr}")
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    probe("layer","clamp","i.to_f64() * frequency","frequency")?
+    probe("layer","square","i.to_f64() * frequency","i.to_f64() * i.to_f64() * frequency")?
+    probe("layer","frequencies","-j.to_f64() / half.to_f64()","-((j / 16) * 16).to_f64() / half.to_f64()")?
+    probe("layer","order","normalize_heads(mut q, layer.query_norm)?\n    rotate_text(mut q, width, layer.rotary_width)?","rotate_text(mut q, width, layer.rotary_width)?\n    normalize_heads(mut q, layer.query_norm)?")?
+    probe("layer","key norm","normalize_heads(mut q, layer.query_norm)","normalize_heads(mut q, layer.key_norm)")?
+    probe("attention","local","let score = dot_product(query, key[key_start..key_start + width]) * scale","let score = if i > j + 1 || j > i + 1 { std.f64.NEG_INFINITY } else { dot_product(query, key[key_start..key_start + width]) * scale }")?
+    probe("layer","gate","let gate = dense(norm, layer.gate, limit)?","let gate = dense(norm, layer.up, limit)?")?
+    probe("layer","transpose","residual(input, dense(mixed, layer.output, limit)?)?","let w = layer.output.clone()\n    if w.rows() == w.width() {\n        for i in 0..w.rows() {\n            for j in 0..w.width() { w.values[i*w.width()+j] = layer.output.values[j*w.width()+i] }\n        }\n    }\n    residual(input, dense(mixed, w, limit)?)?")?
+    probe("attention","key routing","let key_start = (head / group) * width","let key_start = (head % kv_heads) * width")?
+}

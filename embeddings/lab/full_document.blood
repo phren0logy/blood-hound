@@ -1,0 +1,43 @@
+namespace embeddings
+
+// Opt-in Linux timing entry. Use in place of lab/profile.blood, one process.
+pub fn main() fails { std.sys.IoError, AssetError, TokenError, TensorError, MatrixError, GateError, EmbeddingError, ProjectionError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let home = std.sys.Env.var("HOME") ?? ""
+        let root = "$home/.cache/blood-affinity/7bba8e7cf2075dec747fa8557f41eb90e70361ed"
+        let begin = std.sys.Clock.now()
+        let tokenizer = std.sys.Fs.read("$root/tokenizer.json")?
+        let projection = std.sys.Fs.read("$root/1_Dense/model.safetensors")?
+        let base = std.sys.Fs.read("$root/model.safetensors")?
+        let read = std.sys.Clock.now()
+        let model = LateCpu.load(move base,move projection,tokenizer)?
+        let ready = std.sys.Clock.now()
+        std.sys.Stdio.eprintln("read_ns=${read-begin} load_ns=${ready-read}")
+        // The pinned split rule emits each digit separately. One slot is [D].
+        let passage = ""
+        for _ in 0..455 { passage.push("314159265") }
+        let start = std.sys.Clock.now()
+        let result = model.encode(.Document,passage)?
+        let end = std.sys.Clock.now()
+        let elapsed = end - start
+        let peak = std.perf.peak_rss_bytes() ?? 0
+        std.sys.Stdio.eprintln("encode_ns=$elapsed read_to_result_ns=${end-begin} peak_process_bytes=$peak")
+        let info = result.metadata()
+        assert info.role is .Document && !info.truncated && info.positions.len() == 4096
+        let matrix = result.matrix()
+        assert matrix.rows() == 4096 && matrix.width() == 128
+        let worst: f64 = 0.0
+        for i in 0..4096 {
+            assert info.positions[i] == i
+            let total: f64 = 0.0
+            for x in matrix.row(i)? {
+                assert x.is_finite()
+                total += x.to_f64() * x.to_f64()
+            }
+            let error = (total - 1.0).abs()
+            assert error <= 0.00001
+            if error > worst { worst = error }
+        }
+        std.sys.Stdio.eprintln("valid_rows=4096 max_squared_norm_error=$worst")
+    }
+}

@@ -1,0 +1,131 @@
+namespace picker
+
+// What the person asked for about a tag file. `settle` carries it out.
+enum Errand { None, Tags(str), Offer(str), List, Open(str), Approve }
+
+// Another program can open the picker for one job: carry a tag of this draft,
+// or review this file, which must match a released digest unless that is empty.
+// The window then closes with an answer.
+enum Job { Carry(str), Receive(str, str) }
+
+// Start the job, or start it again after a refusal.
+priv fn begin(mut p: State) {
+    clear_results(mut p)
+    p.errand = match p.job {
+        .None => return,
+        .Some(.Carry(draft)) => .Tags(draft.clone()),
+        .Some(.Receive(path, _)) => .Open(path.clone()),
+    }
+    p.pending = true
+}
+
+// Open on the job itself. False when its draft is not in this catalogue.
+fn start_job(mut p: State, mut browser: Option<tags.Browser>) -> bool needs { std.sys.Fs } {
+    let .Some(job) = p.job else { return true }
+    if job is .Carry(draft) && !(browser is .Some(b) && tags.has_draft(b, draft)) { return false }
+    p.active = true
+    begin(mut p)
+    settle(mut p, mut browser)
+}
+
+// Whether Escape returns to a choice of tags rather than closing.
+priv fn goes_back(p: State) -> bool { p.preview.is_some() && p.results is .Some(r) && r.rows.len() > 1 }
+
+// A job has no search field, so only its own keys do anything.
+priv fn job_input(mut p: State, move msg: Act) -> Effect {
+    match move msg {
+        .Dismiss => {
+            if goes_back(p) { close_preview(mut p) }
+            else { p.closed = true; return .Quit }
+        },
+        .Accept | .Carry | .Focus => {
+            if p.preview.is_some() { return .None }
+            if carriable(p) is .Some(tag) { p.errand = .Offer(tag); p.pending = true } else { begin(mut p) }
+        },
+        .Approve => approve_shown(mut p),
+        other => { if p.preview.is_none() { navigate(mut p, other) } },
+    }
+    .None
+}
+
+// Approve only the review the last painted frame showed.
+priv fn approve_shown(mut p: State) {
+    if p.file is .Some(f) && p.shown == f.code { p.errand = .Approve; p.pending = true }
+}
+
+// The highlighted tag, if it can be carried to another device now.
+fn carriable(p: State) -> Option<str> {
+    if p.folder.is_empty() || p.running || p.preview.is_some() || !p.query.trim().is_empty() { return .None }
+    let .Some(r) = p.results else { return .None }
+    if p.cursor < r.rows.len() && r.rows[p.cursor].title.starts_with("#") { .Some(r.rows[p.cursor].title[1..].clone()) } else { .None }
+}
+
+// Whether to offer the list of tag files.
+fn receivable(p: State) -> bool { p.job.is_none() && !p.folder.is_empty() && !p.running && p.preview.is_none() && !p.listing }
+
+// What approving does, for the button beside its key.
+fn approval(f: tags.TagFile) -> str { if f.incoming { "Accept these tags" } else { "Write this file" } }
+
+fn file_text(f: tags.TagFile) -> str {
+    let path = tags.tag_label(f.path)
+    if f.incoming {
+        "Nothing is saved yet. Accepting this file would do this:\n\n${f.review}\n\nThe file is not signed, so accept only one you expect from your own device:\n$path\n\nIt cannot open your files, drafts or notes."
+    } else {
+        "Nothing is written yet. The file would hold:\n\n${f.review}\n\nIt would be a new file that only you can read:\n$path\n\nNo files, drafts, notes, other tags or list of what you tagged go in it. You move it to your other device yourself."
+    }
+}
+
+// A job has no search to go back to.
+priv fn tell(mut p: State, b: tags.Browser, move said: tags.Results) {
+    if p.job.is_some() && said.refused && b.readable { said.help = "Review it again to continue." }
+    p.results = .Some(move said)
+}
+
+// False when nothing was asked about a tag file.
+priv fn run_errand(mut p: State, mut b: tags.Browser) -> bool needs { std.sys.Fs } {
+    let reviewed: Result<tags.TagFile, tags.Results> = match std.mem.replace(mut p.errand, .None) {
+        .None => return false,
+        .List => {
+            p.results = .Some(tags.tag_files(p.folder))
+            p.listing = true
+            p.selection = .Selected
+            return true
+        },
+        .Tags(draft) => {
+            let found = tags.draft_tags(mut b, draft)
+            let only: Option<str> = if found.rows.len() == 1 { .Some(found.rows[0].title[1..].clone()) } else { .None }
+            p.results = .Some(move found)
+            p.selection = .Selected
+            let .Some(tag) = only else { return true }
+            tags.outgoing(mut b, p.folder, tag)
+        },
+        .Offer(tag) => tags.outgoing(mut b, p.folder, tag),
+        .Open(path) => {
+            if p.job.is_some() {
+                p.results = .Some(tags.Results { status: "", rows: [tags.Row { title: std.path.file_name(path) ?? path.clone() }] })
+                p.listing = true
+            }
+            tags.incoming(mut b, path, if p.job is .Some(.Receive(_, released)) { released.clone() } else { "" })
+        },
+        .Approve => {
+            let .Some(f) = std.mem.take(mut p.file) else { return true }
+            let (outcome, said) = tags.approve(mut b, f)
+            if p.job.is_some() && outcome != .Refused {
+                p.reply = if outcome == .Unknown { "unknown" } else if f.incoming { "ok" } else { f.path.clone() }
+                p.closed = outcome == .Done
+            }
+            .Err(said)
+        },
+    }
+    match reviewed {
+        .Ok(f) => { p.preview = .Some(file_text(f)); p.file = .Some(move f) },
+        .Err(said) => {
+            let listing = p.listing
+            clear_results(mut p)
+            p.notes = tags.has_notes(b)
+            tell(mut p, b, move said)
+            p.listing = listing
+        },
+    }
+    true
+}

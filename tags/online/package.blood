@@ -1,0 +1,12 @@
+Package {
+    name: "online"
+    version: "0.1.0"
+    entry: "online.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "tags", caps: [.Env, .Fs, .Random, .Stdio] }
+        Dep { name: "ranking", caps: [] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

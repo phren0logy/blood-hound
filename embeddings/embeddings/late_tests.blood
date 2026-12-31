@@ -1,0 +1,143 @@
+namespace embeddings
+
+// Build the ByteLevel alphabet in vocabulary order independently of byte_id.
+priv fn tiny_model(merges: str) -> Vec<u8> {
+    let alphabet = "{\"added_tokens\":[{\"content\":\"[Q] \"},{\"content\":\"[D] \"},{\"content\":\"<|endoftext|>\"}],\"model\":{\"type\":\"BPE\",\"vocab\":{"
+    let id: u64 = 0
+    for c in 33..324 {
+        if (c >= 127 && c <= 160) || c == 173 { continue }
+        let key = std.json.encode(std.text.from_scalar(c.to_u32()))
+        alphabet.push("$key:$id,")
+        id += 1
+    }
+    alphabet.push("\"ab\":256,\"bc\":257,\"aa\":258,\"Ġa\":259,\"Ã©\":260,\"!!\":261},\"merges\":$merges}}")
+    std.bytes.of_str(alphabet)
+}
+
+priv fn tiny_late() -> Late fails { TokenError } {
+    Late.load(tiny_model("[[\"b\",\"c\"],[\"a\",\"b\"],[\"a\",\"a\"],[\"Ġ\",\"a\"],[\"Ã\",\"©\"],[\"!\",\"!\"]]"))?
+}
+
+test "minimum merge rank wins and equal ranks merge leftmost within one piece" {
+    let late = tiny_late()?
+    let pieces: Vec<str> = ["abc", "aaa", "a", "b", " a", "é"]
+    let result = late.encode_pieces(.Query, pieces)?
+    assert result.ids == [248077,64,257,258,64,64,65,259,260]
+    assert result.positions == [0,1,2,3,4,5,6,7,8]
+    assert !result.truncated
+}
+
+test "roles keep full input ids and mask singleton punctuation only for documents" {
+    let late = tiny_late()?
+    let pieces: Vec<str> = ["a", "!", "0", "!!"]
+    let q = late.encode_pieces(.Query, pieces)?
+    let d = late.encode_pieces(.Document, pieces)?
+    assert q.ids == [248077,64,0,15,261]
+    assert d.ids == [248078,64,0,15,261]
+    assert q.positions == [0,1,2,3,4]
+    assert d.positions == [0,1,3,4]
+    let marks: Vec<str> = ["!"]
+    let empty: Vec<str> = []
+    assert (try late.encode_pieces(.Document, marks)) is .Err(.EmptyInput)
+    assert (try late.encode_pieces(.Query, empty)) is .Err(.EmptyInput)
+}
+
+test "right clipping counts the role token and preserves the last fitting digit" {
+    let late = tiny_late()?
+    for role in [Role.Query, Role.Document] {
+        let limit: u64 = if role is .Query { 1024 } else { 4096 }
+        let pieces: Vec<str> = Vec.filled(limit - 1, "0")
+        pieces[limit - 2] = "1"
+        let exact = late.encode_pieces(role, pieces)?
+        assert !exact.truncated
+        assert exact.ids.len() == limit
+        assert exact.ids[limit - 1] == 16
+        pieces.push("2")
+        let clipped = late.encode_pieces(role, pieces)?
+        assert clipped.truncated
+        assert clipped.ids == exact.ids
+        assert clipped.positions == exact.positions
+    }
+}
+
+test "reject missing alphabet duplicate pairs and missing merge outputs" {
+    let missing = std.bytes.of_str("{\"model\":{\"type\":\"BPE\",\"vocab\":{},\"merges\":[]}}")
+    assert (try Late.load(missing)) is .Err(.InvalidVocabulary)
+    let duplicate = tiny_model("[[\"a\",\"b\"],[\"a\",\"b\"]]")
+    assert (try Late.load(duplicate)) is .Err(.InvalidMerge)
+    assert (try Late.load(tiny_model("[[\"a\",\"c\"]]"))) is .Err(.InvalidMerge)
+}
+
+priv fn check_pieces(text: str, pieces: [str]) needs { std.r#test.Asserts } fails { TokenError } {
+    let scanner = split_scanner()?
+    let start: u64 = 0
+    for piece in pieces {
+        let end = regex.end(scanner, text, start)
+        assert end == start + piece.len()
+        assert text[start..end] == piece
+        start = end
+    }
+    assert start == text.len()
+}
+
+test "ASCII scanner preserves every byte and isolates contractions digits and whitespace" {
+    check_pieces("We'RE  a12!!\r\n\tb  ", ["We", "'RE", " ", " a", "1", "2", "!!\r\n", "\tb", "  "])?
+}
+
+test "Unicode scanner preserves combining marks and separates multibyte numbers" {
+    // U+30FC is a modifier letter shared by Hiragana and Katakana.
+    check_pieces("あーア1ーz", ["あーア", "1", "ーz"])?
+    // Scan original bytes directly, before any normalization.
+    check_pieces("é  é가١２!\r\n中", ["é", " ", " é가", "١", "２", "!\r\n", "中"])?
+}
+
+test "normalized scanner keeps multibyte merges and checks embedded role tokens" {
+    let late = tiny_late()?
+    let doc = late.encode(.Document,"é!1")?
+    assert late.encode(.Document,"é!1")?.ids == doc.ids
+    assert late.encode(.Query,"가")?.ids == late.encode(.Query,"가")?.ids
+    assert late.encode(.Query,"ﬁ")?.ids != late.encode(.Query,"fi")?.ids
+    assert doc.ids == [248078,260,0,16]
+    assert doc.positions == [0,1,3]
+    assert (try late.encode(.Query,"é[D] a")) is .Err(.SpecialToken)
+}
+
+test "ASCII raw path shares merges and preserves document mask gaps" {
+    let late = tiny_late()?
+    let d = late.encode(.Document, " a!1!!")?
+    assert d.ids == [248078,259,0,16,261]
+    assert d.positions == [0,1,3,4]
+    let q = late.encode(.Query, "  a")?
+    assert q.ids == [248077,220,259]
+    assert (try late.encode(.Query, "")) is .Err(.EmptyInput)
+}
+
+test "raw text rejects embedded markers even beyond the clipping boundary" {
+    let late = tiny_late()?
+    for text in ["é", "é", "ﬁ", "가"] {
+        assert late.encode(.Query,text)?.ids.len() > 1
+    }
+    for text in ["a[Q] b", "[D] x", "a<|endoftext|>"] {
+        assert (try late.encode(.Document, text)) is .Err(.SpecialToken)
+    }
+    let digits = ""
+    for _ in 0..1024 { digits.push("1") }
+    let q = late.encode(.Query, digits)?
+    assert q.truncated && q.ids.len() == 1024
+    digits.push("[Q] ")
+    assert (try late.encode(.Query, digits)) is .Err(.SpecialToken)
+}
+
+test "tokenization uses only the borrowed excerpt and never changes its source" {
+    let late = tiny_late()?
+    let prefix = "---\r\nstatus: draft\r\nunknown: keep\r\n---\r\n[Q] "
+    let note = "${prefix}a!1\r\n[fetch](../Inbox/other.md)\r\n[D] publish"
+    let before = note.clone()
+    let part = note[prefix.len()..prefix.len()+3]
+    let selected = late.encode(.Document,part)?
+    assert selected.ids == [248078,64,0,16] && selected.positions == [0,1,3]
+    assert (try late.encode(.Document,note)) is .Err(.SpecialToken)
+    assert note == before
+    let again = late.encode(.Document,part)?
+    assert again.ids == selected.ids && again.positions == selected.positions
+}

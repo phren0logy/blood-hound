@@ -1,0 +1,220 @@
+namespace tags_workflow
+
+// A virtual mouse on the private compositor, driving the picker process. The
+// display is 1280 by 720. The window has no frame and its corner is at 100, 100.
+
+priv struct Hand {
+    seat: Seat
+    fd: std.os.Fd
+}
+
+// One Wayland request: the object, the size and operation, then the arguments.
+priv fn request(object: u32, op: u32, args: [u32]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(object)
+    out.push_u32_le((8 + args.len().to_u32() * 4) << 16 | op)
+    for arg in args { out.push_u32_le(arg) }
+    out
+}
+
+// Objects: 1 display, 2 registry, 3 first reply marker, 4 pointer manager,
+// 5 pointer. The registry names each global in an event 0 with its number,
+// then a text length, the text padded to four bytes, and a version.
+priv fn plug_in(fd: std.os.Fd) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.send(fd, request(1, 1, [2]).view_of())?
+    std.sys.Net.send(fd, request(1, 0, [3]).view_of())?
+    let wanted = "zwlr_virtual_pointer_manager_v1"
+    let got = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let manager: Option<u32> = .None
+    while true {
+        while got.len() < at + 8 { if std.sys.Net.recv_upto(fd, mut got, 4096)? == 0 { return false } }
+        let object = std.bytes.load_u32_le(got.view_of(), at)
+        let head = std.bytes.load_u32_le(got.view_of(), at + 4)
+        let size = (head >> 16).to_u64()
+        if size < 8 || object == 1 && head & 65535 == 0 { return false }
+        while got.len() < at + size { if std.sys.Net.recv_upto(fd, mut got, 4096)? == 0 { return false } }
+        if object == 3 { break }
+        if object == 2 && head & 65535 == 0 && size >= 20 + wanted.len() {
+            let name = got.view_of()[at+16..at+16+wanted.len()]
+            if name == std.bytes.of_str(wanted) { manager = .Some(std.bytes.load_u32_le(got.view_of(), at + 8)) }
+        }
+        at += size
+    }
+    let .Some(number) = manager else { return false }
+    // Bind sends the interface name, 31 bytes and a zero, as eight words.
+    let args: Vec<u32> = [number, wanted.len().to_u32() + 1]
+    let text = "$wanted\0"
+    for i in 0..8 { args.push(std.bytes.load_u32_le(std.bytes.of_str(text), i * 4)) }
+    args.push(1)
+    args.push(4)
+    std.sys.Net.send(fd, request(2, 0, args).view_of())?
+    std.sys.Net.send(fd, request(4, 0, [0, 5]).view_of())?
+    true
+}
+
+priv fn Hand.close_quiet(move h: Hand) needs { std.sys.Fs } {
+    let Hand { fd, .. } = h
+    std.sys.Fs.close_quiet(move fd)
+}
+
+priv fn Hand.keys(h: Hand, move args: Vec<str>) needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.sys.Nonzero } {
+    let _ = std.sys.Process.run(isolated("/usr/bin/wtype", h.seat.dir, h.seat.display, move args))?
+    std.sys.Clock.sleep(std.time.millis(80))
+}
+
+priv fn Hand.to(h: Hand, at: (u32, u32)) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Net.send(h.fd, request(5, 1, [0, at.0 + 100, at.1 + 100, 1280, 720]).view_of())?
+    std.sys.Net.send(h.fd, request(5, 4, []).view_of())?
+    std.sys.Clock.sleep(std.time.millis(50))
+}
+
+priv fn Hand.button(h: Hand, down: bool) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Net.send(h.fd, request(5, 2, [0, 272, if down { 1 } else { 0 }]).view_of())?
+    std.sys.Net.send(h.fd, request(5, 4, []).view_of())?
+    std.sys.Clock.sleep(std.time.millis(80))
+}
+
+priv fn Hand.press(h: Hand, at: (u32, u32)) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    h.to(at)?
+    h.button(true)?
+}
+
+priv fn Hand.release(h: Hand) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } { h.button(false)? }
+
+priv fn Hand.click(h: Hand, at: (u32, u32)) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    h.press(at)?
+    h.release()?
+}
+
+priv const START: (u32, u32) = (80, 256)
+priv const ATTACH: (u32, u32) = (458, 355)
+priv const CLOSE: (u32, u32) = (516, 22)
+priv const LOOK: (u32, u32) = (505, 402)
+priv const EMPTY: (u32, u32) = (300, 225)
+
+@derive(Copy, Eq, std.Show)
+priv enum Case { Pick, Type, Unarmed, KeyHeld, ArrowHeld, Away, RowToRow, Stale, Relayout, Margin, Close }
+
+// Which tag the case must attach, if any, and what the picker must answer.
+priv fn wanted(act: Case) -> (str, str) {
+    match act {
+        .Pick | .Relayout => ("ok", "kitchen/b"),
+        .Type => ("ok", "kitchen/a"),
+        .Stale => ("stale", ""),
+        .Unarmed | .KeyHeld | .ArrowHeld | .Away | .RowToRow | .Margin | .Close => ("cancelled", ""),
+    }
+}
+
+priv fn pointer_case(hand: Hand, binary: str, look: str, act: Case) -> bool
+    needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.sys.Nonzero, std.Malformed } {
+    let seat = hand.seat
+    let dir = std.path.join(seat.dir, "$look-$act")
+    std.sys.Fs.make_dir_all(dir)?
+    if status("--init", dir)? != .Code(0) { return false }
+    let id = first_id(api(dir, r#"{"version":1,"op":"register","revision":0,"app":"marrow","account":"isolated","key":"pointer"}"#)?) ?? { return false }
+    if !session("create 1 file fs - seed\ncreate-tag 2 1 amber\ncreate-tag 4 1 kitchen/a\ncreate-tag 6 1 kitchen/b\nquit\n", dir)?.ends_with("rev 8\n") { return false }
+    let saved = "{\"choose\":\"$look\",\"browse\":\"Sonar\",\"read\":\"Press\"}"
+    std.sys.write_text("$dir/layouts.json", saved)?
+    let app = std.sys.spawn_io(isolated(binary, seat.dir, seat.display, [dir.clone(), id.clone()]), std.sys.SpawnOptions.piped())?
+    defer std.sys.IoChild.abort(move app)
+    app.close_stdin()
+    if !mapped(seat.dir, seat.display, seat.ipc, false)? { return false }
+    std.sys.Clock.sleep(std.time.millis(150))
+    // Press has a meter above the entry field.
+    let top: u32 = if look == "Press" { 128 } else { 108 }
+    let (first, second) = ((200u32, top), (200u32, top + 25))
+    hand.click(START)?
+    hand.keys(["kitchen"])?
+    if act != .Unarmed { hand.click(second)? }
+    let confirm: Vec<str> = ["-M", "ctrl", "-k", "Return", "-m", "ctrl"]
+    match act {
+        .Pick | .Unarmed => hand.click(ATTACH)?,
+        // Only a field that still has the keyboard turns this into kitchen/a.
+        .Type => { hand.keys(["/a", "-k", "Down", "-M", "ctrl", "-k", "Return", "-m", "ctrl"])? },
+        .KeyHeld | .ArrowHeld => {
+            hand.press(ATTACH)?
+            hand.keys(if act == .KeyHeld { ["/"] } else { ["-k", "Up"] })?
+            hand.release()?
+        },
+        .Away => { hand.press(ATTACH)?; hand.to(EMPTY)?; hand.release()?; hand.keys(move confirm)? },
+        // Released over another row, the press must not choose either.
+        .RowToRow => { hand.press(first)?; hand.to(second)?; hand.release()?; hand.keys(move confirm)? },
+        .Stale => {
+            if !session("rename 8 amber orange\nquit\n", dir)?.ends_with("rev 9\n") { return false }
+            hand.click(ATTACH)?
+        },
+        .Relayout => { hand.click(LOOK)?; hand.keys(move confirm)? },
+        .Margin => { hand.click(EMPTY)?; hand.keys(move confirm)? },
+        .Close => hand.click(CLOSE)?,
+    }
+    let (reply, name) = wanted(act)
+    if reply == "cancelled" && act != .Close {
+        if app.wait_within(200000000)?.is_some() { std.sys.Stdio.eprintln("$look $act closed the picker"); return false }
+        hand.keys(["-k", "Escape"])?
+    }
+    let got = checked_reply(mut app)?
+    let read = api(dir, "{\"version\":1,\"op\":\"get\",\"id\":\"$id\"}")?
+    let tag = id.replace(":1", if name == "kitchen/a" { ":5" } else { ":7" })
+    let tags = if name.is_empty() { "[]" } else { "[{\"id\":\"$tag\",\"name\":\"$name\"}]" }
+    let looks = std.sys.Fs.read_text("$dir/layouts.json")?
+    if got != reply || !read.contains("\"tags\":$tags}") || (looks == saved) == (act == .Relayout) {
+        std.sys.Stdio.eprintln("$look $act: got $got, $read, $looks")
+        return false
+    }
+    true
+}
+
+// A passage opens only when typed words reach the field after a click. Then
+// the footer changes the passage layout instead of the results layout.
+priv fn pointer_browse(hand: Hand, binary: str, look: str) -> bool
+    needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.sys.Nonzero, std.Malformed } {
+    let seat = hand.seat
+    let dir = std.path.join(seat.dir, "browse-$look")
+    std.sys.Fs.make_dir_all(dir)?
+    if status("--init", dir)? != .Code(0) { return false }
+    if !session("create 0 file fs - seed\ncreate-tag 1 0 kitchen\nquit\n", dir)?.ends_with("rev 3\n") { return false }
+    std.sys.write_text("$dir/sink.md", "# Contract\nmove sink\n")?
+    std.sys.write_text("$dir/layouts.json", "{\"choose\":\"Relay\",\"browse\":\"$look\",\"read\":\"$look\"}")?
+    let before = std.sys.Fs.read_text("$dir/catalogue.fibril")?
+    let app = std.sys.spawn_io(isolated(binary, seat.dir, seat.display, [dir.clone(), "--notes", dir.clone(), "0", "sink.md"]), std.sys.SpawnOptions.piped())?
+    defer std.sys.IoChild.abort(move app)
+    app.close_stdin()
+    if !mapped(seat.dir, seat.display, seat.ipc, false)? { return false }
+    std.sys.Clock.sleep(std.time.millis(150))
+    hand.click((80, 306))?
+    hand.keys(["#kitchen", "-k", "Return"])?
+    hand.click(match look { "Relay" => (150, 105), "Sonar" => (400, 184), _ => (300, 188) })?
+    hand.keys([" sink", "-k", "Return"])?
+    hand.click(match look { "Relay" => (352, 200), "Sonar" => (280, 425), _ => (147, 443) })?
+    hand.click((735, 502))?
+    let next = match look { "Relay" => "Sonar", "Sonar" => "Press", _ => "Relay" }
+    let looks = std.sys.Fs.read_text("$dir/layouts.json")?
+    if looks != "{\"choose\":\"Relay\",\"browse\":\"$look\",\"read\":\"$next\"}" { std.sys.Stdio.eprintln("browse $look saved $looks"); return false }
+    for _ in 0..3 { if app.try_wait()?.is_none() { hand.keys(["-k", "Escape"])? } }
+    if app.wait_within(3000000000)? != .Some(.Code(0)) { return false }
+    std.sys.Fs.read_text("$dir/catalogue.fibril")? == before
+}
+
+priv fn pointer_trial(move host: Seat, binary: str, only: str) -> bool
+    needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError } {
+    let hand = Hand { seat: move host, fd: std.sys.Unix.connect("${host.dir}/${host.display}")? }
+    defer Hand.close_quiet(move hand)
+    if !plug_in(hand.fd)? { return false }
+    let good = true
+    for look in ["Relay", "Sonar", "Press"] {
+        if !only.is_empty() && look != only { continue }
+        for act in [Case.Pick, .Type, .Unarmed, .KeyHeld, .ArrowHeld, .Away, .RowToRow, .Stale, .Relayout, .Margin, .Close] {
+            let ok = pointer_case(hand, binary, look, act) ?? false
+            good = good && ok
+            std.sys.Stdio.eprintln("${if ok { "ok" } else { "FAILED" }}: pointer $look $act")
+        }
+        let ok = pointer_browse(hand, binary, look) ?? false
+        good = good && ok
+        std.sys.Stdio.eprintln("${if ok { "ok" } else { "FAILED" }}: pointer browse $look")
+    }
+    good
+}

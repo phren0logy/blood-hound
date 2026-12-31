@@ -1,0 +1,75 @@
+namespace mobile
+
+priv fn layout(code: u8) -> picker.Layout { match code { 1 => .Sonar, 2 => .Press, _ => .Relay } }
+priv fn code(l: picker.Layout) -> u8 { match l { .Relay => 0, .Sonar => 1, .Press => 2 } }
+
+// `layouts` is what blood_ios_snapshot returned: three bytes for choosing,
+// browsing and reading. Anything else means the defaults.
+priv fn remembered(layouts: [u8]) -> picker.Layouts {
+    if layouts.len() != 3 { return picker.Layouts {} }
+    for b in layouts { if b > 2 { return picker.Layouts {} } }
+    picker.Layouts { choose: layout(layouts[0]), browse: layout(layouts[1]), read: layout(layouts[2]) }
+}
+
+priv fn keep(move t: Option<Touch>) -> u64 {
+    let touch = move t ?? { return 0 }
+    let .Ok(handle) = std.hot.try_box_new(move touch) else { return 0 }
+    handle
+}
+
+// `args` is a JSON array of strings from the host, never from a note, a link or
+// a restored screen. Zero means refused.
+@export("fibril_open")
+pub fn open_touch(args: [u8], layouts: [u8]) -> u64 {
+    if args.len() > 65536 { return 0 }
+    let list = std.json.decode<Vec<str>>(std.text.from_utf8_slice(args) ?? { return 0 }) ?? { return 0 }
+    for a in list { if a.contains("\0") { return 0 } }
+    provide { std.sys.Host } { keep(Touch.open(list.view_of(), remembered(layouts))) }
+}
+
+// 0 unknown handle, 1 open, 2 attached, 3 cancelled, 4 closed.
+@export("fibril_result")
+pub fn touch_result(handle: u64) -> u8 {
+    let t = std.hot.try_box_take<Touch>(handle) ?? { return 0 }
+    let state = match t.result() { "" => 1u8, "attached" => 2, "cancelled" => 3, _ => 4 }
+    if std.hot.try_box_put(handle, move t).is_some() { return 0 }
+    state
+}
+
+// Blood's stock controller opens this. The host names a disposable catalogue in
+// the app's own container, with every link in its path resolved.
+@export("blood_ios_open")
+pub fn ios_open(snapshot: [u8]) -> u64 {
+    provide { std.sys.Host } {
+        let dir = std.sys.Env.var("FIBRIL_TRIAL_DIR") ?? { return 0 }
+        if !dir.ends_with("/Library/Application Support/FibrilLab") { return 0 }
+        keep(Touch.open([dir], remembered(snapshot)))
+    }
+}
+
+// The upper bits of the reply carry the search field's size limit in bytes.
+@export("blood_ios_event")
+pub fn ios_event(handle: u64, kind: u32, mods: u32, a: i32, b: i32, t_ns: u64, reduced: bool, text: [u8]) -> u32 {
+    let t = std.hot.try_box_take<Touch>(handle) ?? { return 0 }
+    let before = t.layouts()
+    t.surface.window.prefer(if reduced { .Reduced } else { .Full })
+    provide { std.sys.Host, ui.WindowHost } {
+        t.event(ui.engine.HostEvent { kind, mods, a, b, t_ns }, text)
+        t.frame(handle)
+    }
+    let requests = t.surface.requests(if typing(t) { 4096u32 } else { 0u32 }, before != t.layouts())
+    if std.hot.try_box_put(handle, move t).is_some() { return 0 }
+    requests
+}
+
+@export("blood_ios_snapshot")
+pub fn ios_snapshot(handle: u64, mut out: [u8]) -> u64 {
+    let t = std.hot.try_box_take<Touch>(handle) ?? { return 0 }
+    let l = t.layouts()
+    if out.len() >= 3 { out[0] = code(l.choose); out[1] = code(l.browse); out[2] = code(l.read) }
+    if std.hot.try_box_put(handle, move t).is_some() { return 0 }
+    3
+}
+
+@export("blood_ios_close")
+pub fn ios_close(handle: u64) -> bool { std.hot.try_box_drop<Touch>(handle) }

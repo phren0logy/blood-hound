@@ -1,0 +1,79 @@
+namespace embeddings
+
+priv struct BertLinear { priv weight: Matrix, priv bias: Matrix }
+priv struct BertNorm { priv weight: Matrix, priv bias: Matrix }
+priv struct BertBlock {
+    priv query: BertLinear
+    priv key: BertLinear
+    priv value: BertLinear
+    priv output: BertLinear
+    priv attention_norm: BertNorm
+    priv intermediate: BertLinear
+    priv down: BertLinear
+    priv output_norm: BertNorm
+}
+
+// The largest activation has 512 rows of 1536 F32 values. Leave room for
+// dense's packed scratch or the per-chunk scores in full_attention.
+priv const BERT_BYTES: u64 = 4194304
+
+priv fn bert_linear(input: Matrix, linear: BertLinear) -> Matrix needs { std.tasks.Tasks } fails { MatrixError } {
+    if linear.bias.rows() != 1 || linear.bias.width() != linear.weight.rows() { fail .InvalidShape }
+    let result = dense(input, linear.weight, BERT_BYTES)?
+    for i in 0..result.values.len() {
+        let x = result.values[i] + linear.bias.values[i % result.width()]
+        if !x.is_finite() { fail .Nonfinite }
+        result.values[i] = x
+    }
+    move result
+}
+
+// BERT uses the row's population variance and an absolute learned gain.
+priv fn bert_norm(input: Matrix, norm: BertNorm) -> Matrix fails { MatrixError } {
+    let width = input.width()
+    if norm.weight.rows() != 1 || norm.bias.rows() != 1 ||
+        norm.weight.width() != width || norm.bias.width() != width { fail .InvalidShape }
+    check_buffers(input.values().len(), 0, BERT_BYTES)?
+    let result = input.clone()
+    for i in 0..input.rows() {
+        let row = row_slice(input, i)
+        let sum: f64 = 0.0
+        for x in row { sum += x.to_f64() }
+        let mean = sum / width.to_f64()
+        let squared: f64 = 0.0
+        for x in row {
+            let delta = x.to_f64() - mean
+            squared += delta * delta
+        }
+        let divisor = (squared / width.to_f64() + 1e-12).sqrt()
+        for j in 0..width {
+            let z = (row[j].to_f64() - mean) / divisor
+            let y = (z * norm.weight.values[j].to_f64() + norm.bias.values[j].to_f64()).to_f32()
+            if !y.is_finite() { fail .Nonfinite }
+            result.values[i*width+j] = y
+        }
+    }
+    move result
+}
+
+// x times the Gaussian CDF. erfc avoids subtraction in the negative tail.
+priv fn bert_gelu(x: f32) -> f32 {
+    let y = x.to_f64()
+    (0.5 * y * (-y * 0.7071067811865476).erfc()).to_f32()
+}
+
+priv fn bert_block(input: Matrix, block: BertBlock) -> Matrix needs { std.tasks.Tasks } fails { MatrixError } {
+    if input.rows() > 512 || input.width() != 384 ||
+        block.query.weight.rows() != 384 || block.key.weight.rows() != 384 ||
+        block.value.weight.rows() != 384 || block.intermediate.weight.rows() != 1536 { fail .InvalidShape }
+    let q = bert_linear(input, block.query)?
+    let k = bert_linear(input, block.key)?
+    let v = bert_linear(input, block.value)?
+    let attended = full_attention(q, k, v, 32, BERT_BYTES)?
+    let skip = residual(input, bert_linear(attended, block.output)?)?
+    let hidden = bert_norm(skip, block.attention_norm)?
+    let expanded = bert_linear(hidden, block.intermediate)?
+    for i in 0..expanded.values.len() { expanded.values[i] = bert_gelu(expanded.values[i]) }
+    let updated = residual(hidden, bert_linear(expanded, block.down)?)?
+    bert_norm(updated, block.output_norm)?
+}

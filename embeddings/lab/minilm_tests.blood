@@ -1,0 +1,41 @@
+namespace embeddings
+
+test "MiniLM matches six independent F32 classifier logits" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = std.sys.Env.var("MINILM_DIR") ?? { fail AssetError.WrongBase }
+        let vocab = std.sys.Fs.read("$root/vocab.txt")?
+        assert try { let _ = MiniLm.load([],vocab)?; false } catch { AssetError.WrongBase => true, _ => ? }
+        let weights = std.sys.Fs.read("$root/model.safetensors")?
+        let changed = weights.clone()
+        changed[0] = 0
+        assert try { let _ = MiniLm.load(move changed,vocab)?; false } catch { AssetError.WrongBase => true, _ => ? }
+        let model = MiniLm.load(move weights,vocab)?
+        let tokens = word_pair(model.tokenizer,"unplugging","Re-connect the USB cable!")?
+        assert tokens.ids == [101,4895,24759,15916,4726,102,2128,1011,7532,1996,18833,5830,999,102]
+        assert tokens.split == 6 && !tokens.clipped
+        let question = "Where is the blue key?"
+        let answer = "The blue key is in the oak desk."
+        let exact = ""
+        for i in 0..508 { exact.push("y ") }
+        let cases: Vec<(str,str,f64,bool)> = [
+            (question.clone(),answer.clone(),9.20632553100586,false),
+            (question.clone(),"Basil grows well in warm soil.",-11.327802658081055,false),
+            (answer.clone(),question.clone(),2.6558761596679688,false),
+            ("unplugging","Re-connect the USB cable!",-11.20933723449707,false),
+            ("x",exact.clone(),0.4637346863746643,false),
+            ("x","${exact}x",0.4637346863746643,true)
+        ]
+        let first: Option<f32> = .None
+        for (q,p,expected,clipped) in cases {
+            let score = model.score(q,p)?
+            if first is .None { first = .Some(score.logit) }
+            let error = (score.logit.to_f64()-expected).abs()
+            std.sys.Stdio.eprintln("logit=${score.logit} error=$error clipped=${score.clipped}")
+            assert score.clipped == clipped
+            assert error.is_finite() && error <= 1e-5 + 1e-4*expected.abs()
+        }
+        assert try { let _ = model.score("x","${exact}[SEP]")?; false } catch { WordError.SpecialToken => true, _ => ? }
+        assert try { let _ = model.score("café",answer)?; false } catch { WordError.UnsupportedText => true, _ => ? }
+        assert first == .Some(model.score(question,answer)?.logit)
+    }
+}

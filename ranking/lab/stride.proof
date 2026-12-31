@@ -1,0 +1,32 @@
+import product
+
+// score_rows and validate use row * width + column. The same argument
+// applies to each matrix separately after validation checks its length.
+theorem row_index(row: Nat, column: Nat, rows: Nat, width: Nat,
+                  inside: Lt(row,rows), within: Lt(column,width)) ->
+    Lt(row*width+column,rows*width) {
+    let upper = mul_mono(Succ(row),width,rows,width,inside,le_refl(width));
+    let step: Lt(row*width+column,width+row*width) =
+        rw(add_comm(width,row*width),add_strict(row*width,column,width,within));
+    le_trans(Succ(row*width+column),Succ(row)*width,rows*width,step,upper)
+}
+
+theorem index_fits(row: Nat, column: Nat, rows: Nat, width: Nat,
+                   inside: Lt(row,rows), within: Lt(column,width),
+                   shape: Fits(64,rows*width)) ->
+    Fits(64,row*width+column) {
+    let bound = row_index(row,column,rows,width,inside,within);
+    le_trans(row*width+column,rows*width,capacity(64),
+             weaken(row*width+column,rows*width,bound),shape)
+}
+
+theorem base_fits(row: Nat, column: Nat, rows: Nat, width: Nat,
+                  inside: Lt(row,rows), within: Lt(column,width),
+                  shape: Fits(64,rows*width)) ->
+    Fits(64,row*width) {
+    le_trans(row*width,row*width+column,capacity(64),le_add(row*width,column),
+             index_fits(row,column,rows,width,inside,within,shape))
+}
+
+// Allowing column == width would admit index 1 in a one-element matrix.
+theorem past_last_column -> Fails(lt(0*1+1,1*1)) { refl }

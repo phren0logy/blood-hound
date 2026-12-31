@@ -1,0 +1,95 @@
+namespace ranking_workflow
+
+priv fn command(cwd: str, move args: Vec<str>) -> std.sys.Command needs { std.sys.Env } {
+    let cmd = std.sys.command("blood")
+    cmd.args = move args
+    cmd.cwd = cwd.clone()
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    let env: Vec<str> = ["BLOOD_NO_VERDICT_CACHE=1"]
+    for entry in std.sys.Env.vars_bytes() {
+        let key = entry.key.to_str() ?? { continue }
+        // A new launcher must resolve the pin in its own working directory.
+        if key == "BLOOD_TOOLCHAIN_ACTIVE" || key == "BLOOD_NO_VERDICT_CACHE" { continue }
+        if key == "BLOOD_DB" && !cwd.is_empty() { continue }
+        let value = entry.value.to_str() ?? { continue }
+        env.push("$key=$value")
+    }
+    if !cwd.is_empty() { env.push("BLOOD_DB=$cwd/../store") }
+    cmd.env = .Some(move env)
+    move cmd
+}
+
+priv fn compiler(cwd: str) -> str needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = command(cwd, ["--version", "--json"])
+    cmd.stdout = .Capture
+    std.sys.Process.run(cmd)?.stdout
+}
+
+priv fn checks(cwd: str) needs { std.sys.Process, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.sys.Nonzero } {
+    for action in ["check", "test", "lint"] {
+        std.sys.Stdio.eprintln("blood $action .")
+        let _ = std.sys.Process.run(command(cwd, [action.clone(), "."]))?
+    }
+}
+
+// Only the published festival fixtures and policy experiments belong here.
+priv fn replay(root: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio }
+    fails { std.sys.IoError, std.sys.Nonzero, std.Malformed, std.json.Bad } {
+    let temp = std.r#test.TempDir.with_prefix("ranking")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let dir = "${temp.path()}/replay"
+    let _ = std.sys.Process.run(command("", ["new", dir.clone(), "--name", "ranking"]))?
+    // The generated package lives outside the workspace and inherits no pin.
+    let version = std.json.Cursor.new(std.bytes.of_str(root)).field("version")?.as_str()?
+    let pin = command(dir, ["toolchain", "use", version])
+    pin.stdout = .Capture
+    let _ = std.sys.Process.run(pin)?
+    let actual = compiler(dir)?
+    std.sys.Stdio.eprintln("Replay compiler: ${actual.trim()}")
+    if actual != root {
+        std.sys.Stdio.eprintln("Replay compiler differs from the workspace compiler")
+        return false
+    }
+    std.sys.Fs.write("$dir/main.blood", std.sys.Fs.read("ranking/lib.blood")?)?
+    for name in ["garden", "ferry", "museum", "recall", "reserve", "lexical", "expansion"] {
+        std.sys.Fs.write("$dir/${name}_fixture.blood", std.sys.Fs.read("ranking/${name}_tests.blood")?)?
+    }
+    for name in ["alternatives_tests", "comparison_tests", "expansion", "function_words_tests", "report", "weight_tests"] {
+        std.sys.Fs.write("$dir/${name}_policy.blood", std.sys.Fs.read("lab/policies/$name.blood")?)?
+    }
+    checks(dir)?
+    for (mode, file) in [("", "festival.txt"), ("grade", "festival.csv"), ("filter", "festival-filter.csv"),
+        ("weight", "festival-weight.csv"), ("alternatives", "festival-alternatives.csv"),
+        ("expand", "expansion.csv"), ("rotate", "rotations.csv")] {
+        let args: Vec<str> = ["run", "ranking.main"]
+        if !mode.is_empty() { args.push("--"); args.push(mode.clone()) }
+        let cmd = command(dir, move args)
+        cmd.stdout = .Capture
+        let result = std.sys.Process.run(cmd)?
+        if result.stdout != std.sys.Fs.read_text("lab/$file")? {
+            std.sys.Stdio.eprintln("replay differs from lab/$file")
+            return false
+        }
+    }
+    std.sys.Stdio.eprintln("All seven festival reports match.")
+    true
+}
+
+pub fn main() -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Fs }
+    fails { std.sys.IoError, std.sys.Nonzero, std.Malformed, std.json.Bad } {
+    let args = std.os.args()
+    if args != ["verify"] {
+        std.sys.Stdio.eprintln("Usage: blood run ranking_workflow.main -- verify")
+        return 2
+    }
+    let root = compiler("")?
+    std.sys.Stdio.eprintln("Workspace compiler: ${root.trim()}")
+    checks("")?
+    let path = "lab/interop/nfc-readback.txt"
+    if !matches_readback(std.sys.Fs.read_text(path)?) {
+        std.sys.Stdio.eprintln("worker recording differs from expected exchange in $path")
+        return 1
+    }
+    if replay(root)? { 0 } else { 1 }
+}

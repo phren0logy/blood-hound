@@ -1,0 +1,78 @@
+namespace embeddings
+
+// Opt-in. Copy into embeddings/ in a disposable checkout and run
+// `blood test -k 'GPU study' --engine native`. No weights are read.
+// Shapes come from config.json of perplexity-ai/pplx-embed-v2-late-9b at
+// e6f9fd05b69356dec68b9b15443d3e963f3d2c09, with the tensor layout of the
+// 0.6B inventory. Only the parameter total is checked against the publisher.
+
+priv fn affine_count(out: u64, width: u64) -> u64 {
+    out * width + out
+}
+
+/// 24 linear-attention and 8 full-attention layers plus embeddings and norm.
+priv fn text_count_9b() -> u64 {
+    let h: u64 = 4096
+    let common = 2 * h + 3 * h * 12288
+    // q and k: 16 heads of 128. v and z: 32 heads of 128.
+    let linear = common + 8192 * h + 8192 * 4 + 2 * 32 * h + 2 * h * h + 128 + 2 * 32
+    // q and gate: 2 * 16 * 256. k and v: 4 * 256.
+    let full = common + 8192 * h + 2 * 1024 * h + h * h + 2 * 256
+    248320 * h + h + 24 * linear + 8 * full
+}
+
+priv fn vision_count_9b() -> u64 {
+    let h: u64 = 1152
+    let block = 4 * h + affine_count(3 * h, h) + affine_count(h, h) +
+        affine_count(4304, h) + affine_count(h, 4304)
+    let merged = 4 * h
+    27 * block + affine_count(h, 3 * 2 * 16 * 16) + 2304 * h + 2 * h +
+        affine_count(merged, merged) + affine_count(4096, merged)
+}
+
+test "GPU study 9B weight budget on a 24564 MiB adapter" {
+    let projection: u64 = 4096 * 128
+    let text = text_count_9b()
+    // The publisher total is the main file only. The projection is a second file.
+    let main_file = text + vision_count_9b()
+    assert main_file == 8392695024
+    let header: u64 = 33570869768 - main_file * 4
+    assert header == 89672
+    let vram: u64 = 24564 * 1048576
+    let used = text + projection
+    assert used == 7937208832
+    // Text only: F32 cannot be resident. A 16-bit copy leaves headroom.
+    assert used * 4 > vram
+    assert used * 2 < vram
+    assert vram - used * 2 == 9882803200
+    // Largest single tensor, F32 bytes: the 4 GB token table.
+    let token_table: u64 = 248320 * 4096 * 4
+    assert token_table == 4068474880
+}
+
+test "GPU study final projection CPU oracle at 9B shape" {
+    // Row k of W holds 3 at column k and 4 at column 4095-k.
+    let weights: Vec<f32> = Vec.filled(128 * 4096, 0.0)
+    for k in 0..128 {
+        weights[k * 4096 + k] = 3.0
+        weights[k * 4096 + 4095 - k] = 4.0
+    }
+    // x is one in the first 128 columns and the last column.
+    let hidden: Vec<f32> = Vec.filled(4096, 0.0)
+    for j in 0..128 { hidden[j] = 1.0 }
+    hidden[4095] = 1.0
+    let w = Matrix.from_vec(128, 4096, move weights, 2097152)?
+    let h = Matrix.from_vec(1, 4096, move hidden, 16384)?
+    let info = Metadata {
+        role: .Query, positions: [0], truncated: false,
+        model_revision: "gpu-oracle-1", space_id: "toy-9b-shape"
+    }
+    let e = project(h, w, move info, 2048)?
+    let out = e.matrix().values()
+    // Dots are 7, then 127 threes, so the squared norm is 49 + 127 * 9.
+    let squared: f64 = 1192.0
+    let norm = squared.sqrt()
+    assert out.len() == 128
+    assert (out[0].to_f64() - 7.0 / norm).abs() < 0.0000001
+    for k in 1..128 { assert (out[k].to_f64() - 3.0 / norm).abs() < 0.0000001 }
+}

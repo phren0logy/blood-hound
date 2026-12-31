@@ -1,0 +1,119 @@
+namespace embeddings
+
+priv fn signed_weight(c: u64, j: u64) -> f32 {
+    (((j*29+c*13+j*c*3+5)%103).to_f32()-51.0)/59.0
+}
+
+// signed-v1. Generate X and W separately in row-major order.
+priv fn signed_projection(middle: [f32]) -> Embedding fails { MatrixError, EmbeddingError, ProjectionError } {
+    let x = Matrix.from_vec(3,4093,Vec.from_fn(3*4093) { i =>
+        let r = i/4093
+        let j = i%4093
+        if r == 1 && !middle.is_empty() {
+            if j%103 == 0 && j/103 < middle.len() { middle[j/103] } else { 0.0 }
+        } else { (((j*17+r*31+j*r*7+11)%101).to_f32()-50.0)/53.0 }
+    },49116)?
+    let w = Matrix.from_vec(127,4093,Vec.from_fn(127*4093) { i =>
+        signed_weight(i/4093,i%4093)
+    },2097152)?
+    let info = Metadata {
+        role: .Document, positions: [0,1,2], truncated: false,
+        model_revision: "signed-v1", space_id: "toy-projection"
+    }
+    project(x,w,move info,2540)?
+}
+
+// For ideal rational inputs, 1/(53*59) cancels in L2 normalization.
+// Accumulate exact integer numerators in f64 (absolute sum <= 4093*50*51).
+priv fn rational_row(r: u64) -> Vec<f64> {
+    let dots: Vec<f64> = Vec.filled(127,0.0)
+    for j in 0..4093 {
+        let x = (((17+7*r)*j+31*r+11)%101).to_f64()-50.0
+        for c in 0..127 {
+            let w = (((29+3*c)*j+13*c+5)%103).to_f64()-51.0
+            dots[c] += x*w
+        }
+    }
+    let squared: f64 = 0.0
+    for x in dots { squared += x*x }
+    let norm = squared.sqrt()
+    for c in 0..127 { dots[c] = dots[c]/norm }
+    move dots
+}
+
+priv fn signed_match(candidate: [f32], reference: [f32]) -> bool {
+    if candidate.len() != 381 || reference.len() != 381 { return false }
+    for r in 0..3 {
+        let squared: f64 = 0.0
+        for c in 0..127 {
+            let i = r*127+c
+            let x = candidate[i].to_f64()
+            let y = reference[i].to_f64()
+            if !x.is_finite() || !y.is_finite() || (x-y).abs() > 1e-5 { return false }
+            squared += x*x
+        }
+        if (squared-1.0).abs() > 1e-5 { return false }
+    }
+    true
+}
+
+test "signed projection cancellation depends on f32 reduction order" {
+    let tiny: f32 = 1.0/67108864.0
+    for c in 0..127 {
+        let a = signed_weight(c,0)
+        let b = tiny*signed_weight(c,103)
+        let d = -signed_weight(c,206)
+        let e = -tiny*signed_weight(c,309)
+        // All other products are zero. The small term is below half
+        // an ulp of the first product for every nonzero channel.
+        assert ((a+b)+d)+e == -b
+        assert (a+b)+(d+e) == 0.0
+        // 13*59 + 5 is 51 modulo 103. The next such channel is 162.
+        assert (b == 0.0) == (c == 59)
+    }
+}
+
+test "signed projection rejects exact cancellation but keeps a small residual" {
+    // Weight columns repeat every 103. All four products fit exactly
+    // together in f64, while the second can disappear in f32.
+    let tiny: f32 = 1.0/67108864.0
+    assert try { let _ = signed_projection([0.0])?; false } catch { ProjectionError.ZeroProjection => true, _ => ? }
+    assert try { let _ = signed_projection([1.0,tiny,-1.0,-tiny])?; false } catch { ProjectionError.ZeroProjection => true, _ => ? }
+    let residual = signed_projection([1.0,tiny,-1.0])?
+    let unit = signed_projection([1.0])?
+    assert residual.matrix().values() == unit.matrix().values()
+    // The negative residual also passes Embedding.new. Only the middle row changes.
+    let opposite = signed_projection([-tiny])?
+    let candidate = opposite.matrix().values()
+    assert signed_match(candidate,candidate)
+    assert !signed_match(candidate,residual.matrix().values())
+}
+
+test "signed projection checks every normalized coordinate against ideal fractions" {
+    let e = signed_projection([])?
+    assert e.matrix().rows() == 3 && e.matrix().width() == 127
+    let out = e.matrix().values()
+    for r in 0..3 {
+        let expected = rational_row(r)
+        for c in 0..127 { assert (out[r*127+c].to_f64()-expected[c]).abs() <= 1e-6 }
+    }
+    let bytes = std.bytes.Bytes.new()
+    for x in out { bytes.push_u32_le(x.to_bits()) }
+    assert std.text.to_hex(std.crypto.sha256(bytes.view_of()).to_vec()) == "d4a79ead5c014e8db091f43a8ba48f5eef06a0d26e058a2a6162cf58e46e5985"
+    assert signed_match(out,out)
+    let altered = out.to_vec()
+    altered[380] += 0.000001
+    assert signed_match(altered,out)
+    // A sign change preserves the exact squared norm.
+    altered[380] = -out[380]
+    assert !signed_match(altered,out)
+    altered[380] = std.f32.from_bits(0x7fc00000)
+    assert !signed_match(altered,out)
+    assert !signed_match(out[0..380],out)
+    // Each perturbation passes the coordinate bound. Together they break L2.
+    for i in 254..381 {
+        altered[i] = out[i] + (if out[i] < 0.0 { -0.000005 } else { 0.000005 })
+        assert (altered[i]-out[i]).abs() < 0.00001
+    }
+    assert !signed_match(altered,out)
+}

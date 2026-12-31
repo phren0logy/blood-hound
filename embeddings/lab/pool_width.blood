@@ -1,0 +1,19 @@
+namespace embeddings
+
+pub fn main() fails { MatrixError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let workers = std.tasks.Tasks.width()
+        let chunks = attention_chunks(4096,4096*2048,ENCODE_BYTES)?
+        let scratch = chunks * 4096 * 8
+        let dense_scratch: u64 = (1024+6144)*32
+        let dense_chunks: u64 = 6144/128
+        let x = Matrix.from_vec(4,1024,Vec.filled(4096,0.5),ENCODE_BYTES)?
+        let w = Matrix.from_vec(6144,1024,Vec.filled(6291456,0.25),ENCODE_BYTES)?
+        let y = dense(x,w,ENCODE_BYTES)?
+        for n in y.values() { assert n == 128.0 }
+        let q = Matrix.from_vec(67,4,Vec.filled(268,1.0),ENCODE_BYTES)?
+        let a = full_attention(q,q,q,4,ENCODE_BYTES)?
+        for n in a.values() { assert n == 1.0 }
+        std.sys.Stdio.eprintln("width=$workers after=${std.tasks.Tasks.width()} attention_chunks=$chunks score_bytes=$scratch dense_chunks=$dense_chunks dense_scratch=$dense_scratch")
+    }
+}

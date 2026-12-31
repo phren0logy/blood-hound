@@ -1,0 +1,119 @@
+namespace joint
+
+// Development examples fixed before running the CPU encoder. Judgments are held separately.
+priv fn notes() -> Vec<ranking.Passage> {
+    [
+        ranking.Passage { id: "A", text: "Bike parking is outside." },
+        ranking.Passage { id: "B", text: "Bike repairs cost ten dollars." },
+        ranking.Passage { id: "C", text: "Store luggage downstairs." },
+        ranking.Passage { id: "D", text: "Store hours vary." },
+        ranking.Passage { id: "E", text: "The cafe shuts at noon." },
+        ranking.Passage { id: "F", text: "The cafe sells tea." },
+        ranking.Passage { id: "G", text: "Dogs need leashes." },
+        ranking.Passage { id: "H", text: "Bus fare is free." },
+        ranking.Passage { id: "I", text: "Tickets expire Monday." },
+        ranking.Passage { id: "J", text: "Rent helmets upstairs." },
+        ranking.Passage { id: "K", text: "Water fountains near entrance." },
+        ranking.Passage { id: "L", text: "Showers require coins." }
+    ]
+}
+
+priv struct Prompt {
+    id: str
+    text: str
+}
+
+priv fn prompts() -> Vec<Prompt> {
+    [
+        Prompt { id: "Q1", text: "Bike maintenance price?" },
+        Prompt { id: "Q2", text: "Where can I leave bags?" },
+        Prompt { id: "Q3", text: "Cafe closing time?" }
+    ]
+}
+
+priv fn paired(p: ranking.Passage, e: embeddings.Embedding) -> ranking.Candidate from { p, e } {
+    ranking.Candidate { id: p.id, document: borrowed(e) }
+}
+
+// Only owned IDs and scores survive the borrowed calls. No judgments enter.
+priv struct Ranking {
+    question: str
+    lexical: Vec<ranking.Hit>
+    restricted: Vec<ranking.MaxSimHit>
+    full: Vec<ranking.MaxSimHit>
+}
+
+@derive(Copy)
+priv enum TrialError { Incomplete, Truncated, UnknownTarget, FreezeMismatch, InvalidArchive, InvalidQuestion }
+
+priv fn rank_pools(docs: [ranking.Passage], vectors: [embeddings.Embedding], id: str, text: str, query: embeddings.Embedding) -> Ranking fails { ranking.InputError, ranking.VectorError, TrialError } {
+    if docs.is_empty() || docs.len() != vectors.len() { fail .Incomplete }
+    if query.metadata().truncated { fail .Truncated }
+    let lex = ranking.lexical(text, docs.len(), docs)?
+    let all: Vec<ranking.Candidate> = []
+    let small: Vec<ranking.Candidate> = []
+    for i in 0..docs.len() {
+        if vectors[i].metadata().truncated { fail .Truncated }
+        all.push(paired(docs[i], vectors[i]))
+        for j in 0..lex.len() {
+            if j == 5 { break }
+            if docs[i].id == lex[j].id {
+                small.push(paired(docs[i], vectors[i]))
+            }
+        }
+    }
+    let direct = ranking.rerank(borrowed(query), 5, small)?
+    let full = ranking.rerank(borrowed(query), docs.len(), all)?
+    let seen: u64 = 0
+    for h in full {
+        for c in small {
+            if c.id == h.id {
+                assert direct[seen].id == h.id && direct[seen].score == h.score
+                seen += 1
+            }
+        }
+    }
+    assert seen == direct.len()
+    Ranking { question: id.clone(), lexical: move lex, restricted: move direct, full: move full }
+}
+
+// This text format is only for the fixed, space-free IDs in this lab.
+priv fn signed_order(hits: [ranking.MaxSimHit]) -> str {
+    let line = ""
+    for i in 0..hits.len() {
+        let tie = if i > 0 && hits[i].score == hits[i-1].score { "=" } else { " " }
+        line.push("$tie${hits[i].id}:${hits[i].score}")
+    }
+    move line
+}
+
+priv fn raw_orders(batch: [Ranking], questions: [Prompt], docs: [ranking.Passage]) -> str fails { TrialError } {
+    let expected = questions.len()
+    if expected == 0 || batch.len() != expected { fail .Incomplete }
+    let report = source_header(docs, questions)
+    let ids: Set<str> = Set.with_capacity(expected)
+    for i in 0..batch.len() {
+        let r = batch[i]
+        if r.question.is_empty() || !ids.insert(r.question.clone()) { fail .InvalidQuestion }
+        report.push("${r.question} lexical[${r.lexical.len()}]")
+        for j in 0..r.lexical.len() {
+            let tie = if j > 0 && r.lexical[j].score == r.lexical[j-1].score { "=" } else { " " }
+            report.push("$tie${r.lexical[j].id}:${r.lexical[j].score}")
+        }
+        report.push("\n${r.question} restricted[${r.restricted.len()}]${signed_order(r.restricted)}\n")
+        report.push("${r.question} full[${r.full.len()}]${signed_order(r.full)}\n")
+    }
+    move report
+}
+
+priv fn synthetic_rankings(docs: [ranking.Passage], q: [Prompt]) -> Vec<Ranking> fails { embeddings.MatrixError, embeddings.EmbeddingError, ranking.InputError, ranking.VectorError, TrialError } {
+    let vectors: Vec<embeddings.Embedding> = []
+    for d in docs {
+        let x: f32 = if d.id == "B" { 1.0 } else { -1.0 }
+        vectors.push(input(.Document, [0], [x,0.0], "demo", 2, "d")?)
+    }
+    let query = input(.Query, [0], [1.0,0.0], "demo", 2, "q")?
+    let batch: Vec<Ranking> = []
+    for item in q { batch.push(rank_pools(docs, vectors, item.id, item.text, query)?) }
+    move batch
+}

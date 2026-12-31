@@ -1,0 +1,50 @@
+namespace embeddings
+
+test "pair joint attention distinguishes agreement in both directions" {
+    provide { std.tasks.PoolTasks } {
+        // One passage key has logit +1 or -1. Four neutral keys weigh one each.
+        let e: f64 = 2.718281828459045
+        let same = 2.0 * e / (4.0 + e) - 1.0
+        let other = 2.0 / (4.0 * e + 1.0) - 1.0
+        for (q,p,expected) in [("x","x",same), ("x","y",other), ("y","x",other), ("y","y",same)] {
+            let actual = pair_score(q,p)?
+            assert !actual.clipped
+            assert (actual.score - expected).abs() < 0.0000001
+        }
+    }
+}
+
+test "pair pooling uses all and only query rows" {
+    provide { std.tasks.PoolTasks } {
+        let e: f64 = 2.718281828459045
+        let mixed = pair_score("xy","x")?
+        let expected = e / (5.0 + e) + 1.0 / (5.0 * e + 1.0) - 1.0
+        assert (mixed.score - expected).abs() < 0.0000001
+        let swapped = pair_score("x","xy")?
+        let mass = e + 1.0/e
+        assert (swapped.score - (2.0*mass/(4.0+mass)-1.0)).abs() < 0.0000001
+    }
+}
+
+test "pair preserves query and separators when clipping a passage" {
+    provide { std.tasks.PoolTasks } {
+        let exact = pair_score("xy","xyx")?
+        let over = pair_score("xy","xyxy")?
+        assert !exact.clipped && over.clipped && exact.score == over.score
+        let first = pair_score("xxxx","y")?
+        let only = pair_score("xxxx","yx")?
+        assert !first.clipped && only.clipped && first.score == only.score
+    }
+}
+
+test "pair rejects an empty side, overflow and an invalid clipped suffix" {
+    provide { std.tasks.PoolTasks } {
+        for (q,p) in [("","x"),("x","")] {
+            assert try { let _ = pair_score(q,p)?; false } catch { PairError.Empty => true, _ => ? }
+        }
+        assert try { let _ = pair_score("xxxxx","x")?; false } catch { PairError.QueryTooLong => true, _ => ? }
+        for (q,p) in [("[Q]","x"),("x","xxxx[D]"),("x","é")] {
+            assert try { let _ = pair_score(q,p)?; false } catch { PairError.UnknownToken => true, _ => ? }
+        }
+    }
+}

@@ -1,0 +1,76 @@
+namespace desktop
+
+pub fn main() -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let p = picker.State {}
+    let browser: Option<tags.Browser> = .None
+    if args.len() == 2 {
+        p.source = tags.selection(args[0], args[1])
+        if p.source.is_none() { std.sys.Stdio.eprintln("tags-picker could not open this catalogue or draft. The draft is unchanged."); return 3 }
+        picker.filter_rows(mut p)
+    } else if picker.configure(mut p, args.view_of()) is .Some(start) {
+        browser = tags.browser(args[0], args.items.slice(start, args.len()))
+        if browser.is_none() { std.sys.Stdio.eprintln("tags-picker could not open this catalogue or one of its notes"); return 3 }
+    } else {
+        std.sys.Stdio.eprintln("usage: tags-picker DIR [DRAFT_ID | --carry DRAFT_ID | --receive ABSOLUTE_FILE [BLAKE3] | [--worker ABSOLUTE] [--online ABSOLUTE FORMAT URL MODEL] --notes ROOT FILE_HANDLE RELATIVE.md ...]")
+        return 2
+    }
+    p.notes = browser is .Some(b) && tags.has_notes(b)
+    p.look = picker.open_look(args[0])
+    p.folder = std.sys.Env.var("HOME") ?? ""
+    if !picker.start_job(mut p, mut browser) { std.sys.Stdio.eprintln("tags-picker could not find this draft"); return 3 }
+    provide { ui.WindowHost } {
+        let browsing = p.source.is_none()
+        let width: f32 = if browsing { 920.0 } else { 540.0 }
+        let height: f32 = if browsing { 520.0 } else { 420.0 }
+        let sh = ui.Window.open(width, height, "TagsPicker", .Dark, .Standard {})
+        defer sh.close()
+        if !sh.is_open() { std.sys.Stdio.eprintln("tags-picker could not open a window"); return 3 }
+        load_fonts(mut sh)
+        let scene = ui.Scene.new<picker.Act>(width, height)
+        // Observe preedit before shortcut dispatch. Consuming it in the field
+        // would prevent the native editor from rendering the marked text.
+        let events = Vec.filled(128, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
+        while sh.is_open() && !p.closed {
+            frame(mut p, mut sh, mut scene, mut events, mut browser)
+            if p.running && !p.closed && sh.is_open() {
+                picker.run_model(mut p, mut browser) { mut p, mut browser =>
+                    frame(mut p, mut sh, mut scene, mut events, mut browser)
+                    sh.is_open()
+                }
+                scene.invalidate()
+            }
+        }
+    }
+    picker.finish(p)?
+}
+
+priv fn update(mut p: picker.State, move msg: picker.Act, move cmds: ui.Cmds<picker.Act>) -> ui.Cmds<picker.Act> {
+    match picker.act(mut p, move msg) {
+        .Quit => cmds.quit(),
+        // A click takes the keyboard from the search field. Give it back.
+        .Focus | .None => { if p.active { cmds.focus(field_id(p)) } },
+    }
+    cmds
+}
+
+priv fn after_input(state: picker.SelectionState, kind: u32, mods: u32) -> picker.SelectionState {
+    // EV_PREEDIT carries the byte length in mods. Zero cancels composition.
+    if kind == ui.engine.EV_PREEDIT { return if mods == 0 { .Suggested } else { .Composing } }
+    if state == .Composing && kind == ui.engine.EV_COMMIT {
+        return .Suggested
+    }
+    state
+}
+
+test "IME preedit invalidates a selected tag through cancellation and commit" {
+    let pending = after_input(.Selected, ui.engine.EV_PREEDIT, 6)
+    assert pending == .Composing
+    assert after_input(pending, ui.engine.EV_KEY, 0) == .Composing
+    assert after_input(pending, ui.engine.EV_PREEDIT, 0) == .Suggested
+    assert after_input(pending, ui.engine.EV_COMMIT, 0) == .Suggested
+    let browser = picker.State { active: true, selection: pending }
+    picker.blur(mut browser)
+    assert browser.active && browser.selection == .Suggested
+    assert after_input(.Selected, ui.engine.EV_KEY, 0) == .Selected
+}

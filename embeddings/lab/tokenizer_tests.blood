@@ -1,0 +1,273 @@
+namespace embeddings
+
+// Count all pieces of these invented inputs, including the role marker.
+// The public encoder stops as soon as it detects the first omitted ID.
+priv fn complete_count(late: Late, input: str) -> u64 {
+    let text = normalize_nfc(input)
+    let count: u64 = 1
+    let start: u64 = 0
+    while start < text.len() {
+        let end = regex.end(late.scanner,text,start)
+        assert end > start && end <= text.len()
+        count += encode_piece(late,text[start..end]).len()
+        start = end
+    }
+    count
+}
+
+priv fn deciding_digit(late: Late, role: Role) fails { TokenError } {
+    let query = role is .Query
+    let limit: u64 = if query { 1024 } else { 4096 }
+    let repeats: u64 = if query { 114 } else { 455 }
+    let unit = std.text.from_scalar(0x1D160)
+    let original = "move ${std.text.repeat(unit,repeats)}"
+    // Role, move, nine IDs per symbol (including the initial space),
+    // then a space and 1. Even the original without the suffix overflows.
+    assert complete_count(late,original) == 2 + 9*repeats
+    assert complete_count(late,"$original 1") == 4 + 9*repeats
+    let before = late.encode(role,original)?
+    let after = late.encode(role,"$original 1")?
+    assert before.truncated && after.truncated
+    assert before.ids == after.ids && before.positions == after.positions
+
+    // Replace one symbol with single-ID digits. Keep the space in the
+    // exact-fit control so the sole extra ID is the final digit.
+    let digits = if query { "2222" } else { "2222222" }
+    let prefix = "move ${std.text.repeat(unit,repeats-1)}$digits "
+    assert complete_count(late,"${prefix}1") == limit + 1
+    let exact = late.encode(role,prefix)?
+    let clipped = late.encode(role,"${prefix}1")?
+    assert !exact.truncated && exact.ids.len() == limit && exact.ids[limit-1] == 220
+    assert clipped.truncated && clipped.ids == exact.ids && clipped.positions == exact.positions
+}
+
+priv fn masked_prefix(late: Late) fails { TokenError } {
+    // Unlike repeated !, these alternating marks stay separate in the pinned vocabulary.
+    let marks = std.text.repeat("!@",2047)
+    let beyond = "${marks}!x"
+    assert "q\np1 $beyond\n".len() == 4102
+    assert complete_count(late,beyond) == 4097
+    assert (try late.encode(.Document,beyond)) is .Err(.EmptyInput)
+
+    // The first control fills the token budget. The second fills the worker frame.
+    for (length,bytes) in [(4094u64,4101u64),(4089,4096)] {
+        let prefix = marks[..length]
+        let text = "${prefix}x"
+        assert "q\np1 $text\n".len() == bytes
+        let doc = late.encode(.Document,text)?
+        assert !doc.truncated && doc.ids[0] == 248078
+        assert doc.ids.len() == text.len()+1 && doc.ids[text.len()] == 87
+        for i in 0..prefix.len() { assert doc.ids[i+1] == if i%2 == 0 { 0 } else { 31 } }
+        assert doc.positions == [0,text.len()]
+        assert (try late.encode(.Document,prefix)) is .Err(.EmptyInput)
+    }
+}
+
+priv fn worker_boundaries(move late: Late) needs { std.tasks.Tasks } fails { TokenError, TensorError, MatrixError, GateError, EmbeddingError, ProjectionError } {
+    // Fibril sends only the untagged query and framed passages.
+    // Oversized requests exercise individual fields only, never the pipe.
+    let query = "move café"
+    let q = late.encode(.Query, query)?
+    let second = late.encode(.Document, query)?
+    assert q.ids[1..] == second.ids[1..]
+    assert q.ids.len() == 3 && second.ids.len() == 3
+    assert !q.truncated && !second.truncated
+    let first = "move "
+    for _ in 0..4062 { first.push("x") }
+    for size in 4096..4099 {
+        let wire = "$query\np1 $first\np2 $query\n"
+        assert wire.len() == size
+        let doc = late.encode(.Document, first)?
+        assert !doc.truncated
+        assert doc.ids.len() == [511u64,511,512][size-4096]
+        first.push("x")
+    }
+
+    // This shorter input fills the document budget after normalization.
+    let body = ""
+    for _ in 0..455 { std.text.push_scalar(mut body, 0x1D160) }
+    assert body.len() == 1820
+    let full = late.encode(.Document, body)?
+    assert full.ids.len() == 4096 && !full.truncated
+    assert full.positions.len() == 4096
+    let overflow = late.encode(.Document, "${body}1")?
+    assert overflow.truncated && overflow.ids == full.ids && overflow.positions == full.positions
+    let retry = late.encode(.Document, body)?
+    assert !retry.truncated && retry.ids == full.ids && retry.positions == full.positions
+
+    let passage = "move $body 1"
+    let request = "move 1\np1 move\np2 $passage\n"
+    assert request.len() == 1846
+    deciding_digit(late,.Query)?
+    deciding_digit(late,.Document)?
+
+    // This tiny table cannot contain either role ID. Reaching lookup fails.
+    let model = LateCpu { stack: toy_stack(1,0.0,1.0)?, tokenizer: move late }
+    assert model.prepare_complete(.Query,"move 1")? is .Some
+    assert model.prepare_complete(.Document,"move")? is .Some
+    for text in [passage, "${body}1"] {
+        assert model.prepare_complete(.Document,text)? is .None
+        assert try { let _ = model.encode(.Document,text)?; false }
+            catch { MatrixError.RowOutOfBounds => true, _ => ? }
+    }
+    let .Some(exact) = model.prepare_complete(.Document,body)? else { assert false; return }
+    assert try { let _ = model.encode_prepared(move exact)?; false }
+        catch { MatrixError.RowOutOfBounds => true, _ => ? }
+}
+
+priv fn pinned_vocabulary() -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.sys.Fs.read(".affinity-lab/tokenizer.json")?
+    assert std.text.to_hex(std.crypto.sha256(data).to_vec()) == "a171436d73b1d30b9ba99ff6b7f15efcf45cf428b6ff908842286a8057030b1c"
+    move data
+}
+
+test "worker spellings keep token positions separate from source bytes" {
+    provide { std.sys.Host } {
+        let late = Late.load(pinned_vocabulary()?)?
+        // Dives Akuru arrived after Unicode 9. The pair and single vowel
+        // remain distinct. Both spellings of é normalize to one token.
+        let cases: Vec<(str,u64,Vec<u64>)> = [
+            ("\u{11935}\u{11930}",8,[172,239,97,113,172,239,97,108]),
+            ("\u{11938}",4,[172,239,97,116]),
+            ("e\u{301}",3,[933]),
+            ("é",2,[933])
+        ]
+        for (text,bytes,ids) in cases {
+            assert text.len() == bytes
+            let q = late.encode(.Query,text)?
+            let d = late.encode(.Document,text)?
+            assert q.ids[1..] == ids && d.ids[1..] == ids
+            assert !q.truncated && !d.truncated
+            assert d.positions.len() == ids.len()+1 && q.positions == d.positions
+            for i in 0..d.positions.len() { assert d.positions[i] == i }
+        }
+    }
+}
+
+test "pinned vocabulary distinguishes masked prefix from worker frame overflow" {
+    provide { std.sys.Host } {
+        masked_prefix(Late.load(pinned_vocabulary()?)?)?
+    }
+}
+
+test "shortening only the second passage lets the whole request pass preflight" {
+    provide { std.sys.Host } {
+        let model = LateCpu { stack: toy_stack(1,0.0,1.0)?, tokenizer: Late.load(pinned_vocabulary()?)? }
+        let symbols = std.text.repeat(std.text.from_scalar(0x1D160),455)
+        for second in ["move $symbols 1","move 1"] {
+            let frame = "move 1\np1 move\np2 $second\n"
+            assert frame.len() <= 4096
+            let .Some(q) = model.prepare_complete(.Query,"move 1")? else { assert false; return }
+            let .Some(a) = model.prepare_complete(.Document,"move")? else { assert false; return }
+            let b = model.prepare_complete(.Document,second)?
+            assert q.tokens.ids[0] == 248077 && a.tokens.ids[0] == 248078
+            if second == "move 1" {
+                let .Some(doc) = b else { assert false; return }
+                assert doc.tokens.ids[0] == 248078
+                assert doc.tokens.ids[1..] == q.tokens.ids[1..]
+                assert doc.tokens.positions == q.tokens.positions
+            } else { assert b is .None }
+        }
+    }
+}
+
+test "pinned vocabulary smoke" {
+    provide { std.sys.Host } {
+        let data = pinned_vocabulary()?
+        let source = std.json.Cursor.new(data)
+        let root = (source.next_doc() ?? { fail TokenError.InvalidVocabulary }) ?? { fail TokenError.InvalidVocabulary }
+        assert root.field("normalizer")?.field("type")?.as_str()? == "NFC"
+        let added = root.field("added_tokens")?
+        let count: u64 = 0
+        while added.next_elem()? is .Some(token) {
+            assert !token.field("normalized")?.as_bool()?
+            count += 1
+        }
+        assert count == 35
+        let late = Late.load(data)?
+        // tokenizers 0.23.3, pinned tokenizer.json, add_special_tokens=false.
+        // Compare content IDs independently of the encoder's role and mask rules.
+        let cases: Vec<(str, Vec<u64>)> = [
+            ("café", [895,56868]),
+            ("cafe\u{301}", [895,56868]),
+            ("\u{11935}\u{11930}", [172,239,97,113,172,239,97,108]),
+            ("q\u{301}\u{8D3}", [80,52033,156,96,241]),
+            ("a\u{200B}b", [64,15231,65]),
+            ("x\u{A0}y", [87,3966,88]),
+            ("漢字!A", [101306,96356,0,32]),
+            ("a\u{1FAE9}b", [64,9008,104,102,65]),
+            ("a\u{11F02}b", [64,172,239,120,224,65]),
+            ("a\u{1C89}b", [64,157,110,231,65]),
+            ("a\u{301}\u{327}b", [1886,136,100,65]),
+            ("👩\u{200D}💻!", [9008,239,102,373,235,88995,119,0])
+        ]
+        for role in [Role.Query,Role.Document] {
+            for (input,ids) in cases {
+                let encoded = late.encode(role,input)?
+                assert !encoded.truncated && encoded.ids[1..] == ids
+            }
+            // Each spelling is a single regex match. Unicode 9 leaves the
+            // pair separate and the marks in input order. Newer NFC would
+            // compose the first case and reorder the second.
+            for (original, newer) in [
+                ("\u{11935}\u{11930}", "\u{11938}"),
+                ("q\u{301}\u{8D3}", "q\u{8D3}\u{301}")
+            ] {
+                let raw = late.encode(role, original)?
+                let expected = late.encode_pieces(role, [original.clone()])?
+                assert raw.ids == expected.ids && raw.positions == expected.positions
+                assert raw.ids != late.encode_pieces(role, [newer.clone()])?.ids
+            }
+            let limit: u64 = if role is .Query { 1024 } else { 4096 }
+            let digits = ""
+            for _ in 1..limit { digits.push("1") }
+            let exact = late.encode(role,digits)?
+            let accent = late.encode(role,"é${digits}")?
+            assert accent.truncated && accent.ids.len() == limit && accent.ids[1] == 933
+            assert accent.ids == late.encode(role,"é${digits}")?.ids
+            assert !exact.truncated && exact.ids.len() == limit && exact.positions.len() == limit
+            if role is .Document {
+                let masked = late.encode(role,"!${digits}")?
+                assert masked.truncated && masked.ids.len() == limit
+                assert masked.ids[1] == 0 && masked.positions.len() == limit - 1
+                assert masked.positions[1] == 2 && masked.positions[limit-2] == limit-1
+            }
+            digits.push("2")
+            let clipped = late.encode(role,digits)?
+            assert clipped.truncated && clipped.ids == exact.ids && clipped.positions == exact.positions
+            digits.push("é")
+            assert late.encode(role,digits)?.ids == exact.ids
+            digits.push("[D] ")
+            assert (try late.encode(role,digits)) is .Err(.SpecialToken)
+        }
+        let doc = late.encode(.Document, "a!1")?
+        assert doc.ids == [248078,64,0,16]
+        assert doc.positions == [0,1,3]
+        let same_text = late.encode(.Query, "a!1")?
+        assert same_text.ids == [248077,64,0,16]
+        assert same_text.positions == [0,1,2,3]
+        let tail = late.encode(.Query,"a!123456")?
+        assert tail.ids == [248077,64,0,16,17,18,19,20,21]
+        assert tail.positions == [0,1,2,3,4,5,6,7,8] && !tail.truncated
+        let boundary = late.encode(.Query,"a!12345678901234567890123456789012345678901234567890123456789012")?
+        assert boundary.ids.len() == 65 && !boundary.truncated
+        assert boundary.ids[0..3] == [248077,64,0]
+        for i in 3..65 { assert boundary.ids[i] == 15 + (i-2)%10 }
+        assert boundary.positions.len() == 65
+        for i in 0..65 { assert boundary.positions[i] == i }
+        assert late.encode(.Query, "a!")?.ids == [248077,64,0]
+        assert late.encode(.Document, "a!")?.positions == [0,1]
+        assert late.encode(.Query, " a")?.ids == [248077,264]
+        assert late.encode(.Document, "a!!")?.ids == [248078,64,2834]
+        assert late.encode(.Document, "a !")?.ids == [248078,64,729]
+        assert (try late.encode(.Query, "a<think>")) is .Err(.SpecialToken)
+        let pieces: Vec<str> = ["a", "!", " a", "!!", " !", "é"]
+        let query = late.encode_pieces(.Query, pieces)?
+        assert query.ids == [248077,64,0,264,2834,729,933]
+        assert query.positions == [0,1,2,3,4,5,6]
+        let result = late.encode_pieces(.Document, pieces)?
+        assert result.ids == [248078,64,0,264,2834,729,933]
+        assert result.positions == [0,1,3,4,5,6]
+        provide { std.tasks.PoolTasks } { worker_boundaries(move late)? }
+    }
+}

@@ -1,0 +1,148 @@
+namespace ranking
+
+// Fibril c571cf3, stable scope. Extra counts newly exposed rows, repeated
+// counts earlier rows rendered again. A hidden lookahead is never displayed.
+@derive(Copy)
+priv struct Exposure {
+    rank: u64 = 0
+    initial: u64 = 0
+    extra: u64 = 0
+    repeated: u64 = 0
+    clicks: u64 = 0
+    ties: u64 = 0
+    first_tied: bool = false
+    same_score: bool = false
+}
+
+priv fn exposure(query: str, corpus: [Passage], target: str, start: u64) -> Exposure fails { InputError } {
+    let result = Exposure {}
+    let visible = start
+    let prior: u64 = 0
+    let cutoff: u64 = 0
+    loop {
+        let hits = lexical(query, visible + 1, corpus)?
+        let shown = if hits.len() > visible { visible } else { hits.len() }
+        if prior == 0 {
+            result.initial = shown
+            if shown > 0 { cutoff = hits[shown - 1].score }
+        } else {
+            result.extra += shown - prior
+            result.repeated += prior
+        }
+        for i in prior..shown {
+            if hits[i].id == target {
+                result.rank = i + 1
+                result.same_score = prior > 0 && hits[i].score == cutoff
+                return result
+            }
+        }
+        if hits.len() <= visible { return result }
+        let tied = hits[visible - 1].score == hits[visible].score
+        if prior == 0 { result.first_tied = tied }
+        if tied { result.ties += 1 }
+        result.clicks += 1
+        prior = shown
+        visible += 10
+    }
+}
+
+test "lookahead is hidden and a second expansion repeats the entire previous page" {
+    let corpus: Vec<Passage> = []
+    for i in 0..21 { corpus.push(passage("p${100 + i}", "tap")) }
+    let hidden = exposure("tap", corpus, "p110", 10)?
+    assert hidden.rank == 11 && hidden.extra == 10 && hidden.repeated == 10
+    assert hidden.clicks == 1 && hidden.ties == 1 && hidden.same_score
+    let last = exposure("tap", corpus, "p120", 10)?
+    assert last.rank == 21 && last.extra == 11 && last.repeated == 30
+    assert last.clicks == 2 && last.ties == 2
+    let missing = exposure("tap", corpus[0..20], "p120", 10)?
+    assert missing.rank == 0 && missing.extra == 10 && missing.clicks == 1
+    let empty = exposure("basin", corpus, "p120", 10)?
+    assert empty.initial == 0 && empty.clicks == 0 && empty.rank == 0
+}
+
+@derive(Copy)
+priv struct Coverage {
+    first: u64 = 0
+    five: u64 = 0
+    ten: u64 = 0
+    tied_first: u64 = 0
+    tied_five: u64 = 0
+    tied_ten: u64 = 0
+    found: u64 = 0
+}
+
+// Only the mapping changes. Keep each text and its judgment together.
+priv fn assign_ids(mut corpus: Vec<Passage>, shift: u64) -> Map<str, str> {
+    let ids: Map<str, str> = Map.new()
+    for i in 0..corpus.len() {
+        let original = corpus[i].id.clone()
+        corpus[i].id = "p${(i + shift) % corpus.len() + 1}"
+        ids.insert(move original, corpus[i].id.clone())
+    }
+    move ids
+}
+
+priv fn rotation(shift: u64) -> Coverage fails { InputError } {
+    let corpus = reserve_sources()
+    let ids = assign_ids(mut corpus, shift)
+    let c = Coverage {}
+    for q in reserve_questions() {
+        let target = ids.get(q.source) ?? { fail .EmptyId }
+        let hits = lexical(q.question, corpus.len(), corpus)?
+        for i in 0..hits.len() {
+            if hits[i].id != target { continue }
+            c.found += 1
+            if i == 0 { c.first += 1 }
+            if i < 5 { c.five += 1 }
+            if i < 10 { c.ten += 1 }
+            if hits[i].score == hits[0].score { c.tied_first += 1 }
+            if i < 5 || hits[i].score == hits[4].score { c.tied_five += 1 }
+            if i < 10 || hits[i].score == hits[9].score { c.tied_ten += 1 }
+            break
+        }
+    }
+    c
+}
+
+priv fn check_shifts(start: u64, first: [u64], five: [u64]) fails { InputError } {
+    for i in 0..first.len() {
+        let c = rotation(start + i)?
+        assert c.first == first[i] && c.five == five[i]
+        assert c.tied_first == 19 && c.tied_five == 38 && c.tied_ten == 41
+        assert c.found == 44
+    }
+}
+
+// Separate VM budgets, collectively covering all 25 cyclic shifts.
+test "festival shifts 0 to 4" { check_shifts(0, [11,12,10,12,9], [32,29,26,28,28])? }
+test "festival shifts 5 to 9" { check_shifts(5, [9,11,12,11,12], [24,22,22,23,25])? }
+test "festival shifts 10 to 14" { check_shifts(10, [10,10,10,12,11], [24,22,24,24,24])? }
+test "festival shifts 15 to 19" { check_shifts(15, [12,13,16,11,12], [24,26,24,27,27])? }
+test "festival shifts 20 to 24" { check_shifts(20, [11,11,12,11,11], [26,27,27,28,29])? }
+
+test "festival CLI expansion recovers seven sources and exhausts six misses" {
+    let corpus = reserve_sources()
+    let ids = assign_ids(mut corpus, 0)
+    let first: u64 = 0
+    let recovered: u64 = 0
+    let same: u64 = 0
+    let extra: u64 = 0
+    let repeated: u64 = 0
+    let absent: Vec<str> = []
+    for q in reserve_questions() {
+        let id = ids.get(q.source)?
+        let e = exposure(q.question, corpus, id, 10)?
+        if e.rank == 0 { absent.push(q.source.clone()) }
+        else if e.clicks == 0 { first += 1 }
+        else {
+            recovered += 1
+            if e.same_score { same += 1 }
+        }
+        extra += e.extra
+        repeated += e.repeated
+    }
+    assert first == 37 && recovered == 7 && same == 4
+    assert extra == 84 && repeated == 140
+    assert absent == ["R04", "R06", "R07", "R07", "R18", "R22"]
+}

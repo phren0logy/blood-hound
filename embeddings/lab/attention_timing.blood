@@ -1,0 +1,44 @@
+namespace embeddings
+
+// Standalone synthetic timing entry. No weights or tokenizer.
+pub fn main() fails { MatrixError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let sizes: Vec<u64> = if args.is_empty() { [64,128,256,512] } else {
+            assert args.len() == 1 && args[0] == "capacity"
+            [4096]
+        }
+        for n in sizes {
+            // Equal numbers of positive and negative rows. Scaled dot products
+            // are +/-1 because 256 * (1/4)^2 / sqrt(256) = 1.
+            let q = Matrix.from_vec(n,2048,Vec.from_fn(n*2048) { i =>
+                if i/2048%2 == 0 { 0.25 } else { -0.25 }
+            },ENCODE_BYTES)?
+            let k = Matrix.from_vec(n,512,Vec.from_fn(n*512) { i =>
+                if i/512%2 == 0 { 0.25 } else { -0.25 }
+            },ENCODE_BYTES)?
+            let v = Matrix.from_vec(n,512,Vec.from_fn(n*512) { i =>
+                let x = (i%512+1).to_f32()
+                if i/512%2 == 0 { x } else { -x }
+            },ENCODE_BYTES)?
+            let start = std.sys.Clock.now()
+            let result = full_attention(q,k,v,256,ENCODE_BYTES)?
+            let elapsed = std.sys.Clock.now() - start
+            assert result.rows() == n && result.width() == 2048
+            for i in 0..n {
+                // The two softmax masses differ by tanh(1).
+                let factor: f64 = if i%2 == 0 { 0.7615941559557649 } else { -0.7615941559557649 }
+                let row = result.row(i)?
+                for c in 0..2048 {
+                    let channel = (c/1024)*256 + c%256 + 1
+                    assert row[c] == (factor * channel.to_f64()).to_f32()
+                }
+            }
+            std.sys.Stdio.eprintln("tokens=$n attention_ns=$elapsed")
+            if n == 4096 {
+                // Six of the twelve layers run full attention, sequentially.
+                std.sys.Stdio.eprintln("projected_six_calls_ns=${elapsed*6}")
+            }
+        }
+    }
+}

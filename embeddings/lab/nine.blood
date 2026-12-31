@@ -1,0 +1,98 @@
+namespace embeddings
+priv fn nine_specs() -> Vec<TensorSpec> {
+    let specs: Vec<TensorSpec> = [tensor("language_model.embed_tokens.weight", [248320,4096]), tensor("language_model.norm.weight", [4096])]
+    for i in 0..32 {
+        let layer = "language_model.layers.$i"
+        specs.push(tensor("$layer.input_layernorm.weight", [4096]))
+        specs.push(tensor("$layer.post_attention_layernorm.weight", [4096]))
+        specs.push(tensor("$layer.mlp.down_proj.weight", [4096,12288]))
+        specs.push(tensor("$layer.mlp.up_proj.weight", [12288,4096]))
+        specs.push(tensor("$layer.mlp.gate_proj.weight", [12288,4096]))
+        if i % 4 != 3 {
+            let a = "$layer.linear_attn"
+            specs.push(tensor("$a.A_log", [32]))
+            specs.push(tensor("$a.dt_bias", [32]))
+            specs.push(tensor("$a.conv1d.weight", [8192,1,4]))
+            specs.push(tensor("$a.in_proj_a.weight", [32,4096]))
+            specs.push(tensor("$a.in_proj_b.weight", [32,4096]))
+            specs.push(tensor("$a.in_proj_qkv.weight", [8192,4096]))
+            specs.push(tensor("$a.in_proj_z.weight", [4096,4096]))
+            specs.push(tensor("$a.norm.weight", [128]))
+            specs.push(tensor("$a.out_proj.weight", [4096,4096]))
+        } else {
+            let a = "$layer.self_attn"
+            specs.push(tensor("$a.k_norm.weight", [256]))
+            specs.push(tensor("$a.q_norm.weight", [256]))
+            specs.push(tensor("$a.k_proj.weight", [1024,4096]))
+            specs.push(tensor("$a.v_proj.weight", [1024,4096]))
+            specs.push(tensor("$a.q_proj.weight", [8192,4096]))
+            specs.push(tensor("$a.o_proj.weight", [4096,4096]))
+        }
+    }
+    for i in 0..27 {
+        let block = "visual.blocks.$i"
+        for name in ["norm1","norm2"] {
+            specs.push(tensor("$block.$name.bias", [1152]))
+            specs.push(tensor("$block.$name.weight", [1152]))
+        }
+        affine(mut specs, "$block.attn.proj", 1152, 1152)
+        affine(mut specs, "$block.attn.qkv", 3456, 1152)
+        affine(mut specs, "$block.mlp.linear_fc1", 4304, 1152)
+        affine(mut specs, "$block.mlp.linear_fc2", 1152, 4304)
+    }
+    affine(mut specs, "visual.merger.linear_fc1", 4608, 4608)
+    affine(mut specs, "visual.merger.linear_fc2", 4096, 4608)
+    specs.push(tensor("visual.merger.norm.bias", [1152]))
+    specs.push(tensor("visual.merger.norm.weight", [1152]))
+    specs.push(tensor("visual.patch_embed.proj.bias", [1152]))
+    specs.push(tensor("visual.patch_embed.proj.weight", [1152,3,2,16,16]))
+    specs.push(tensor("visual.pos_embed.weight", [2304,1152]))
+    move specs
+}
+
+priv const NINE_BYTES: u64 = 33570869768
+priv const NINE_SHA: str = "cdfa1cfdbd123370556b1051e3e91f3cd9ff85df04ea0aa852567ac828a5ee0e"
+
+priv fn nine_header(header: [u8]) -> Map<str,Entry> fails { TensorError } {
+    if header.len() != 89672 || std.bytes.load_u64_le(header,0) != 89664 { fail .Header }
+    parse_header(header[8..89672],nine_specs(),89672,NINE_BYTES) catch {
+        std.json.Bad { .. } => { fail .Header }
+        _ => ?
+    }
+}
+
+priv fn read_part(fd: std.os.Fd, start: u64, count: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, TensorError } {
+    if count == 0 || count > 201326592 || start > NINE_BYTES-count { fail .Layout }
+    let bytes = std.bytes.Bytes.with_capacity(count)
+    if std.sys.Fs.read_at(fd,start,count,mut bytes)? != count { fail .Layout }
+    bytes.into_vec()
+}
+
+priv fn file_digest(fd: std.os.Fd, length: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError, TensorError } {
+    if std.sys.Fs.size(fd)? != length { fail .Layout }
+    let sha = std.crypto.Sha256.new()
+    let offset: u64 = 0
+    while offset < length {
+        let bytes = read_part(fd,offset,std.num.min(8388608,length-offset))?
+        sha.update(bytes)
+        offset += bytes.len()
+    }
+    std.text.to_hex(sha.finish().to_vec())
+}
+
+priv fn nine_layer(fd: std.os.Fd, spans: Map<str,Entry>, i: u64) -> Layer needs { std.sys.Fs } fails { std.sys.IoError, TensorError, MatrixError } {
+    if i >= 32 { fail .Inventory }
+    let prefix = "language_model.layers.$i."
+    let bytes = std.bytes.Bytes.new()
+    let part: Map<str,Entry> = Map.new()
+    for spec in nine_specs() {
+        if !spec.name.starts_with(prefix) { continue }
+        let e = spans.get_view(spec.name) ?? { fail .Missing }
+        let start = bytes.len()
+        let count = e.end-e.start
+        if count > 201326592 || std.sys.Fs.read_at(fd,e.start,count,mut bytes)? != count { fail .Layout }
+        part.insert(spec.name.clone(),Entry { start, end: bytes.len(), dtype:"F32", shape:spec.shape.clone() })
+    }
+    let t = Tensors { file:bytes.into_vec(),spans:move part }
+    read_layer(t,i,64,i%4 != 3,201326592)?
+}

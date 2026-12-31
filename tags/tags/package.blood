@@ -1,0 +1,10 @@
+Package {
+    name: "tags"
+    version: "0.1.0"
+    caps: [.Stdio, .Random, .Fs, .Env]
+    test_caps: [.Clock, .Scheduler, .Fs, .Env]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+    deps: [Dep { name: "circulation", source: .Git { url: "https://github.com/phren0logy/blood-circulation.git", rev: "969b4e2a019178e34cda0b82a0d0138ed9090801" } }, Dep { name: "ranking", caps: [] }, Dep { name: "retrieval", caps: [] }]
+}

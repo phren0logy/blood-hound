@@ -1,0 +1,92 @@
+namespace worker
+
+priv fn axis(role: embeddings.Role, x: f32) -> embeddings.Embedding
+    fails { embeddings.MatrixError, embeddings.EmbeddingError } {
+    let matrix = embeddings.Matrix.from_vec(1, 2, [x, 0.0], 8)?
+    embeddings.Embedding.new(move matrix, embeddings.Metadata {
+        role, positions: [0], truncated: false, model_revision: "fixture", space_id: "fibril-axis"
+    })?
+}
+
+test "borrowed passage IDs order tied hits and reject a duplicate below the cutoff" {
+    let q = axis(.Query, 1.0)?
+    let high = axis(.Document, 1.0)?
+    let low = axis(.Document, -1.0)?
+    let first = ranking.Passage { id: "p9", text: "north" }
+    let second = ranking.Passage { id: "p10", text: "west" }
+    let last = ranking.Passage { id: "p1", text: "south" }
+    let pool = [paired(first, high), paired(second, high), paired(last, low)]
+    let hits = ranking.rerank(borrowed(q), 3, pool)?
+    assert hits.len() == 3 && hits[0].id == "p10" && hits[1].id == "p9" && hits[2].id == "p1"
+    assert hits[0].score == 1.0 && hits[1].score == 1.0 && hits[2].score == -1.0
+    let limited = ranking.rerank(borrowed(q), 1, pool)?
+    assert limited.len() == 1 && limited[0].id == "p10"
+    let duplicate = ranking.Passage { id: first.id.clone(), text: "south" }
+    let bad = [paired(first, high), paired(second, high), paired(duplicate, low)]
+    assert try { let _ = ranking.rerank(borrowed(q), 1, bad)?; false }
+        catch { ranking.InputError.DuplicateId => true, _ => ? }
+}
+
+test "nonadjacent equal documents retain all IDs and match independent scoring" {
+    let q = axis(.Query, 1.0)?
+    let a = ranking.Passage { id: "p2", text: "A" }
+    let b = ranking.Passage { id: "p3", text: "B" }
+    let c = ranking.Passage { id: "p10", text: "A" }
+    let pool = [a, b, c]
+    let docs = documents(pool)
+    assert docs.first == [0, 1] && docs.slots == [0, 1, 0]
+    let vectors = [axis(.Document, 1.0)?, axis(.Document, -1.0)?]
+    let hits = rank(q, pool, docs, vectors)?
+    let x = axis(.Document, 1.0)?
+    let y = axis(.Document, -1.0)?
+    let z = axis(.Document, 1.0)?
+    let reference = ranking.rerank(borrowed(q), 3, [paired(pool[0], x), paired(pool[1], y), paired(pool[2], z)])?
+    assert hits.len() == 3 && hits[0].id == "p10" && hits[1].id == "p2" && hits[2].id == "p3"
+    for i in 0..3 {
+        assert hits[i].id == reference[i].id && hits[i].score == reference[i].score
+    }
+    pool[2].id = "p2"
+    assert try { let _ = rank(q, pool, docs, vectors)?; false }
+        catch { ranking.InputError.DuplicateId => true, _ => ? }
+}
+
+test "exact Unicode document bytes alone determine reuse for this request" {
+    let body = ""
+    for i in 0..455 { std.text.push_scalar(mut body, 0x1d160) }
+    let pool = [ranking.Passage { id: "p1", text: body.clone() }, ranking.Passage { id: "p2", text: body.clone() }]
+    assert documents(pool).first == [0]
+    assert documents(pool).slots == [0, 0]
+    pool[1].text = body[4..].clone()
+    std.text.push_scalar(mut pool[1].text, 0x1d161)
+    assert documents(pool).first == [0, 1]
+    pool[0].text = "café"
+    pool[1].text = "cafe"
+    std.text.push_scalar(mut pool[1].text, 0x301)
+    assert documents(pool).first == [0, 1]
+}
+
+test "only explicit words delivers source text without a model" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/db")?
+        std.sys.Fs.make_dir_all("/notes")?
+        std.sys.write_text("/notes/visit.md", "# Hours\nThe pool opens at six.\n")?
+        for command in ["--init", "--store"] {
+            std.sys.Env.Test.clear_args()
+            std.sys.Env.Test.push_arg(command)
+            std.sys.Env.Test.push_arg("/db")
+            if command == "--store" {
+                std.sys.Stdio.Capture.feed_text("create 0 file local - visit\ncreate-tag 1 0 trip\nquit\n")
+            }
+            assert tags.run_cli()? == 0
+        }
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.feed_text("#trip pool\n")
+        assert answers(["answers", "/db", "22", "/notes", "0", "visit.md"])? == 3
+        assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("local-search words")
+        std.sys.Stdio.Capture.feed_text("#trip pool\n")
+        assert answers(["words", "/db", "22", "/notes", "0", "visit.md"])? == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.starts_with("p1 \"visit.md\" [8..30] \"Hours\"\nWord rank 1\n\"The pool opens at six.\"\nSHA-256 ")
+    }
+}

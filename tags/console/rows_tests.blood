@@ -1,0 +1,89 @@
+namespace console
+
+// The label of each listed row, without its mark and number.
+priv fn labels(app: tui.TestApp<picker.Act>) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in app.text().split("\n") {
+        if line.contains("#0 ") { out.push(line.split("#0 ")[1].trim().clone()) }
+    }
+    out
+}
+
+priv fn distinct(rows: [str]) -> bool {
+    for i in 0..rows.len() { for j in 0..i { if rows[i] == rows[j] { return false } } }
+    true
+}
+
+test "passages that share a few words stay distinct at every supported width" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/db")?
+        std.sys.Fs.make_dir_all("/notes")?
+        std.sys.write_text("/notes/a.md", "# Harbour doors\n\nThe red door is old today\n\nThe red gate is old today\n\nThe red gate is odd today\n")?
+        assert cli("--init", "")? == ""
+        assert cli("--store", "create 0 file local - one\ncreate-tag 1 0 home\nquit\n")?.ends_with("rev 3\n")
+        let browser = tags.browser("/db", ["/notes", "0", "a.md"])
+        let p = picker.State { active: true, notes: true }
+        let s = screen(p)
+        let app = tui.TestApp.new<picker.Act>(120, 30)
+        feed(mut p, mut s, mut app, "#home red\r", mut browser)
+        feed(mut p, mut s, mut app, DOWN, mut browser)
+        for _ in 0..3 {
+            for step in 0..81 {
+                app.resize((120 - step).to_u16(), if step % 2 == 0 { 18 } else { 30 })
+                // An empty read only takes the new size, as the real loop does.
+                feed(mut p, mut s, mut app, "", mut browser)
+                let seen = labels(app)
+                assert seen.len() == 3 && distinct(seen)
+            }
+            // Relay keeps a narrower list beside an open passage.
+            app.resize(100, 30)
+            feed(mut p, mut s, mut app, "\r", mut browser)
+            let beside = labels(app)
+            assert beside.len() == (if picker.layout(p) == .Relay { 3 } else { 0 }) && distinct(beside)
+            feed(mut p, mut s, mut app, "\u{1b}[27u", mut browser)
+            feed(mut p, mut s, mut app, LAYOUT, mut browser)
+        }
+        // The row still opens its own passage at the smallest size.
+        app.resize(40, 18)
+        let .Some(r) = p.results else { assert false; return }
+        let place = r.rows[1].place.clone()
+        feed(mut p, mut s, mut app, "\r", mut browser)
+        let range = place.split(" ")[1].clone()
+        assert p.cursor == 1 && p.preview is .Some(text) && text.contains(range)
+        feed(mut p, mut s, mut app, "\u{1b}[27u", mut browser)
+        assert labels(app).len() == 3
+        // Closing the notes takes their words and ranges off the screen.
+        feed(mut p, mut s, mut app, "\u{12}", mut browser)
+        app.resize(44, 18)
+        paint(p, mut s, mut app)
+        assert !p.notes && labels(app).is_empty() && !app.contains("today") && !app.contains("..")
+    }
+}
+
+test "rows with room keep their whole name" {
+    let row = tags.Row { item: .Some(0), title: "Doors", text: "The red door is old today", place: "a.md [9..34]" }
+    let near = tags.Row { text: "The red gate is old today", place: "a.md [36..61]", ..row.clone() }
+    assert row_labels([row.clone(), near.clone()], 33, .Unicode) == ["Doors · The red door is old today", "Doors · The red gate is old today"]
+    assert row_labels([row.clone(), near.clone()], 24, .Unicode) == ["…door is old today a.md [9..34]", "…gate is old today a.md [36..61]"]
+}
+
+test "a second page of passages names its own rows" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/db")?
+        let body = "# Harbour doors\n"
+        for i in 1..9 { body.push("\nThe red n$i is old today\n") }
+        std.sys.write_text("/db/a.md", body)?
+        assert cli("--init", "")? == ""
+        assert cli("--store", "create 0 file local - one\ncreate-tag 1 0 home\nquit\n")?.ends_with("rev 3\n")
+        let browser = tags.browser("/db", ["/db", "0", "a.md"])
+        let p = picker.State { active: true, notes: true }
+        let s = screen(p)
+        let app = tui.TestApp.new<picker.Act>(40, 18)
+        feed(mut p, mut s, mut app, "#home red\r", mut browser)
+        let first = labels(app)
+        feed(mut p, mut s, mut app, "\u{1b}[6~", mut browser)
+        let second = labels(app)
+        assert p.cursor == 6 && first.len() == 6 && second.len() == 2 && distinct(first) && distinct(second)
+        assert second[0].starts_with("…n7 ") && second[1].starts_with("…n8 ")
+    }
+}

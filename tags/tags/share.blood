@@ -1,0 +1,302 @@
+namespace tags
+
+// One person carries a file between two catalogues. It holds only the history
+// of the tags they name. Each side reviews first and confirms with a code.
+// Change the number whenever the files Hound writes or accepts change.
+// Other versions can then say why they refuse, instead of calling it damage.
+priv const PARCEL: str = "fibril-tags-1"
+priv const PARCEL_LIMIT: u64 = 1048576
+
+priv fn code(text: str) -> str {
+    let digest = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(text)))
+    digest[..12].clone()
+}
+
+// A tag's own history says how it is spelled. Everything else says what is
+// tagged, and stays here.
+priv fn about_tags(op: Operation) -> bool {
+    (op.verb == "assign" && op.tag == op.id && op.object.is_empty()) || op.verb == "alias" || op.verb == "rename" || op.verb == "merge"
+}
+
+priv struct Parcel { review: str, text: str }
+
+priv fn parcel(c: Catalogue, names: Vec<str>) -> Parcel fails { Refusal } {
+    let slots: Vec<u64> = []
+    for name in names { slots.push(resolve(c, name) ?? { fail Refusal { reason: "unknown tag ${tag_label(name)}" } }) }
+    let .Some(ops) = history(c) else { fail Refusal { reason: "unreadable history" } }
+    let ids: Vec<str> = []
+    let called: Map<str, str> = Map.new()
+    let lines: Vec<str> = []
+    for op in ops {
+        let .Some(t) = tag_id(c, op.tag) else { continue }
+        if !slots.contains(t) { continue }
+        if op.tag == op.id && !about_tags(op) {
+            fail Refusal { reason: "${tag_label(op.name)} was made by an older version and names an item. Make a new tag to carry instead" }
+        }
+        if !about_tags(op) { continue }
+        ids.push(op.id.clone())
+        let name = tag_label(op.name)
+        if op.verb == "assign" { called.insert(op.id.clone(), name.clone()) }
+        let old = called.get(op.tag) ?? op.tag.clone()
+        lines.push(match op.verb {
+            "assign" => "tag $name",
+            "alias" => "$old is also called $name",
+            "rename" => "$old is renamed $name",
+            _ => "$old is merged into ${called.get(op.survivor) ?? op.survivor.clone()}",
+        })
+        if op.verb == "rename" { called.insert(op.tag.clone(), move name) }
+    }
+    let .Some(batch) = select_ops(c, ids) else { fail Refusal { reason: "unreadable history" } }
+    let copy = circulation.Replica.new(0)
+    let _ = copy.apply(batch) ?? { fail Refusal { reason: "unreadable history" } }
+    let text = "$PARCEL\n${copy.snapshot()}\n"
+    if text.len() > PARCEL_LIMIT { fail Refusal { reason: "these tags have too much history for one file" } }
+    Parcel { review: std.text.join(lines, "\n"), text }
+}
+
+// The first line is only a label. A damaged digit looks the same as another
+// version, so this chooses the words of a refusal and nothing else.
+priv fn other_format(text: str) -> bool {
+    let rest = text.strip_prefix(TAG_FILE) ?? { return false }
+    let line = rest.split_once("\n") ?? { return false }
+    let number = line.before
+    number != "1" && !number.is_empty() && number.len() <= 4 && std.bytes.of_str(number).all({ b => b >= 48 && b <= 57 })
+}
+
+// Tags only, from a file this version would have written itself. A clock near
+// its limit would leave the receiver unable to save its next edit.
+priv fn opened(text: str) -> Catalogue fails { Refusal } {
+    let damaged = Refusal { reason: "this is not a Hound tag file, or it is damaged" }
+    if other_format(text) { fail Refusal { reason: "this file is marked as another version of the Hound tag format. Use the same version of Hound on both devices, then make the file again" } }
+    if text.len() > PARCEL_LIMIT || !text.starts_with("$PARCEL\n") || !text.ends_with("\n") { fail damaged }
+    let start = PARCEL.len() + 1
+    if start + 1 >= text.len() { fail damaged }
+    let body = text[start..text.len()-1].clone()
+    let clock = try { std.json.Cursor.new(body).field("clock")?.as_u64()? } catch { std.json.Bad { .. } => fail damaged }
+    if clock > std.u32.MAX.to_u64() { fail damaged }
+    let replica = circulation.Replica.restore(body) ?? { fail damaged }
+    if replica.writer_id() != 0 || replica.entry_count() == 0 || replica.snapshot() != body { fail damaged }
+    let c = Catalogue { journal: Journal { replica: move replica } }
+    let .Some(ops) = history(c) else { fail damaged }
+    // Sound, so not damage. Earlier versions wrote files like this.
+    if !ops.all({ op => about_tags(op) }) { fail Refusal { reason: "this file names items as well as tags, which Hound does not accept. Update Hound on the other device, then make the file again" } }
+    c
+}
+
+priv fn known_ids(tag: Tag) -> Vec<str> {
+    let ids = tag.ids.clone()
+    for id in tag.retired { ids.push(id.clone()) }
+    ids
+}
+
+priv fn spellings(tag: Tag) -> str {
+    let names = [tag_label(name) for name in tag.aliases]
+    names.sort_by { a, b => a.cmp(b) }
+    "${tag_label(tag.name)}${if names.is_empty() { "" } else { " (also ${std.text.join(names, ", ")})" }}"
+}
+
+priv fn tag_names(c: Catalogue, i: u64) -> str {
+    let names = [tag_label(c.tags[t].name) for t in c.objects[i].tags]
+    names.sort_by { a, b => a.cmp(b) }
+    std.text.join(names, ", ")
+}
+
+// Compare the two results, not the changes in the file. That also shows a
+// received rename or merge that alters tags already in use here.
+priv fn effects(before: Catalogue, after: Catalogue) -> Vec<str> {
+    let lines: Vec<str> = []
+    for tag in after.tags {
+        let ids = known_ids(tag)
+        let mine: Vec<str> = []
+        let had: u64 = 0
+        for old in before.tags {
+            let known = known_ids(old)
+            if known.any({ id => ids.contains(id) }) { mine.push(spellings(old)); had += known.len() }
+        }
+        let now = spellings(tag)
+        if mine.is_empty() { lines.push("new tag $now") }
+        else if mine.len() > 1 { lines.push("${std.text.join(mine, " and ")} become one tag $now") }
+        else if mine[0] != now { lines.push("${mine[0]} becomes $now") }
+        else if had < ids.len() { lines.push("your $now is now the same tag as theirs") }
+    }
+    for i in 0..before.objects.len() {
+        let (old, now) = (tag_names(before, i), tag_names(after, i))
+        if old != now { lines.push("item #$i changes from [$old] to [$now]") }
+    }
+    lines
+}
+
+priv struct Received { review: Vec<str>, code: str, after: Catalogue }
+
+priv fn received(c: Catalogue, text: str) -> Received fails { Refusal } {
+    let theirs = opened(text)?
+    let conflict = Refusal { reason: "this file conflicts with your catalogue" }
+    let batches = theirs.journal.replica.batches_for(c.journal.replica, theirs.journal.replica.entry_count()) ?? { fail conflict }
+    let after = c.clone()
+    for batch in batches { if deliver(mut after, batch).is_none() { fail conflict } }
+    let review = effects(c, after)
+    if review.is_empty() { review.push(if batches.is_empty() { "nothing new" } else { "history only, with no visible change" }) }
+    Received { review: move review, code: code("${c.journal.replica.snapshot()}\n$text"), after: move after }
+}
+
+priv fn accept(path: str, text: str, approved: str) -> Publication needs { std.sys.Fs } fails { Refusal } {
+    let guard = std.sys.Fs.try_lock_path(path) ?? { return .Refused }
+    let .Some(lock) = guard else { fail Refusal { reason: "catalogue busy" } }
+    defer std.sys.Fs.Lock.release(move lock)
+    let .Some(c) = open_store(path) else { fail Refusal { reason: "missing or damaged catalogue" } }
+    let r = received(c, text)?
+    if r.code != approved { fail Refusal { reason: "the file or your tags changed; review it again" } }
+    if r.after.revision == c.revision { return .Saved }
+    publish(path, r.after)
+}
+
+// The complete file appears under its name or not at all, readable only by its
+// owner. A shell redirect would empty an older file before Hound could refuse.
+priv fn write_new(path: str, text: str) needs { std.sys.Fs } fails { Refusal } {
+    let staged = std.sys.AtomicFile.create(path, 384) ?? { fail Refusal { reason: "cannot create a file there" } }
+    let (temp, fd) = std.sys.AtomicFile.into_parts(move staged)
+    defer { std.sys.Fs.remove_os(temp) ?? {} }
+    let written = try {
+        std.sys.Fs.write_all(fd, std.bytes.of_str(text))?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    let closed = try std.sys.Fs.close(move fd)
+    if written is .Err(_) || closed is .Err(_) { fail Refusal { reason: "the file could not be written" } }
+    std.sys.Fs.link_os(temp, std.path.OsPath.from_str(path)) catch {
+        std.sys.IoError { kind: .Exists, .. } => fail Refusal { reason: "that file already exists; choose a new name" },
+        std.sys.IoError { .. } => fail Refusal { reason: "cannot create a file there; try a folder on this computer's own disk" },
+    }
+}
+
+// A tag file on a screen, before it is written here or accepted from another
+// device. Only a separate approval of exactly this review goes ahead. The whole
+// text is kept to compare then, because the code is short enough to collide.
+pub struct TagFile { pub review: str, pub path: str, pub code: str, pub incoming: bool, tag: str, text: str }
+
+pub fn outgoing(mut b: Browser, folder: str, tag: str) -> Result<TagFile, Results> needs { std.sys.Fs } {
+    if !current(mut b) { return .Err(changed(b)) }
+    if !directory(folder) { return .Err(unwritten("Hound has no folder to write to")) }
+    match try parcel(b.catalogue, [tag.clone()]) {
+        .Ok(p) => {
+            let code = code(p.text)
+            .Ok(TagFile { review: p.review.clone(), path: std.path.join(folder, "$TAG_FILE$code.txt"), code, incoming: false, tag: tag.clone(), text: p.text.clone() })
+        },
+        .Err(refused) => .Err(unwritten(refused.reason)),
+    }
+}
+
+priv const TAG_FILE: str = "fibril-tags-"
+
+// Names only. Nothing is opened until one is chosen.
+pub fn tag_files(folder: str) -> Results needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    if directory(folder) {
+        for entry in std.sys.Fs.list(folder) ?? { [] } {
+            if entry.name.starts_with(TAG_FILE) && entry.name.ends_with(".txt") { names.push(entry.name.clone()) }
+        }
+    }
+    names.sort()
+    if names.is_empty() { return Results { status: "No tag files here", help: "Move one from your other device to ${tag_label(folder)}, keeping its $TAG_FILE… name, then look again." } }
+    Results { status: "Enter  Review a file · nothing is saved yet", rows: [Row { title: name.clone() } for name in names] }
+}
+
+priv fn tag_file(path: str) -> str needs { std.sys.Fs } {
+    (std.sys.Fs.read_regular_bounded_nofollow(path, PARCEL_LIMIT) ?? { std.bytes.Bytes.new() }).to_str() ?? ""
+}
+
+// `released` is the BLAKE3 of the bytes someone already approved for release, or
+// empty. It is checked on the bytes reviewed here, and it approves no tags.
+pub fn incoming(mut b: Browser, path: str, released: str = "") -> Result<TagFile, Results> needs { std.sys.Fs } {
+    if !current(mut b) { return .Err(changed(b)) }
+    let text = tag_file(path)
+    if !released.is_empty() && std.enc.hex_32(std.hash.blake3(std.bytes.of_str(text))) != released {
+        return .Err(unsaved("this is not the file that was released to you"))
+    }
+    match try received(b.catalogue, text) {
+        .Ok(r) => .Ok(TagFile { review: std.text.join(r.review, "\n"), path: path.clone(), code: r.code.clone(), incoming: true, tag: "", text: move text }),
+        .Err(refused) => .Err(unsaved(refused.reason)),
+    }
+}
+
+// The tags on one draft, to choose the one to carry. The draft is only read.
+pub fn draft_tags(mut b: Browser, draft: str) -> Results needs { std.sys.Fs } {
+    if !current(mut b) { return changed(b) }
+    let .Some(i) = draft_at(b, draft) else { return unwritten("the draft is no longer in the catalogue") }
+    let names = [b.catalogue.tags[t].name.clone() for t in b.catalogue.objects[i].tags]
+    names.sort()
+    if names.is_empty() { return Results { status: "This draft has no tags", help: "Add one first, then carry it." } }
+    Results { status: "Enter  Review a tag · nothing is written yet", rows: [Row { title: "#$name" } for name in names] }
+}
+
+pub fn has_draft(b: Browser, draft: str) -> bool { draft_at(b, draft).is_some() }
+
+priv fn draft_at(b: Browser, draft: str) -> Option<u64> {
+    let i = by_id(b.catalogue, draft)?
+    if b.catalogue.objects[i].kind == "draft" { .Some(i) } else { .None }
+}
+
+// What came of an approval. Unknown means a save may not have finished.
+@derive(Copy, Eq)
+pub enum Outcome { Done, Refused, Unknown }
+
+// Do what the review said, or nothing.
+pub fn approve(mut b: Browser, f: TagFile) -> (Outcome, Results) needs { std.sys.Fs } {
+    if !current(mut b) { return (.Refused, changed(b)) }
+    let done: Result<(Outcome, Results), Refusal> = try {
+        if f.incoming {
+            if tag_file(f.path) != f.text { fail Refusal { reason: "the file changed; review it again" } }
+            let saved = accept(std.path.join(b.dir, "catalogue.fibril"), f.text, f.code)?
+            // The notes were granted for the tags as they were.
+            let same = current(mut b)
+            match saved {
+                .Saved => (Outcome.Done, Results { status: "Tags saved", help: if same { "Nothing here had to change." } else { "Search again to browse them. Any open notes are closed." } }),
+                .Refused => fail Refusal { reason: "Your catalogue is unchanged" },
+                .Uncertain => (Outcome.Unknown, Results { status: "The save may not have finished", help: "Open the file again to check." }),
+            }
+        } else {
+            let p = parcel(b.catalogue, [f.tag.clone()])?
+            if p.text != f.text { fail Refusal { reason: "the tag changed; review it again" } }
+            write_new(f.path, p.text)?
+            (Outcome.Done, Results { status: "Tag file written", help: "${tag_label(f.path)}\nMove it to your other device yourself, then review it there." })
+        }
+    }
+    match done {
+        .Ok(said) => said,
+        .Err(refused) => (.Refused, if f.incoming { unsaved(refused.reason) } else { unwritten(refused.reason) }),
+    }
+}
+
+priv fn unwritten(reason: str) -> Results { Results { status: "No file was written", help: reason.clone() } }
+priv fn unsaved(reason: str) -> Results { Results { status: "Nothing was saved", help: reason.clone() } }
+
+// Replies go to stdout. Refusals go to stderr with nothing on stdout.
+priv fn carry(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(args[1], "catalogue.fibril")
+    let sending = args[0] == "--share" || args[0] == "--send"
+    let text = if sending { "" } else { (std.sys.Stdio.read_all_bytes(PARCEL_LIMIT) ?? { std.bytes.Bytes.new() }).to_str() ?? "" }
+    let out = try {
+        if args[0] == "--accept" {
+            match accept(path, text, args[2])? {
+                .Saved => "saved",
+                .Refused => fail Refusal { reason: "not saved; your catalogue is unchanged" },
+                .Uncertain => fail Refusal { reason: "the save may not have finished; run --receive again to check" },
+            }
+        } else {
+            let .Some(c) = open_store(path) else { fail Refusal { reason: "missing or damaged catalogue" } }
+            if sending {
+                let skip: u64 = if args[0] == "--send" { 4 } else { 2 }
+                let p = parcel(c, [args[i].clone() for i in skip..args.len()])?
+                if skip == 2 { "${p.review}\ncode ${code(p.text)}" }
+                else if args[2] == code(p.text) { write_new(args[3], p.text)?; "wrote ${tag_label(args[3])}" }
+                else { fail Refusal { reason: "these tags changed or the code is wrong; review them again with --share" } }
+            } else {
+                let r = received(c, text)?
+                "${std.text.join(r.review, "\n")}\ncode ${r.code}"
+            }
+        }
+    }
+    match out {
+        .Ok(reply) => { std.sys.Stdio.write_out("$reply\n")?; 0 },
+        .Err(refused) => { std.sys.Stdio.eprintln(refused.reason); 5 },
+    }
+}

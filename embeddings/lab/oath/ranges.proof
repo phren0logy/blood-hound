@@ -1,0 +1,57 @@
+import loops
+theorem step_cap(k: Nat, n: Nat, h: capacity(k) == n) ->
+    capacity(Succ(k)) == bit1(n) {
+    cong(bit1,h)
+}
+theorem octet(k: Nat, n: Nat, h: capacity(k) == n) ->
+    capacity(8+k) == bit1(bit1(bit1(bit1(bit1(bit1(bit1(bit1(n)))))))) {
+    let a = step_cap(k,n,h);
+    let b = step_cap(1+k,bit1(n),a);
+    let c = step_cap(2+k,bit1(bit1(n)),b);
+    let d = step_cap(3+k,bit1(bit1(bit1(n))),c);
+    let e = step_cap(4+k,bit1(bit1(bit1(bit1(n)))),d);
+    let f = step_cap(5+k,bit1(bit1(bit1(bit1(bit1(n))))),e);
+    let g = step_cap(6+k,bit1(bit1(bit1(bit1(bit1(bit1(n)))))),f);
+    step_cap(7+k,bit1(bit1(bit1(bit1(bit1(bit1(bit1(n))))))),g)
+}
+theorem max_word -> capacity(64) == 18446744073709551615 {
+    let a = octet(0,0,refl);
+    let b = octet(8,255,a);
+    let c = octet(16,65535,b);
+    let d = octet(24,16777215,c);
+    let e = octet(32,4294967295,d);
+    let f = octet(40,1099511627775,e);
+    let g = octet(48,281474976710655,f);
+    octet(56,72057594037927935,g)
+}
+
+def hit -> Run { returned(1) }
+def interval(lo: Bool, hi: Bool, rest: Run) -> Run {
+    branch(lo,branch(hi,hit,rest),rest)
+}
+theorem choose(c: Bool, a: Run, b: Run, x: Holds(normal(a)), y: Holds(normal(b))) ->
+    Holds(normal(branch(c,a,b))) {
+    cases c { True(t) => rw(t,x) False(f) => rw(f,y) }
+}
+theorem step(lo: Bool, hi: Bool, rest: Run, ok: Holds(normal(rest))) ->
+    Holds(normal(interval(lo,hi,rest))) {
+    choose(lo,branch(hi,hit,rest),rest,choose(hi,hit,rest,refl,ok),ok)
+}
+def tail(id: Nat) -> Run { interval(le(90,id),le(id,93),returned(0)) }
+def mid(id: Nat) -> Run { interval(le(58,id),le(id,63),tail(id)) }
+def rest(id: Nat) -> Run { interval(le(25,id),le(id,31),mid(id)) }
+def run(id: Nat) -> Run {
+    guard(le(id,capacity(64)),branch(le(id,14),hit,rest(id)))
+}
+theorem guarded(c: Bool, t: Run, h: Holds(c), ok: Holds(normal(t))) -> Holds(normal(guard(c,t))) { rw(h,ok) }
+
+theorem verified(id: Nat, h: Holds(both(le(0,id),le(id,18446744073709551615)))) ->
+    EqualRuns(fn(k: Nat) => run(id),fn(k: Nat) => run(id)) {
+    let a = step(le(90,id),le(id,93),returned(0),refl);
+    let b = step(le(58,id),le(id,63),tail(id),a);
+    let c = step(le(25,id),le(id,31),mid(id),b);
+    let ok = choose(le(id,14),hit,rest(id),refl,c);
+    let fits: Holds(le(id,capacity(64))) = rw(max_word,both_right(le(0,id),le(id,18446744073709551615),h));
+    let done = guarded(le(id,capacity(64)),branch(le(id,14),hit,rest(id)),fits,ok);
+    pair(0,pair(0,pair(done,pair(done,refl))))
+}

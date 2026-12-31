@@ -1,0 +1,208 @@
+namespace desktop
+
+@derive(Copy, Eq)
+priv enum FocusCase { Stale, Full, Resume, OnePoll, QueuedMerge, ClickResume, Cancel, Commit, Arrows, Held, NoLeave }
+
+priv fn check_focus(mode: FocusCase) needs { ui.WindowHost } fails { std.sys.IoError, std.os.Errno, tags.StoreFailure, std.Malformed, std.json.Bad } {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/db")?
+        assert picker_cli("--init", "")? == ""
+        let reply = picker_cli("--api", r#"{"version":1,"op":"register","revision":0,"app":"marrow","account":"test","key":"one"}"#)?
+        let id = std.json.Cursor.new(reply).field("objects")?.index(0)?.field("id")?.as_str()?
+        assert picker_cli("--store", "create 1 file local - seed\ncreate-tag 2 1 afé/Δ\ncreate-tag 4 1 café/Δ\nquit\n")?.ends_with("rev 6\n")
+        let p = picker.State { source: tags.selection("/db", id) }
+        picker.filter_rows(mut p)
+        let sh = ui.Window.headless(.Dark)
+        defer sh.close()
+        let scene = ui.Scene.new<picker.Act>(540.0, 420.0)
+        let browser: Option<tags.Browser> = .None
+        present_picker(p, mut sh, mut scene)
+        let k = key_event(ui.engine.EV_KEY, 107, 1)
+        let down = key_event(ui.engine.EV_KEY, 63233)
+        let apply = key_event(ui.engine.EV_KEY, 13, 1)
+        let blur = key_event(ui.engine.EV_BLUR, 0)
+        let focus = key_event(ui.engine.EV_FOCUS, 0)
+        let ime = mode == .Commit || mode == .Cancel
+        let first: Vec<ui.engine.HostEvent> = if mode == .Stale || ime { [k, down] } else { [k] }
+        route_batch(mut p, mut sh, mut scene, first, mut browser)
+        present_picker(p, mut sh, mut scene)
+        assert scene.focused() == field_id(p)
+        let full: Vec<ui.engine.HostEvent> = [
+            key_event(ui.engine.EV_TEXT, 99), key_event(ui.engine.EV_TEXT, 97),
+            key_event(ui.engine.EV_TEXT, 102), key_event(ui.engine.EV_TEXT, 233),
+            key_event(ui.engine.EV_TEXT, 47), key_event(ui.engine.EV_TEXT, 916), down, apply
+        ]
+        if mode == .NoLeave {
+            // Without a focus event this is also an intentional shorter name.
+            let before = std.sys.Fs.read("/db/catalogue.fibril")?
+            route_batch(mut p, mut sh, mut scene, full.items.slice(1, full.len()), mut browser)
+            assert p.query == "afé/Δ"
+            let .Some(i) = p.chosen else { assert false; return }
+            let .Some(src) = p.source else { assert false; return }
+            assert src.choices[i].name == "afé/Δ" && src.choices[i].id == id.replace(":1", ":3")
+            assert std.sys.Fs.read("/db/catalogue.fibril")? == before
+            // Follow main's write path for the same bytes as an intentional short query.
+            assert tags.attach(src, i) == "ok"
+            let get = r#"{"version":1,"op":"get","id":"ID"}"#.replace("ID", id)
+            let read = picker_cli("--api", get)?
+            let tag = std.json.Cursor.new(read).field("objects")?.index(0)?.field("tags")?.index(0)?
+            assert tag.field("id")?.as_str()? == id.replace(":1", ":3")
+            assert tag.field("name")?.as_str()? == "afé/Δ"
+            assert picker_cli("--store", "get 0\nquit\n")?.ends_with("[afé/Δ]\nrev 7\n")
+            return
+        }
+        if mode == .Arrows || mode == .Held {
+            let mods = if mode == .Held { ui.engine.MOD_REPEAT } else { 0 }
+            let up = key_event(ui.engine.EV_KEY, 63232, mods)
+            let next = key_event(ui.engine.EV_KEY, 63233, mods)
+            for arrow in [down, next, up, next] {
+                route_batch(mut p, mut sh, mut scene, [arrow], mut browser)
+                present_picker(p, mut sh, mut scene)
+                assert p.selection == .Selected && scene.focused() == field_id(p)
+                if arrow.a == 63232 { assert offers(p, "afé/Δ") }
+            }
+            assert offers(p, "café/Δ")
+            route_batch(mut p, mut sh, mut scene, [apply], mut browser)
+            let .Some(i) = p.chosen else { assert false; return }
+            let .Some(src) = p.source else { assert false; return }
+            assert tags.attach(src, i) == "ok"
+            let get = r#"{"version":1,"op":"get","id":"ID"}"#.replace("ID", id)
+            let read = picker_cli("--api", get)?
+            let obj = std.json.Cursor.new(read).field("objects")?.index(0)?
+            assert obj.field("id")?.as_str()? == id
+            let tag = obj.field("tags")?.index(0)?
+            assert tag.field("name")?.as_str()? == "café/Δ"
+            assert tag.field("id")?.as_str()? == id.replace(":1", ":5")
+            assert picker_cli("--store", "get 0\nquit\n")?.ends_with("[café/Δ]\nrev 7\n")
+            return
+        } else if ime {
+            let begin: Vec<ui.engine.HostEvent> = [key_event(ui.engine.EV_PREEDIT, 0, 1), apply]
+            route_batch(mut p, mut sh, mut scene, begin, mut browser)
+            assert p.selection == .Composing && p.chosen.is_none()
+            present_picker(p, mut sh, mut scene)
+            let exit = if mode == .Commit { ui.engine.EV_COMMIT } else { ui.engine.EV_PREEDIT }
+            let end: Vec<ui.engine.HostEvent> = [key_event(exit, 0), down, apply]
+            route_batch(mut p, mut sh, mut scene, end, mut browser)
+        } else if mode == .OnePoll || mode == .QueuedMerge {
+            let cycle: Vec<ui.engine.HostEvent> = [blur, focus, k]
+            for event in full { cycle.push(event) }
+            route_batch(mut p, mut sh, mut scene, cycle, mut browser)
+            assert p.query == "café/Δ"
+            if mode == .QueuedMerge {
+                let .Some(i) = p.chosen else { assert false; return }
+                let .Some(src) = p.source else { assert false; return }
+                assert src.choices[i].name == "café/Δ"
+                // main attaches only after the window closes. Retire the
+                // selected ID in that interval, leaving its name as an alias.
+                assert picker_cli("--store", "merge 6 café/Δ afé/Δ\nquit\n")?.ends_with("rev 7\n")
+                let before = std.sys.Fs.read_text("/db/catalogue.fibril")?
+                assert tags.attach(src, i) == "stale"
+                assert std.sys.Fs.read_text("/db/catalogue.fibril")? == before
+                assert picker_cli("--store", "get 0\nquit\n")?.ends_with("[]\nrev 7\n")
+                return
+            }
+        } else if mode == .Resume {
+            let cycle: Vec<ui.engine.HostEvent> = [blur, focus, down, apply, k]
+            route_batch(mut p, mut sh, mut scene, cycle, mut browser)
+            assert p.active && p.query.is_empty() && !p.closed && p.chosen.is_none()
+        } else {
+            let click: Vec<ui.engine.HostEvent> = [
+                ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: 0, a: 16, b: 16, t_ns: 1 },
+                ui.engine.HostEvent { kind: ui.engine.EV_UP, mods: 0, a: 16, b: 16, t_ns: 1 }
+            ]
+            route_batch(mut p, mut sh, mut scene, click, mut browser)
+            assert !p.active && p.selection == .Suspended && p.chosen.is_none()
+            present_picker(p, mut sh, mut scene)
+            if mode == .ClickResume {
+                route_batch(mut p, mut sh, mut scene, [k], mut browser)
+            }
+        }
+        let stale: Vec<ui.engine.HostEvent> = [key_event(ui.engine.EV_TEXT, 99), apply]
+        if mode == .Stale { route_batch(mut p, mut sh, mut scene, stale, mut browser) }
+        else if !ime && mode != .OnePoll { route_batch(mut p, mut sh, mut scene, full, mut browser) }
+        if p.chosen is .Some(i) && p.source is .Some(src) { assert tags.attach(src, i) == "ok" }
+        let readback = picker_cli("--store", "get 0\nquit\n")?
+        if ime { assert readback.ends_with("[afé/Δ]\nrev 7\n") }
+        else if mode == .Resume || mode == .OnePoll || mode == .ClickResume { assert readback.ends_with("[café/Δ]\nrev 7\n") }
+        else { assert readback.ends_with("[]\nrev 6\n") }
+    }
+}
+
+test "picker stale selection after margin click" { provide { ui.WindowHost } { check_focus(.Stale)? } }
+test "picker full input after margin click" { provide { ui.WindowHost } { check_focus(.Full)? } }
+test "picker IME cancellation then fresh navigation" { provide { ui.WindowHost } { check_focus(.Cancel)? } }
+test "picker active empty resume" { provide { ui.WindowHost } { check_focus(.Resume)? } }
+test "picker blur focus resume and intact text in one poll" { provide { ui.WindowHost } { check_focus(.OnePoll)? } }
+test "picker queued confirmation cannot follow a merged tag to its survivor" { provide { ui.WindowHost } { check_focus(.QueuedMerge)? } }
+test "picker resumes after margin click with a fresh selection" { provide { ui.WindowHost } { check_focus(.ClickResume)? } }
+test "picker IME commit then fresh navigation" { provide { ui.WindowHost } { check_focus(.Commit)? } }
+test "picker arrows select the displayed tag ID across separate polls" { provide { ui.WindowHost } { check_focus(.Arrows)? } }
+test "picker held arrows navigate and attach the second tag" { provide { ui.WindowHost } { check_focus(.Held)? } }
+
+test "picker held arrows move search rows only outside composition and without modifiers" {
+    provide { ui.WindowHost, std.sys.MemFs } {
+        let p = picker.State { active: true, results: .Some(tags.Results { status: "", rows: [tags.Row { title: name.clone() } for name in ["a", "b", "c"]] }), selection: .Selected }
+        let sh = ui.Window.headless(.Dark)
+        defer sh.close()
+        let scene = ui.Scene.new<picker.Act>(540.0, 520.0)
+        let browser: Option<tags.Browser> = .None
+        present_picker(p, mut sh, mut scene)
+        for mods in [1u32, 2, 4, 8] {
+            route_batch(mut p, mut sh, mut scene, [key_event(ui.engine.EV_KEY, 63233, mods | ui.engine.MOD_REPEAT)], mut browser)
+            assert p.cursor == 0
+        }
+        let down = key_event(ui.engine.EV_KEY, 63233, ui.engine.MOD_REPEAT)
+        route_batch(mut p, mut sh, mut scene, [down], mut browser)
+        assert p.cursor == 1
+        route_batch(mut p, mut sh, mut scene, [key_event(ui.engine.EV_PREEDIT, 0, 1), down], mut browser)
+        assert p.cursor == 1 && p.selection == .Composing
+    }
+}
+
+test "search moves on the first Down after preedit cancellation" {
+    provide { ui.WindowHost, std.sys.MemFs } {
+        let p = picker.State { active: true, results: .Some(tags.Results { status: "", rows: [tags.Row { title: name.clone() } for name in ["a", "b", "c"]] }), selection: .Selected }
+        let sh = ui.Window.headless(.Dark)
+        defer sh.close()
+        let scene = ui.Scene.new<picker.Act>(540.0, 520.0)
+        let browser: Option<tags.Browser> = .None
+        present_picker(p, mut sh, mut scene)
+        let start = key_event(ui.engine.EV_PREEDIT, 0, 1)
+        let cancel = key_event(ui.engine.EV_PREEDIT, 0)
+        let down = key_event(ui.engine.EV_KEY, 63233)
+        route_batch(mut p, mut sh, mut scene, [start, cancel, down], mut browser)
+        assert p.cursor == 1 && marks(p, "›", "b")
+    }
+}
+
+test "resume forgets pre-blur navigation when cafe becomes an exact match" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        std.sys.Fs.make_dir_all("/db")?
+        assert picker_cli("--init", "")? == ""
+        let reply = picker_cli("--api", r#"{"version":1,"op":"register","revision":0,"app":"marrow","account":"test","key":"one"}"#)?
+        let id = std.json.Cursor.new(reply).field("objects")?.index(0)?.field("id")?.as_str()?
+        let _ = picker_cli("--store", "create 1 file local - seed\ncreate-tag 2 1 cafe\ncreate-tag 4 1 cafeteria\nquit\n")?
+        let p = picker.State { source: tags.selection("/db", id) }
+        picker.filter_rows(mut p)
+        let sh = ui.Window.headless(.Dark)
+        defer sh.close()
+        let scene = ui.Scene.new<picker.Act>(540.0, 420.0)
+        let browser: Option<tags.Browser> = .None
+        present_picker(p, mut sh, mut scene)
+        let k = key_event(ui.engine.EV_KEY, 107, 1)
+        let down = key_event(ui.engine.EV_KEY, 63233)
+        route_batch(mut p, mut sh, mut scene, [k, key_event(ui.engine.EV_TEXT, 99), key_event(ui.engine.EV_TEXT, 97), key_event(ui.engine.EV_TEXT, 102), down, down], mut browser)
+        assert p.cursor == 1 && p.query == "caf"
+        route_batch(mut p, mut sh, mut scene, [key_event(ui.engine.EV_BLUR, 0), key_event(ui.engine.EV_FOCUS, 0), k, key_event(ui.engine.EV_TEXT, 101), down, key_event(ui.engine.EV_KEY, 13, 1)], mut browser)
+        assert p.query == "cafe"
+        let .Some(i) = p.chosen else { assert false; return }
+        let .Some(src) = p.source else { assert false; return }
+        assert src.choices[i].id == id.replace(":1", ":3")
+        assert tags.attach(src, i) == "ok"
+        assert picker_cli("--store", "get 0\nquit\n")?.ends_with("[cafe]\nrev 7\n")
+    }
+}
+
+test "no keyboard leave signal makes suffix input indistinguishable from intentional text" {
+    provide { ui.WindowHost } { check_focus(.NoLeave)? }
+}

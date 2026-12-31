@@ -1,0 +1,230 @@
+namespace ranking
+
+// Eight interleaved maintenance routes. IDs sort numerically within the fixture.
+priv fn routes(n: u64, label: str) -> Vec<Passage> {
+    let topics = [
+        "Copper valve replacement schedule. West pump station winter inspection checklist and repair estimate.",
+        "Check the valve on the kitchen radiator. The replacement parts will arrive next Monday.",
+        "Review the winter schedule for the morning shuttle from the west entrance.",
+        "Update the pump station runbook. Ask the mechanic for a repair estimate.",
+        "Inspection checklist for the emergency exit lights above the back stairs.",
+        "Replace the brass door handles in the gallery and the lock beside reception.",
+        "Collect the missing receipts for the training course at the library.",
+        "Order new filters for the ventilation system before the school holidays."
+    ]
+    let corpus: Vec<Passage> = []
+    for i in 0..n {
+        let topic = topics[i % 8]
+        let route = i / 8
+        let text = "$label $route. $topic The afternoon team will meet at the depot to collect supplies and sign out equipment. Please leave a dated copy of the completed form in the office for the next shift. Record any unexpected delays in the daily log and notify the supervisor before leaving."
+        corpus.push(Passage { id: "p${10000 + i}", text: move text })
+    }
+    move corpus
+}
+
+priv fn notes(n: u64) -> Vec<Passage> { routes(n, "Route") }
+
+priv const SHORT: str = "copper"
+priv const MEDIUM: str = "copper valve replacement schedule"
+priv const LONG: str = "copper valve replacement schedule west pump station winter inspection checklist repair estimate"
+
+priv fn correct(hits: [Hit], first: u64, expected: u64) -> bool {
+    if hits.len() != 5 { return false }
+    for i in 0..5 {
+        if hits[i].id != "p${10000 + first + i * 8}" || hits[i].score != expected { return false }
+    }
+    true
+}
+
+test "scope shifts displace and restore every winner across scales" {
+    let corpus = notes(32768)
+    let sizes: Vec<u64> = [64, 512, 4096, 32768]
+    for n in sizes {
+        for query in [SHORT, MEDIUM, LONG] {
+            let score: u64 = if query == SHORT { 1 } else if query == MEDIUM { 4 } else { 12 }
+            assert correct(lexical(query, 5, corpus[0..n])?, 0, score)
+            assert correct(lexical(query, 5, corpus[17..n])?, 24, score)
+            assert lexical(SHORT, 5, corpus[1..8])?.is_empty()
+            assert correct(lexical(query, 5, corpus[0..n])?, 0, score)
+        }
+    }
+}
+
+priv fn measure_notes(mut b: std.perf.Bencher, corpus: [Passage], query: str) -> u64 {
+    let sum: u64 = 0
+    while b.step() {
+        let hits = lexical(query, 5, corpus) ?? { return 0 }
+        sum += hits[0].score
+    }
+    sum
+}
+
+priv fn measure(mut b: std.perf.Bencher, n: u64, query: str) -> u64 {
+    measure_notes(mut b, notes(n), query)
+}
+
+// Preserve every match and score while exercising non-ASCII text on every route.
+priv fn accented() -> Vec<Passage> { routes(32768, "CAFÉ") }
+
+priv const PLAIN: str = "route copper valve replacement schedule"
+priv const MIXED: str = "café copper valve replacement schedule"
+
+priv fn check_pair(n: u64) needs { std.r#test.Asserts } fails { InputError } {
+    let a = notes(n)
+    let b = routes(n, "CAFÉ")
+    assert PLAIN.len() == MIXED.len()
+    for i in 0..a.len() { assert a[i].text.len() == b[i].text.len() }
+    let hits = lexical(PLAIN, 5, a)?
+    assert correct(hits, 0, 5)
+    assert lexical(MIXED, 5, b)? == hits
+    assert correct(lexical(MIXED, 5, b[17..])?, 24, 5)
+    assert correct(lexical(PLAIN, 5, b)?, 0, 4)
+    assert b[0].text.starts_with("CAFÉ 0.") && b[0].id == "p10000"
+}
+
+test "paired labels preserve IDs and text through scope changes" { check_pair(64)? }
+test "paired labels preserve IDs and text at benchmark size" { check_pair(32768)? }
+
+pub fn bench_pair_ascii(mut b: std.perf.Bencher) -> u64 { measure(mut b, 32768, PLAIN) }
+pub fn bench_pair_mixed(mut b: std.perf.Bencher) -> u64 { measure_notes(mut b, accented(), MIXED) }
+
+priv const MULTILINGUAL: str = "café οδος пруд 東京 café"
+
+// Twelve 25-byte blocks before the matches force both searches to scan
+// the same number of bytes and terms, even on a complete match.
+priv fn multilingual(n: u64, dense: bool) -> Vec<Passage> {
+    let block = if dense { "ΑΛΦΑ КНИГ 庭園 " } else { "CALENDAR NOTEBOOK garden " }
+    let prefix = ""
+    for _ in 0..12 { prefix.push(block) }
+    let tails = ["CAFÉ ΟΔΟΣ ПРУД 東京", "CAFÉ—ΟΔΟΣ ПРУД", "東京 «CAFÉ»", "ПРУД ΟΔΟΣ", "cafe 東京駅"]
+    let corpus: Vec<Passage> = []
+    for i in 0..n {
+        corpus.push(Passage { id: "p${10000+i}", text: "$prefix${tails[i%5]}" })
+    }
+    move corpus
+}
+
+priv fn density_winners(hits: [Hit]) -> bool {
+    if hits.len() != 5 { return false }
+    for i in 0..5 {
+        if hits[i].id != "p${10000+5*i}" || hits[i].score != 4 { return false }
+    }
+    true
+}
+
+test "dense and sparse context preserve all scores including ties and misses" {
+    let sparse = multilingual(25, false)
+    let dense = multilingual(25, true)
+    for i in 0..25 { assert sparse[i].text.len() == dense[i].text.len() }
+    let hits = lexical(MULTILINGUAL, 25, sparse)?
+    assert hits == lexical(MULTILINGUAL, 25, dense)?
+    assert hits.len() == 20 && density_winners(hits[0..5])
+    for i in 5..20 { assert hits[i].score == (if i < 10 { 3 } else { 2 }) }
+}
+
+pub fn bench_density_sparse(mut b: std.perf.Bencher) -> u64 {
+    measure_notes(mut b, multilingual(32768, false), MULTILINGUAL)
+}
+
+pub fn bench_density_dense(mut b: std.perf.Bencher) -> u64 {
+    measure_notes(mut b, multilingual(32768, true), MULTILINGUAL)
+}
+
+test "accented context leaves all five medium query winners intact" {
+    assert correct(lexical(MEDIUM, 5, accented())?, 0, 4)
+}
+
+pub fn bench_32768_accented(mut b: std.perf.Bencher) -> u64 {
+    measure_notes(mut b, accented(), MEDIUM)
+}
+
+pub fn bench_64_short(mut b: std.perf.Bencher) -> u64 { measure(mut b, 64, SHORT) }
+pub fn bench_64_medium(mut b: std.perf.Bencher) -> u64 { measure(mut b, 64, MEDIUM) }
+pub fn bench_64_long(mut b: std.perf.Bencher) -> u64 { measure(mut b, 64, LONG) }
+pub fn bench_512_short(mut b: std.perf.Bencher) -> u64 { measure(mut b, 512, SHORT) }
+pub fn bench_512_medium(mut b: std.perf.Bencher) -> u64 { measure(mut b, 512, MEDIUM) }
+pub fn bench_512_long(mut b: std.perf.Bencher) -> u64 { measure(mut b, 512, LONG) }
+pub fn bench_4096_short(mut b: std.perf.Bencher) -> u64 { measure(mut b, 4096, SHORT) }
+pub fn bench_4096_medium(mut b: std.perf.Bencher) -> u64 { measure(mut b, 4096, MEDIUM) }
+pub fn bench_4096_long(mut b: std.perf.Bencher) -> u64 { measure(mut b, 4096, LONG) }
+pub fn bench_32768_short(mut b: std.perf.Bencher) -> u64 { measure(mut b, 32768, SHORT) }
+pub fn bench_32768_medium(mut b: std.perf.Bencher) -> u64 { measure(mut b, 32768, MEDIUM) }
+pub fn bench_32768_long(mut b: std.perf.Bencher) -> u64 { measure(mut b, 32768, LONG) }
+
+// Cumulative probes use the ranker's private helpers without adding a public API.
+priv fn inspect_density(corpus: [Passage], stage: str) -> u64 {
+    let total: u64 = 0
+    for p in corpus {
+        if stage == "build" {
+            total += p.text.len()
+            continue
+        }
+        let lower = fold_terms(p.text)
+        total += lower.len() + lower.byte(0).to_u64()
+        if stage == "words" {
+            let offset: u64 = 0
+            while next_word(lower, mut offset) is .Some(word) { total += word.len() }
+        }
+    }
+    total
+}
+
+test "density probes consume the folded prefix and every word" {
+    for dense in [false, true] {
+        let corpus = multilingual(1, dense)
+        let prefix = if dense { "αλφα книг 庭園 " } else { "calendar notebook garden " }
+        assert fold_terms(corpus[0].text)[0..25] == prefix
+        let size: u64 = 300 + "CAFÉ ΟΔΟΣ ПРУД 東京".len()
+        let folded = size + (if dense { 206 } else { 99 })
+        assert inspect_density(corpus, "build") == size
+        assert inspect_density(corpus, "fold") == folded
+        assert inspect_density(corpus, "words") == folded + size - 39
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() == 2 {
+        if args[0] != "dense" && args[0] != "sparse" { return 2 }
+        if args[1] != "build" && args[1] != "fold" && args[1] != "words" { return 2 }
+        let total = inspect_density(multilingual(32768, args[0] == "dense"), args[1])
+        std.sys.Stdio.write_out("$total\n")?
+        return 0
+    }
+    if !args.is_empty() {
+        let density = args == ["sparse"] || args == ["dense"]
+        if !density && args != ["ascii"] && args != ["mixed"] { return 2 }
+        let corpus = if density { multilingual(32768, args[0] == "dense") }
+            else if args[0] == "ascii" { notes(32768) } else { accented() }
+        let query = if density { MULTILINGUAL } else if args[0] == "ascii" { PLAIN } else { MIXED }
+        let before = std.perf.heap_bytes()
+        let hits = lexical(query, 5, corpus) ?? { return 1 }
+        let bytes = std.perf.heap_bytes() - before
+        if density {
+            if !density_winners(hits) { return 1 }
+        } else if !correct(hits, 0, 5) { return 1 }
+        std.sys.Stdio.write_out("$bytes\n")?
+        return 0
+    }
+    let corpus = notes(32768)
+    let sizes: Vec<u64> = [64, 512, 4096, 32768]
+    for n in sizes {
+        for query in [SHORT, MEDIUM, LONG] {
+            let score: u64 = if query == SHORT { 1 } else if query == MEDIUM { 4 } else { 12 }
+            let before = std.perf.heap_bytes()
+            let count = std.perf.heap_allocs()
+            let hits = lexical(query, 5, corpus[0..n]) ?? { return 1 }
+            let allocations = std.perf.heap_allocs() - count
+            let bytes = std.perf.heap_bytes() - before
+            if !correct(hits, 0, score) { return 1 }
+            std.sys.Stdio.write_out("$n $score $allocations $bytes\n")?
+        }
+    }
+    let mixed = accented()
+    let before = std.perf.heap_bytes()
+    let hits = lexical(MEDIUM, 5, mixed) ?? { return 1 }
+    let bytes = std.perf.heap_bytes() - before
+    if !correct(hits, 0, 4) { return 1 }
+    std.sys.Stdio.write_out("accented 32768 4 $bytes\n")?
+    0
+}

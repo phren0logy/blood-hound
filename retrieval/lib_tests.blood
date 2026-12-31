@@ -1,0 +1,71 @@
+namespace retrieval
+
+priv fn row(role: ranking.Role, values: [f32], positions: [u64]) -> ranking.TokenView from { values, positions } {
+    ranking.TokenView {
+        role, rows: 1, width: 2, values, positions, truncated: false,
+        model_revision: "invented-1", space_id: "pool-example"
+    }
+}
+
+priv fn document(id: str, values: [f32], positions: [u64]) -> ranking.Candidate from { id, values, positions } {
+    ranking.Candidate { id, document: row(.Document, values, positions) }
+}
+
+test "a swim search finds both pool notices without requiring the word swim" {
+    let allowed = [
+        ranking.Passage { id: "board", text: "The pool opens at six." },
+        ranking.Passage { id: "annex", text: "The pool opens at six." },
+        ranking.Passage { id: "team", text: "Swim meet" }
+    ]
+    let words_only = search("swim", allowed, .None, 100)?
+    assert words_only.matches.len() == 1 && words_only.matches[0].passage.id == "team"
+    assert words_only.matches[0].semantic_rank.is_none()
+
+    let one: Vec<u64> = [0]
+    let pool: Vec<f32> = [1.0, 0.0]
+    let sport: Vec<f32> = [0.0, 1.0]
+    let invalid: Vec<f32> = [0.0, 0.0]
+    let docs = [
+        document("withdrawn", invalid, one), document("team", sport, one),
+        document("board", pool, one), document("annex", pool, one)
+    ]
+    let model = Semantic { query: row(.Query, pool, one), documents: docs[0..], depth: 1 }
+    let result = search("swim", allowed, .Some(model.clone()), 53)?
+    assert !result.omitted_for_budget && result.matches.len() == 3
+    let first = result.matches[0]
+    assert first.passage.id == "annex" && first.passage.text == "The pool opens at six."
+    assert first.word_rank.is_none() && first.semantic_rank == .Some(1)
+    assert result.matches[1].passage.id == "board"
+    assert result.matches[2].passage.id == "team" && result.matches[2].word_rank == .Some(1)
+    assert result.matches[2].semantic_rank.is_none()
+
+    let limited = search("swim", allowed, .Some(model.clone()), 31)?
+    assert limited.omitted_for_budget && limited.matches.len() == 2
+    assert limited.matches[0].passage.id == "annex" && limited.matches[1].passage.id == "team"
+    let only_pool = search("swim", allowed[..2], .Some(model.clone()), 44)?
+    assert only_pool.matches.len() == 2 && !only_pool.omitted_for_budget
+    // Two tied leaders take places 1 and 1, so the next place is 3.
+    // The team note now has evidence from both lists and wins the tie.
+    let deeper = Semantic { depth: 3, ..model.clone() }
+    let merged = search("swim", allowed, .Some(deeper), 53)?
+    assert merged.matches.len() == 3 && merged.matches[0].passage.id == "team"
+    assert merged.matches[0].word_rank == .Some(1) && merged.matches[0].semantic_rank == .Some(3)
+    // Revoking both notices before ranking leaves the team note in first place.
+    let both = search("swim", allowed[2..], .Some(model), 9)?
+    assert both.matches.len() == 1 && both.matches[0].passage.id == "team"
+    assert both.matches[0].word_rank == .Some(1) && both.matches[0].semantic_rank == .Some(1)
+}
+
+test "missing or unusable allowed vectors refuse the combined search" {
+    let allowed = [ranking.Passage { id: "desk", text: "Café" }]
+    let one: Vec<u64> = [0]
+    let values: Vec<f32> = [1.0, 0.0]
+    let invalid: Vec<f32> = [0.0, 0.0]
+    let docs = [document("desk", invalid, one)]
+    let model = Semantic { query: row(.Query, values, one), documents: docs[0..], depth: 1 }
+    assert try { let _ = search("café", allowed, .Some(model), 0)?; false } catch { ranking.VectorError.NonUnit => true, _ => ? }
+    let missing = Semantic { query: row(.Query, values, one), documents: docs[..0], depth: 1 }
+    assert try { let _ = search("café", allowed, .Some(missing), 5)?; false } catch { Error.MissingDocument => true, _ => ? }
+    let tiny = search("café", allowed, .None, 4)?
+    assert tiny.omitted_for_budget && tiny.matches.is_empty()
+}

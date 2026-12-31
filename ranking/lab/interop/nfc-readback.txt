@@ -1,0 +1,33 @@
+query-v2 test scope=workspace
+fibril.invented NFC worker readback (depth 0, Direct) native
+  pass cases=1
+request
+café
+p2 café
+p3 café
+p4 bicycle shed
+
+raw
+p2 2.136215285078994
+p3 2.136215285078994
+p4 1.794974440802931
+
+#1 · First · passage 1 · MaxSim 2.136215285078994 => b.md · First [8..13] café
+#1 · Second · passage 2 · MaxSim 2.136215285078994 => b.md · Second [24..30] café
+#1 · Third · passage 3 · MaxSim 1.794974440802931 => b.md · Third [40..52] bicycle shed
+request
+café
+p2 café
+p3 café
+p4 bicycle shed
+
+raw
+p2 2.136215285078994
+p3 2.136215285078994
+p4 1.794974440802931
+
+#1 · First · passage 1 · MaxSim 2.136215285078994 => b.md · First [8..13] café
+#1 · Second · passage 2 · MaxSim 2.136215285078994 => b.md · Second [24..30] café
+#1 · Third · passage 3 · MaxSim 1.794974440802931 => b.md · Third [40..52] bicycle shed
+
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0

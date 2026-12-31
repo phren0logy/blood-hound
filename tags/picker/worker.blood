@@ -1,0 +1,115 @@
+namespace picker
+
+priv const WORDS: str = "Press Enter to search by words."
+
+// Keep the linear child inside one activation. Every return path reaps it.
+// `turn` handles one frame of input and reports whether the window is open.
+fn worker_reply(mut p: State, mut browser: Option<tags.Browser>, cmd: std.sys.Command, input: str, turn: |mut State, mut Option<tags.Browser>| -> bool from { turn }) -> Option<str>
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    defer std.sys.IoChild.abort(move child)
+    child.write_all(std.bytes.of_str(input))?
+    child.close_stdin()
+    let serial = p.serial
+    while !p.closed && p.running && p.serial == serial {
+        if !turn(mut p, mut browser) || !p.running || p.closed || p.serial != serial { return .None }
+        let .Some(exit) = poll_worker(mut child)? else { continue }
+        if exit != .Code(0) { return .None }
+        let output = std.bytes.Bytes.new()
+        while child.read_stdout_within(mut output, 10000000)? > 0 {
+            if output.len() > 4096 { return .None }
+        }
+        return .Some(output.to_str() ?? { return .None })
+    }
+    .None
+}
+
+// The key goes to the online worker only, through its environment.
+fn worker_command(p: State, step: tags.Method) -> Option<std.sys.Command> needs { std.sys.Env } {
+    let local = step == .Local
+    let cmd = std.sys.command(if local { p.worker } else if p.service is .Some(s) { s.worker } else { return .None })
+    if local {
+        let home = std.sys.Env.var("HOME") ?? { return .None }
+        cmd.env = .Some(["HOME=$home", "BLOOD_THREADS=4"])
+        cmd.timeout_ns = p.worker_ns
+    } else if p.service is .Some(s) {
+        cmd.args = [s.format.clone(), s.url.clone(), s.model.clone()]
+        cmd.env = .Some(if std.sys.Env.var("FIBRIL_ONLINE_KEY") is .Some(key) { ["FIBRIL_ONLINE_KEY=$key"] } else { [] })
+        cmd.timeout_ns = p.service_ns
+    }
+    cmd.cwd = "/"
+    .Some(move cmd)
+}
+
+// A combined search runs the local model first. If that fails, or the notes
+// change meanwhile, nothing is sent online.
+fn compute(mut p: State, mut browser: Option<tags.Browser>, turn: |mut State, mut Option<tags.Browser>| -> bool from { turn }) -> Option<tags.Results>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let .Some(b) = std.mem.take(mut browser) else { return .None }
+    let request = try tags.prepare(mut b, p.query)
+    let failure: Option<tags.Results> = if request is .Err(e) { model_failure(e, b) } else { .None }
+    browser = .Some(move b)
+    let .Ok(job) = move request else { return failure }
+    let serial = p.serial
+    let method = p.method
+    let steps: Vec<tags.Method> = match method { .Local => [.Local], .Online => [.Online], .Hybrid => [.Local, .Online] }
+    let replies: Vec<str> = []
+    for step in steps {
+        let .Some(now) = std.mem.take(mut browser) else { return .None }
+        let stop: Option<tags.Results> = if (try tags.recheck(mut now, job)) is .Err(e) { model_failure(e, now) } else { .None }
+        browser = .Some(move now)
+        if stop.is_some() { return stop }
+        let name = if step == .Local { "The local model" } else { "Online search" }
+        let .Some(cmd) = worker_command(p, step) else { return .None }
+        let reply = worker_reply(mut p, mut browser, cmd, job.input, turn) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => {
+                let status = if step == .Local { "The local model timed out" } else { "Online search timed out" }
+                return .Some(tags.Results { status, help: WORDS })
+            },
+            std.sys.IoError { .. } => .None,
+        }
+        if p.closed || !p.running || p.serial != serial { return .None }
+        let .Some(text) = move reply else { return .Some(tags.Results { status: "$name failed", help: WORDS }) }
+        replies.push(move text)
+    }
+    let .Some(now) = std.mem.take(mut browser) else { return .None }
+    let result = try tags.finish_job(mut now, move job, method, replies)
+    let shown = match move result { .Ok(page) => .Some(move page), .Err(e) => model_failure(e, now) }
+    browser = .Some(move now)
+    shown
+}
+
+// Run the requested job to its visible result. The window loop and the
+// regression test share this path.
+fn run_model(mut p: State, mut browser: Option<tags.Browser>, turn: |mut State, mut Option<tags.Browser>| -> bool from { turn })
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let serial = p.serial
+    let reply = compute(mut p, mut browser, turn)
+    p.notes = browser is .Some(b) && tags.has_notes(b)
+    complete_model(mut p, serial, reply)
+}
+
+fn complete_model(mut p: State, serial: u64, move reply: Option<tags.Results>) {
+    if !p.closed && p.running && p.serial == serial {
+        p.running = false
+        p.selection = .Selected
+        p.results = .Some(reply ?? tags.Results { status: "The search failed", help: WORDS })
+    }
+}
+
+fn poll_worker(mut child: std.sys.IoChild) -> Option<std.sys.Exit> fails { std.sys.IoError } {
+    // A zero wait checks the deadline but can leave a full diagnostic pipe blocked.
+    child.wait_within(1000000)?
+}
+
+fn model_failure(reason: tags.ModelError, b: tags.Browser) -> Option<tags.Results> {
+    let status = match reason {
+        .Changed => return .Some(tags.changed(b)),
+        .Unsupported => return .Some(tags.Results { status: "This search needs a #tag, words and open notes", help: WORDS }),
+        .TooMany => return .Some(tags.Results { status: "That tag has more than 8 passages", help: "Use a narrower tag, or press Enter to search by words." }),
+        .TooLong => return .Some(tags.Results { status: "That tag has too much text to send", help: "Use a narrower tag, or press Enter to search by words." }),
+        .InvalidReply => "The reply could not be used",
+        .Superseded => "A newer search replaced this one",
+    }
+    .Some(tags.Results { status, help: WORDS })
+}

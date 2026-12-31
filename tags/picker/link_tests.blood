@@ -1,0 +1,140 @@
+namespace picker
+
+priv fn cli(mode: str, input: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.os.Errno, tags.StoreFailure, std.Malformed } {
+    provide { std.sys.Env.Test, std.sys.Random.Fixed, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.push_arg(mode)
+        std.sys.Env.Test.push_arg("/db")
+        std.sys.Stdio.Capture.feed_text(input)
+        assert tags.run_cli()? == 0
+        std.sys.Stdio.Capture.stdout_text()?
+    }
+}
+
+priv fn seed(lines: str) needs { std.sys.Fs } fails { std.sys.IoError, std.os.Errno, tags.StoreFailure, std.Malformed } {
+    let _ = cli("--init", "")?
+    seed_more(lines)?
+}
+
+priv fn seed_more(lines: str) needs { std.sys.Fs } fails { std.sys.IoError, std.os.Errno, tags.StoreFailure, std.Malformed } {
+    let _ = cli("--store", "$lines\nquit\n")?
+}
+
+// A new store holding one registered draft.
+priv fn draft() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.os.Errno, tags.StoreFailure, std.Malformed, std.json.Bad } {
+    let _ = cli("--init", "")?
+    let reply = cli("--api", r#"{"version":1,"op":"register","revision":0,"app":"marrow","account":"test","key":"one"}"#)?
+    std.json.Cursor.new(reply).field("objects")?.index(0)?.field("id")?.as_str()?
+}
+
+priv fn row(p: State) -> str {
+    let .Some(r) = p.results else { return "" }
+    if p.cursor < r.rows.len() { "${row_id(r.rows[p.cursor])} ${row_label(r.rows[p.cursor])}".trim() } else { "" }
+}
+
+test "a tag link opens the tag and Escape returns to the same row" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/db")?
+        seed("create 0 file local - one\ncreate 1 file local - two\ncreate-tag 2 0 home\nassign 4 1 home\ncreate-tag 5 1 urgent")?
+        let store = std.sys.Fs.read("/db/catalogue.fibril")?
+        let b = tags.browser("/db", [])
+        let p = State { active: true, query: "#home", pending: true }
+        assert settle(mut p, mut b)
+        let _ = act(mut p, .Pick(1))
+        let start = row(p)
+        assert links(p) == ["urgent"]
+        // Numbers past the shown links and rows past the list do nothing.
+        let _ = act(mut p, .Follow(1))
+        let _ = act(mut p, .Pick(9))
+        assert !p.pending && p.query == "#home" && p.cursor == 1
+        let _ = act(mut p, .Follow(0))
+        assert settle(mut p, mut b)
+        assert p.query == "#urgent" && row(p) == start && links(p) == ["home"]
+        assert act(mut p, .Dismiss) == .None
+        assert settle(mut p, mut b)
+        assert p.query == "#home" && p.cursor == 1 && row(p) == start && p.trail.is_empty()
+        // Typing forgets the way back.
+        let _ = act(mut p, .Follow(0))
+        assert settle(mut p, mut b)
+        let _ = act(mut p, .Changed("#urgent"))
+        assert p.trail.is_empty()
+        assert std.sys.Fs.read("/db/catalogue.fibril")? == store
+    }
+}
+
+test "backing out of a tag returns to it in the tag list" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/db")?
+        seed("create 0 file local - one\ncreate-tag 1 0 home\ncreate-tag 3 0 urgent")?
+        let b = tags.browser("/db", [])
+        let p = State { active: true, pending: true }
+        assert settle(mut p, mut b)
+        let _ = act(mut p, .Pick(1))
+        assert row(p) == "#urgent"
+        let _ = act(mut p, .Accept)
+        assert settle(mut p, mut b)
+        assert p.query == "#urgent" && links(p) == ["home"]
+        // A link followed from there comes back one step at a time.
+        let _ = act(mut p, .Follow(0))
+        assert settle(mut p, mut b)
+        assert act(mut p, .Dismiss) == .None && settle(mut p, mut b)
+        assert p.query == "#urgent"
+        assert act(mut p, .Dismiss) == .None && settle(mut p, mut b)
+        assert p.query.is_empty() && p.cursor == 1 && row(p) == "#urgent" && p.trail.is_empty()
+        assert act(mut p, .Dismiss) == .Quit
+    }
+}
+
+test "returning to a row that has gone says so" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/db")?
+        seed("create 0 file local - one\ncreate-tag 1 0 home")?
+        let b = tags.browser("/db", [])
+        let p = State { active: true, query: "#home", pending: true, restore: .Some(Step { query: "#home", row: tags.Row { item: .Some(7), title: "file" } }) }
+        assert settle(mut p, mut b)
+        let .Some(r) = p.results else { assert false; return }
+        assert p.cursor == 0 && r.status.ends_with(" · The earlier row is no longer listed")
+    }
+}
+
+test "a changed catalogue refuses a tag link" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/db")?
+        seed("create 0 file local - one\ncreate-tag 1 0 home\ncreate-tag 3 0 urgent")?
+        let b = tags.browser("/db", [])
+        let p = State { active: true, query: "#home", pending: true }
+        assert settle(mut p, mut b)
+        std.sys.write_text("/db/catalogue.fibril", "damaged")?
+        let _ = act(mut p, .Follow(0))
+        assert settle(mut p, mut b)
+        let .Some(r) = p.results else { assert false; return }
+        assert r.rows.is_empty() && r.status == "The catalogue cannot be read"
+    }
+}
+
+// Avidity's case. The passages share an item, a heading and their first words.
+test "going back returns to the same passage of a note" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/db")?
+        let same = "red blue. red blue. red blue. red blue. red blue. red blue. red blue. red blue. "
+        std.sys.write_text("/db/two.md", "# Plan\n${same}north\n\n${same}south")?
+        seed("create 0 file local - two\ncreate-tag 1 0 home")?
+        // By words, then as a model's ranking left it.
+        for rank in ["2 words match", "MaxSim 1.25"] {
+            let b = tags.browser("/db", ["/db", "0", "two.md"])
+            let p = State { active: true, notes: true, query: "red blue", pending: true }
+            assert settle(mut p, mut b)
+            assert p.results is .Some(r) && r.rows[0].item == r.rows[1].item && r.rows[0].title == r.rows[1].title
+            let _ = act(mut p, .Pick(1))
+            let shown = std.mem.take(mut p.results) ?? { assert false; return }
+            shown.rows[1].rank = rank.clone()
+            p.results = .Some(move shown)
+            let _ = act(mut p, .Follow(0))
+            assert settle(mut p, mut b) && p.query == "#home"
+            let _ = act(mut p, .Dismiss)
+            assert settle(mut p, mut b) && p.query == "red blue" && p.cursor == 1
+            let _ = act(mut p, .Accept)
+            assert settle(mut p, mut b)
+            assert (p.preview ?? "").ends_with("south")
+        }
+    }
+}

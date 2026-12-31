@@ -1,0 +1,127 @@
+namespace tags
+
+// Each event follows a tagged request with a deferred hit. The independent
+// oracle allows that response only if every intervening action was a retry.
+// A new request is eligible exactly when both permission and membership hold.
+priv fn scope_matches(path: str) -> bool {
+    let c = notes_catalogue()
+    let peer = offline(8)
+    let .Some(base) = select_ops(c, ["7:1", "7:2", "7:3", "7:4"]) else { return false }
+    if deliver(mut peer, base) != .Some(4) { return false }
+    if command(mut peer, "remove 4 1 home") != "ok" { return false }
+    let .Some(removal) = select_ops(peer, ["8:5"]) else { return false }
+    let s = selected_notes()
+    let .Some(old) = begin(mut s, c, "tile", .Tagged("home"), 2) else { return false }
+    let allowed = true
+    let member = true
+    let fresh_result = true
+    for action in path.chars() {
+        if action == 'd' {
+            if deliver(mut c, base) != .Some(0) { return false }
+            continue
+        }
+        fresh_result = false
+        if action == 'r' {
+            revoke(mut s)
+            allowed = false
+        } else if action == 'm' {
+            if deliver(mut c, removal).is_none() { return false }
+            member = false
+        } else if action == 's' {
+            let _ = begin(mut s, c, "new", .All, 2)
+        } else {
+            invalidate(mut s)
+        }
+    }
+    let result = complete(mut s, c, old, .Some([ranking.Hit { reason: .Lexical, id: "p2", score: 1 }]))
+    if result.contains("tile") != fresh_result { return false }
+    if preview_hit(s, c, 1).contains("tile") != fresh_result { return false }
+    let .Some(next) = begin(mut s, c, "tile", .Tagged("home"), 2) else { return false }
+    if allowed && member {
+        let scoped = next.input.passages
+        return scoped.len() == 1 && scoped[0].id == "p2" && scoped[0].text == "tile"
+    }
+    next.input.passages.is_empty()
+}
+
+@derive(Copy)
+priv struct ScopeModel {}
+
+impl verify.Model<str, str> for ScopeModel {
+    fn init(_m: Self, mut out: Vec<str>) { out.push("") }
+    fn actions(_m: Self, s: str, mut out: Vec<str>) {
+        if s.len() < 3 {
+            for action in ["d", "r", "m", "s", "c"] { out.push(action.clone()) }
+        }
+    }
+    fn step(_m: Self, s: str, action: str) -> Option<str> { .Some("$s$action") }
+    fn check(_m: Self, s: str, mut broken: Vec<verify.FailureId>) {
+        if !scope_matches(s) {
+            broken.push(verify.FailureId.invariant("scope", .Custom("late evidence or invalid scope")))
+        }
+    }
+}
+
+test "verify delayed evidence under duplicate replay removal cancellation supersession and revocation" {
+    let proof = verify.spec<ScopeModel, str, str>(ScopeModel {}).try_explore(.{})
+    proof.verdict.assert_proved()
+    assert proof.space.is_exhausted()
+    assert proof.space.states_len() == 156
+    assert proof.space.generated_edges() == 155
+}
+
+test "tag edits cannot grant source access or revive previously revoked text" {
+    let c = notes_catalogue()
+    let s = selected_notes()
+    revoke(mut s)
+    for line in ["assign 4 0 home", "remove 5 0 home", "assign 6 0 home"] {
+        assert command(mut c, line) == "ok"
+        let .Some(r) = begin(mut s, c, "sink", .Tagged("home"), 10) else { assert false; return }
+        assert r.input.passages.is_empty() && r.locations.is_empty()
+    }
+}
+
+@derive(Copy)
+priv struct Ungranted {}
+
+impl verify.Model<str, str> for Ungranted {
+    fn init(_m: Self, mut out: Vec<str>) {
+        out.push("new")
+        out.push("rev")
+    }
+    fn actions(_m: Self, path: str, mut out: Vec<str>) {
+        if path.len() < 6 {
+            for event in ["+", "-", "a"] { out.push(event.clone()) }
+        }
+    }
+    fn step(_m: Self, path: str, event: str) -> Option<str> { .Some("$path$event") }
+    fn check(_m: Self, path: str, mut broken: Vec<verify.FailureId>) {
+        let c = notes_catalogue()
+        let s = Search {}
+        if path.starts_with("rev") {
+            s = selected_notes()
+            revoke(mut s)
+        }
+        for i in 3..path.len() {
+            let line = if path.byte(i) == 43 { "assign ${c.revision} 0 home" }
+                else if path.byte(i) == 45 { "remove ${c.revision} 0 home" }
+                else { "alias ${c.revision} home house" }
+            let _ = command(mut c, line)
+        }
+        let scopes: Vec<Scope> = [.All, .Tagged("home"), .Tagged("house")]
+        for filter in scopes {
+            if begin(mut s, c, "sink", filter, 2) is .Some(r) {
+                if r.input.passages.is_empty() && r.locations.is_empty() { continue }
+            }
+            broken.push(verify.FailureId.invariant("grants", .Custom("unauthorized input")))
+        }
+    }
+}
+
+test "verify no tag history creates read access before grant or after revocation" {
+    let proof = verify.spec<Ungranted, str, str>(Ungranted {}).try_explore(.{})
+    proof.verdict.assert_proved()
+    assert proof.space.is_exhausted()
+    assert proof.space.states_len() == 80
+    assert proof.space.generated_edges() == 78
+}

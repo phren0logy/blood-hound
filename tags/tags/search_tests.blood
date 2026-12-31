@@ -1,0 +1,291 @@
+namespace tags
+
+priv struct Script {
+    calls: Vec<Input> = []
+    reply: Option<Vec<ranking.Hit>> = .None
+}
+
+priv fn scripted(mut script: Script, input: Input) -> Option<Vec<ranking.Hit>> {
+    script.calls.push(input.clone())
+    script.reply.clone()
+}
+
+priv fn notes_catalogue() -> Catalogue {
+    let c = offline(7)
+    let _ = command(mut c, "create 0 file local - a")
+    let _ = command(mut c, "create 1 file local - b")
+    let _ = command(mut c, "create-tag 2 1 home")
+    c
+}
+
+priv fn selected_notes() -> Search {
+    Search { root: "/notes", notes: [
+        markdown("7:1", "a.md", "sink"),
+        markdown("7:2", "b.md", "tile")
+    ] }
+}
+
+test "script records only approved passages and rejects a hit outside the tag scope" {
+    let c = notes_catalogue()
+    let s = selected_notes()
+    let script = Script { reply: .Some([ranking.Hit { reason: .Lexical, id: "p1", score: 1 }]) }
+    let .Some(r) = begin(mut s, c, "sink", .Tagged("home"), 2) else { assert false; return }
+    let reply = scripted(mut script, r.input)
+    assert script.calls.len() == 1
+    let call = script.calls[0]
+    assert call.query == "sink" && call.limit == 2 && call.passages.len() == 1
+    assert call.passages[0].id == "p2" && call.passages[0].text == "tile"
+    assert complete(mut s, c, r, reply) == "invalid response\nTagged #1 file"
+    assert s.previews.is_empty()
+    let .Some(empty) = begin(mut s, c, "sink", .Tagged("home"), 2) else { assert false; return }
+    assert complete(mut s, c, empty, .Some([])).starts_with("Tagged 1 · Passages 0")
+    let .Some(failed) = begin(mut s, c, "sink", .Tagged("home"), 2) else { assert false; return }
+    assert complete(mut s, c, failed, .None) == "ranker unavailable\nTagged #1 file"
+    assert command(mut c, "find home") == "#1 file [home]"
+}
+
+test "unknown duplicate unordered zero and excess hits fail the whole batch" {
+    let c = notes_catalogue()
+    let s = selected_notes()
+    let a = ranking.Hit { reason: .Lexical, id: "p1", score: 2 }
+    let b = ranking.Hit { reason: .Lexical, id: "p2", score: 2 }
+    let bad: Vec<Vec<ranking.Hit>> = [
+        [a.clone(), ranking.Hit { reason: .Lexical, id: "outside", score: 1 }],
+        [a.clone(), ranking.Hit { reason: .Lexical, id: "p1", score: 1 }],
+        [b.clone(), a.clone()],
+        [a.clone(), ranking.Hit { reason: .Lexical, id: "p2", score: 3 }],
+        [ranking.Hit { reason: .Lexical, id: "p1", score: 0 }]
+    ]
+    for batch in bad {
+        let .Some(r) = begin(mut s, c, "sink", .All, 2) else { assert false; return }
+        assert complete(mut s, c, r, .Some(batch.clone())) == "invalid response"
+        assert s.previews.is_empty()
+    }
+    let .Some(r) = begin(mut s, c, "sink", .All, 1) else { assert false; return }
+    assert complete(mut s, c, r, .Some([a.clone(), b.clone()])) == "invalid response"
+    assert begin(mut s, c, "sink", .All, 0).is_none()
+}
+
+test "late results cannot overwrite a new preview even after local ID reuse" {
+    let c = notes_catalogue()
+    let s = selected_notes()
+    let .Some(old) = begin(mut s, c, "sink", .All, 2) else { assert false; return }
+    revoke(mut s)
+    s.root = "/other"
+    s.notes.push(markdown("7:2", "other.md", "tile"))
+    let .Some(newer) = begin(mut s, c, "tile", .All, 2) else { assert false; return }
+    let reply: Option<Vec<ranking.Hit>> = .Some([ranking.Hit { reason: .Lexical, id: "p1", score: 1 }])
+    assert complete(mut s, c, newer, reply).contains("tile")
+    assert complete(mut s, c, old, reply) == "discarded"
+    assert preview_hit(s, c, 1).contains("tile")
+    revoke(mut s)
+    assert preview_hit(s, c, 1) == "preview unavailable"
+}
+
+test "applied catalogue replay invalidates a pending request and stale preview" {
+    let c = notes_catalogue()
+    let s = selected_notes()
+    let peer = source_device()
+    let .Some(batch) = select_ops(peer, ["10:1"]) else { assert false; return }
+    let .Some(r) = begin(mut s, c, "sink", .All, 2) else { assert false; return }
+    assert deliver(mut c, batch) == .Some(1)
+    assert complete(mut s, c, r, .Some([ranking.Hit { reason: .Lexical, id: "p1", score: 1 }])).starts_with("stale catalogue")
+    let .Some(next) = begin(mut s, c, "sink", .All, 2) else { assert false; return }
+    assert complete(mut s, c, next, .Some([ranking.Hit { reason: .Lexical, id: "p1", score: 1 }])).contains("sink")
+    let .Some(second) = select_ops(peer, ["10:2"]) else { assert false; return }
+    assert deliver(mut c, second) == .Some(1)
+    assert preview_hit(s, c, 1) == "preview unavailable"
+}
+
+test "kitchen session keeps four references and discards revoked completion" {
+    let output = kitchen()
+    assert output.contains("Tagged 0 · Passages 1\nLexical matches only · check the source\n#4 file")
+    assert output.contains("Tagged 3 · Passages 0")
+    assert output.contains("Tagged 4 · Passages 1\nLexical matches only · check the source\nTagged #4 file\n  Passage 1 · lexical 3 · The contractor pays to move the sink.")
+    assert output.contains("discarded\n> show 1\npreview unavailable")
+    assert output.ends_with("> find home\n#0 file [home/kitchen]\n#1 url [home/kitchen]\n#2 draft [home/kitchen]\n#4 file [home/kitchen]")
+}
+
+test "remote removal drops late hits without exporting the note or granting the peer access" {
+    let a = offline(11)
+    let b = offline(22)
+    let _ = command(mut a, "create 0 file laptop - key")
+    let _ = command(mut a, "create-tag 1 0 home")
+    let s = Search { root: "/notes", notes: [markdown("11:1", "secret.md", "sink")] }
+    let .Some(outbound) = select_ops(a, ["11:1", "11:2", "11:3"]) else { assert false; return }
+    assert deliver(mut b, outbound) == .Some(3)
+    let remote = Search {}
+    let .Some(empty) = begin(mut remote, b, "sink", .Tagged("home"), 2) else { assert false; return }
+    assert empty.input.passages.is_empty()
+    let .Some(old) = begin(mut s, a, "sink", .Tagged("home"), 2) else { assert false; return }
+    let reply = rank(old.input)
+    assert reply == .Some([ranking.Hit { reason: .Lexical, id: "p1", score: 1 }])
+    assert command(mut b, "remove 3 0 home") == "ok"
+    let .Some(removal) = select_ops(b, ["22:4"]) else { assert false; return }
+    assert deliver(mut a, removal) == .Some(1)
+    assert complete(mut s, a, old, reply) == "stale catalogue; search again"
+    let .Some(fresh_request) = begin(mut s, a, "sink", .Tagged("home"), 2) else { assert false; return }
+    assert fresh_request.input.passages.is_empty()
+    let before = a.clone()
+    assert deliver(mut a, removal) == .Some(0) && a == before
+    assert complete(mut s, a, fresh_request, rank(fresh_request.input)) == "Tagged 0 · Passages 0\nempty scope"
+    let log = b.journal.replica.snapshot()
+    for private in ["sink", "secret.md", "/notes", "laptop", "key", "p1", "score", "grant"] {
+        assert !log.contains(private)
+    }
+}
+
+test "ranker failure keeps a saved draft editable without disclosing its binding or confirming edits" {
+    let session = Session {}
+    let _ = submit(mut session, "create 0 draft editor alice draft-7")
+    let _ = submit(mut session, "create-tag 1 0 home")
+    let before = session.catalogue.clone()
+    let _ = submit(mut session, "preview create-tag 3 0 kitchen")
+    let s = Search {}
+    let .Some(r) = begin(mut s, session.catalogue, "sink", .Tagged("home"), 2) else { assert false; return }
+    let script = Script {}
+    assert complete(mut s, session.catalogue, r, scripted(mut script, r.input)) == "ranker unavailable\nTagged #0 draft"
+    assert session.catalogue == before
+    assert submit(mut session, "confirm") == "ok"
+    assert submit(mut session, "get 0") == "#0 draft editor alice draft-7 [home, kitchen]"
+    assert session.catalogue.objects[0].id == before.objects[0].id
+}
+
+test "an old completion arriving first leaves the regranted request pending" {
+    let c = notes_catalogue()
+    let s = Search { root: "/old", notes: [markdown("7:1", "one.md", "old cedar")] }
+    let .Some(a) = begin(mut s, c, "cedar", .All, 1) else { assert false; return }
+    revoke(mut s)
+    s.root = "/new"
+    s.notes.push(markdown("7:1", "two.md", "new birch"))
+    let .Some(b) = begin(mut s, c, "birch", .All, 1) else { assert false; return }
+    let hits: Option<Vec<ranking.Hit>> = .Some([ranking.Hit { reason: .Lexical, id: "p1", score: 1 }])
+    s.pending = .Some(Deferred { request: move b, reply: hits.clone() })
+    assert complete(mut s, c, a, hits) == "discarded"
+    assert s.previews.is_empty()
+    let .Some(done) = std.mem.take(mut s.pending) else { assert false; return }
+    assert complete(mut s, c, done.request, done.reply).starts_with("Tagged 0 · Passages 1")
+    assert preview_hit(s, c, 1).starts_with("two.md · (unheaded) [0..9] new birch")
+    assert !c.journal.replica.snapshot().contains("birch")
+    assert !c.journal.replica.snapshot().contains("cedar")
+}
+
+test "removal invalidates old evidence but duplicate delivery preserves a fresh unrestricted preview" {
+    let a = offline(10)
+    let b = offline(20)
+    let _ = command(mut a, "create 0 file local - note")
+    let _ = command(mut a, "create-tag 1 0 amber")
+    let .Some(base) = select_ops(a, ["10:1", "10:2", "10:3"]) else { assert false; return }
+    assert deliver(mut b, base) == .Some(3)
+    let _ = command(mut b, "remove 3 0 amber")
+    let .Some(batch) = select_ops(b, ["20:4"]) else { assert false; return }
+    let s = Search { root: "/notes", notes: [markdown("10:1", "one.md", "sink")] }
+    let .Some(old) = begin(mut s, a, "sink", .Tagged("amber"), 1) else { assert false; return }
+    let _ = complete(mut s, a, old, rank(old.input))
+    assert preview_hit(s, a, 1).contains("sink")
+    assert deliver(mut a, batch) == .Some(1)
+    assert a.revision == 4 && find_objects(a, "amber").is_empty()
+    assert preview_hit(s, a, 1) == "preview unavailable"
+    let .Some(now) = begin(mut s, a, "sink", .All, 1) else { assert false; return }
+    let _ = complete(mut s, a, now, rank(now.input))
+    let preview = preview_hit(s, a, 1)
+    assert preview.contains("sink")
+    assert deliver(mut a, batch) == .Some(0)
+    assert a.revision == 4 && preview_hit(s, a, 1) == preview
+}
+
+test "stale filtered search refreshes only current handles and never confirms an edit" {
+    let session = Session { catalogue: notes_catalogue() }
+    let s = selected_notes()
+    let _ = submit(mut session, "preview create-tag 4 1 urgent")
+    let .Some(r) = begin(mut s, session.catalogue, "tile", .Tagged("home"), 2) else { assert false; return }
+    let _ = submit(mut session, "assign 4 0 home")
+    let result = complete(mut s, session.catalogue, r, .Some([ranking.Hit { reason: .Lexical, id: "p2", score: 1 }]))
+    assert result == "stale catalogue; search again\nTagged #0 file\nTagged #1 file"
+    assert s.previews.is_empty()
+    assert submit(mut session, "confirm") == "error: stale revision"
+    assert submit(mut session, "find urgent") == "no matches"
+}
+
+priv fn complete(mut s: Search, c: Catalogue, r: Request, reply: Option<Vec<ranking.Hit>>) -> str {
+    finish_page(mut s, c, r, reply) catch { Refusal { reason } => reason }
+}
+
+priv fn preview_hit(s: Search, c: Catalogue, number: u64) -> str {
+    show_hit(s, c, number) catch { Refusal { reason } => reason }
+}
+
+test "a word beside curly quotes, dashes or an ellipsis is found at its original bytes" {
+    provide { std.sys.MemFs } {
+        let raw = "They called it “saffron” at once.\n\nThe sink—tile order came late.\n\nThe gardener’s notes were lost…\n\nCopper\u{202e}pipe"
+        std.sys.Fs.make_dir_all("/notes")?
+        std.sys.write_text("/notes/a.md", raw)?
+        let session = Session { catalogue: notes_catalogue() }
+        let s = Search {}
+        let _ = picker(mut s, mut session, "collection /notes")
+        let _ = picker(mut s, mut session, "allow 0 a.md")
+        let missed: Vec<str> = []
+        for query in ["saffron", "sink", "tile", "gardener", "gardener's", "lost", "“lost”"] {
+            if !picker(mut s, mut session, "search-all $query").contains("Passages 1") || s.previews.len() != 1 { missed.push(query.clone()); continue }
+            let part = s.previews[0].location.section
+            assert raw[part.start..part.end] == part.text
+        }
+        assert std.text.join(missed, " ") == ""
+        // An invisible direction control joins the word it sits in.
+        for query in ["“”", "—", "…", "saff", "copper", "pipe"] {
+            assert picker(mut s, mut session, "search-all $query").contains("no hits")
+        }
+    }
+}
+
+test "a word is found whatever the case of its accented Greek or Cyrillic letters" {
+    provide { std.sys.MemFs } {
+        let raw = "CAFÉ hours changed.\n\nΟΔΟΣ sign\n\nпруд map\n\ncafe\u{301} apart"
+        std.sys.Fs.make_dir_all("/notes")?
+        std.sys.write_text("/notes/a.md", raw)?
+        let session = Session { catalogue: notes_catalogue() }
+        let s = Search {}
+        let _ = picker(mut s, mut session, "collection /notes")
+        let _ = picker(mut s, mut session, "allow 0 a.md")
+        let missed: Vec<str> = []
+        for query in ["CAFÉ", "café", "οδος", "ПРУД"] {
+            let reply = picker(mut s, mut session, "search-all $query")
+            if !reply.contains("Passages 1") || s.previews.len() != 1 { missed.push(query.clone()); continue }
+            let part = s.previews[0].location.section
+            assert raw[part.start..part.end] == part.text
+        }
+        assert std.text.join(missed, " ") == ""
+        // Accents still count, and a combining accent is not the single letter.
+        assert picker(mut s, mut session, "search-all cafe").contains("no hits")
+        assert picker(mut s, mut session, "search-all CAFE\u{301}").contains("cafe\u{301} apart")
+    }
+}
+
+test "letters whose folded form has another byte length keep original previews and stale checks" {
+    provide { std.sys.MemFs } {
+        // Folding shortens ẞ and the Kelvin sign, and lengthens Ⱥ.
+        let raw = "# Straẞe\n\nGROẞ \u{212a}iln Ⱥbc amber\n\nplain"
+        std.sys.Fs.make_dir_all("/notes")?
+        let session = Session { catalogue: notes_catalogue() }
+        let s = Search {}
+        let _ = picker(mut s, mut session, "collection /notes")
+        for query in ["groß", "kiln", "ⱥbc", "amber"] {
+            std.sys.write_text("/notes/a.md", raw)?
+            assert picker(mut s, mut session, "allow 0 a.md") == "allowed #0 · Current"
+            assert picker(mut s, mut session, "search-all $query").contains("Passages 1")
+            assert picker(mut s, mut session, "show 1").starts_with("a.md · Straẞe [12..36] GROẞ \u{212a}iln Ⱥbc amber\n")
+            std.sys.write_text("/notes/a.md", raw.replace("ẞ", "ß"))?
+            assert picker(mut s, mut session, "show 1").starts_with("stale source")
+            assert picker(mut s, mut session, "show 1") == "preview unavailable"
+        }
+    }
+}
+
+test "a shortened passage never separates an accent or joined symbol from its base" {
+    let accent = "cafe\u{301} by the door"
+    assert summary(accent, 4) == "caf…" && summary(accent, 5) == "caf…" && summary(accent, 6) == "cafe\u{301}…"
+    let family = "ab\u{1f469}\u{200d}\u{1f467} sign"
+    for limit in 2..13 { assert summary(family, limit) == "ab…" }
+    assert summary(family, 13) == "ab\u{1f469}\u{200d}\u{1f467}…"
+    assert summary("plain text", 5) == "plain…" && summary("short", 5) == "short"
+}

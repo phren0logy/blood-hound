@@ -1,0 +1,80 @@
+namespace embeddings
+
+/// Number of scalar elements in a nonempty token matrix.
+/// Empty axes and products that cannot fit in u64 have no valid count.
+pub fn element_count(tokens: u64, width: u64) -> Option<u64> {
+    if tokens == 0 || width == 0 { return .None }
+    let count = tokens.checked_mul(width) ?? { return .None }
+    .Some(count)
+}
+
+test "three tokens of width 128 occupy 384 elements" {
+    assert element_count(3, 128) == .Some(384)
+}
+
+test "either empty axis is rejected" {
+    assert element_count(0, 128) is .None
+    assert element_count(1, 0) is .None
+    assert element_count(0, 0) is .None
+}
+
+test "the largest count fits but the next power of two is rejected" {
+    assert element_count(std.u64.MAX, 1) == .Some(std.u64.MAX)
+    assert element_count(4294967296, 4294967296) is .None
+    assert element_count(std.u64.MAX, 2) is .None
+}
+
+@derive(Copy)
+pub enum MatrixError {
+    InvalidShape
+    ByteOverflow
+    OverBudget
+    WrongLength
+    Nonfinite
+    RowOutOfBounds
+}
+
+/// Owned, finite, row-major f32 storage. Unit length is checked by Embedding.
+pub struct Matrix {
+    priv rows: u64
+    priv width: u64
+    priv values: Vec<f32>
+}
+
+/// Check the scalar payload budget before allocating a copy of the input.
+pub fn Matrix.new(rows: u64, width: u64, values: [f32], max_bytes: u64) -> Matrix fails { MatrixError } {
+    validate(rows, width, values, max_bytes)?
+    Matrix { rows, width, values: values.to_vec() }
+}
+
+/// Adopt a producer's existing buffer. The budget covers logical bytes only.
+pub fn Matrix.from_vec(rows: u64, width: u64, move values: Vec<f32>, max_bytes: u64) -> Matrix fails { MatrixError } {
+    validate(rows, width, values, max_bytes)?
+    Matrix { rows, width, values: move values }
+}
+
+priv fn validate(rows: u64, width: u64, values: [f32], max_bytes: u64) fails { MatrixError } {
+    let count = element_count(rows, width) ?? { fail .InvalidShape }
+    let bytes = count.checked_mul(4) ?? { fail .ByteOverflow }
+    if bytes > max_bytes { fail .OverBudget }
+    if values.len() != count { fail .WrongLength }
+    for value in values {
+        if !value.is_finite() { fail .Nonfinite }
+    }
+}
+
+pub fn Matrix.rows(m: Matrix) -> u64 { m.rows }
+pub fn Matrix.width(m: Matrix) -> u64 { m.width }
+pub fn Matrix.values(m: Matrix) -> [f32] { m.values.view_of() }
+
+/// The checked product and index bound guarantee both slice endpoints fit.
+pub fn Matrix.row(m: Matrix, index: u64) -> [f32] fails { MatrixError } {
+    if index >= m.rows { fail .RowOutOfBounds }
+    row_slice(m, index)
+}
+
+// Internal loops with an index already bounded by rows() borrow directly.
+priv fn row_slice(m: Matrix, index: u64) -> [f32] {
+    let start = index * m.width
+    m.values.view_of()[start..start + m.width]
+}

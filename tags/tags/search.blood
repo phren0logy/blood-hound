@@ -1,0 +1,259 @@
+namespace tags
+
+// Only Input and hits cross the ranker boundary.
+priv struct Input {
+    query: str
+    limit: u64
+    passages: Vec<ranking.Passage> = []
+}
+
+@derive(Eq)
+priv struct Location {
+    object: str
+    relative: str
+    digest: str
+    section: Section
+}
+
+priv enum Scope { All, Tagged(str) }
+
+priv fn tagged_objects(c: Catalogue, scope: Scope) -> Vec<u64> {
+    match scope {
+        .All => [],
+        .Tagged(name) => find_objects(c, name),
+    }
+}
+
+priv struct Request {
+    visible: u64 = 0
+    prior: Vec<Preview> = []
+    expected: Option<ranking.Hit> = .None
+    generation: u64
+    grant: u64
+    revision: u32
+    scope: Scope
+    input: Input
+    locations: Vec<Location> = []
+}
+
+priv struct Deferred {
+    request: Request
+    reply: Option<Vec<ranking.Hit>>
+}
+
+priv struct Expansion {
+    query: str
+    scope: Scope
+    next: ranking.Hit
+}
+
+priv struct Preview {
+    location: Location
+    score: u64
+}
+
+priv struct Search {
+    more: Option<Expansion> = .None
+    root: str = ""
+    root_id: Option<std.sys.FileId> = .None
+    grant: u64 = 0
+    generation: u64 = 0
+    notes: Vec<Note> = []
+    pending: Option<Deferred> = .None
+    previews: Vec<Preview> = []
+    preview_revision: u32 = 0
+    preview_scope: Scope = .All
+}
+
+priv fn invalidate(mut s: Search) {
+    s.more = .None
+    s.generation += 1
+    s.pending = .None
+    s.previews.clear()
+}
+
+priv fn revoke(mut s: Search) {
+    invalidate(mut s)
+    s.grant += 1
+    s.root = ""
+    s.root_id = .None
+    s.notes.clear()
+}
+
+priv fn begin(mut s: Search, c: Catalogue, query: str, scope: Scope, limit: u64) -> Option<Request> {
+    invalidate(mut s)
+    if limit == 0 || query.trim().is_empty() { return .None }
+    if scope is .Tagged(name) { if !valid(name) { return .None } }
+    let r = Request {
+        generation: s.generation, grant: s.grant, revision: c.revision, scope: scope.clone(),
+        input: Input { query: query.clone(), limit }
+    }
+    let selected = tagged_objects(c, scope)
+    let order: u64 = 0
+    if !s.root.is_empty() {
+        for note in s.notes {
+            if note.lifecycle != "Current" { continue }
+            let .Some(i) = by_id(c, note.object) else { continue }
+            for section in note.sections {
+                order += 1
+                if !(scope is .All) && !selected.contains(i) { continue }
+                r.input.passages.push(ranking.Passage { id: "p$order", text: section.text.clone() })
+                r.locations.push(Location {
+                    object: note.object.clone(), relative: note.relative.clone(),
+                    digest: note.digest.clone(), section: section.clone()
+                })
+            }
+        }
+    }
+    .Some(move r)
+}
+
+priv fn authorized(s: Search, loc: Location) -> bool {
+    if s.root.is_empty() { return false }
+    for n in s.notes {
+        if n.object == loc.object && n.relative == loc.relative && n.lifecycle == "Current" &&
+            n.digest == loc.digest && n.sections.contains(loc.section) { return true }
+    }
+    false
+}
+
+priv fn checked(r: Request, hits: Vec<ranking.Hit>) -> Option<Vec<u64>> {
+    if hits.len() > r.input.limit { return .None }
+    let indices: Vec<u64> = []
+    for j in 0..hits.len() {
+        let h = hits[j]
+        if h.reason != .Lexical || h.score == 0 { return .None }
+        if j > 0 {
+            let prev = hits[j-1]
+            if prev.score < h.score || (prev.score == h.score && prev.id >= h.id) { return .None }
+        }
+        for k in 0..r.input.passages.len() {
+            if r.input.passages[k].id == h.id {
+                if indices.contains(k) { return .None }
+                indices.push(k)
+                break
+            }
+        }
+        if indices.len() != j + 1 { return .None }
+    }
+    .Some(move indices)
+}
+
+priv fn excerpt(loc: Location) -> str {
+    "${loc.relative} · ${loc.section.heading} [${loc.section.start}..${loc.section.end}] ${loc.section.text}"
+}
+
+// A ranking fault must leave the current selection editable. Return only
+// catalogue handles and kinds, never bindings, source text or stale hits.
+priv fn fallback(c: Catalogue, scope: Scope, error: str) -> str {
+    let rows: Vec<str> = [error.clone()]
+    for i in tagged_objects(c, scope) {
+        rows.push("Tagged #$i ${c.objects[i].kind}")
+    }
+    std.text.join(rows, "\n")
+}
+
+priv enum Rejection { Discarded, Changed, Unavailable(str) }
+
+// Callers refresh the local sources immediately before display and preview.
+// Consume a generation once. An older completion cannot erase a newer result.
+priv fn accept_page(mut s: Search, c: Catalogue, r: Request, reply: Option<Vec<ranking.Hit>>) -> Option<Rejection> {
+    if r.generation != s.generation || r.grant != s.grant { return .Some(.Discarded) }
+    invalidate(mut s)
+    if r.revision != c.revision { return .Some(.Unavailable("stale catalogue; search again")) }
+    let .Some(hits) = reply else { return .Some(.Unavailable("ranker unavailable")) }
+    let .Some(indices) = checked(r, hits) else { return .Some(.Unavailable("invalid response")) }
+    let offset = r.prior.len()
+    if r.expected is .Some(next) {
+        if hits.len() <= offset || hits[offset] != next { return .Some(.Changed) }
+        for j in 0..offset {
+            if r.prior[j].score != hits[j].score || r.prior[j].location != r.locations[indices[j]] {
+                return .Some(.Changed)
+            }
+        }
+    }
+    for k in indices {
+        if !authorized(s, r.locations[k]) { return .Some(.Unavailable("stale source; refresh access")) }
+    }
+    s.preview_revision = c.revision
+    s.preview_scope = r.scope.clone()
+    if r.visible > 0 && hits.len() > r.visible {
+        let _ = indices.try_remove(r.visible)
+        s.more = .Some(Expansion { query: r.input.query.clone(), scope: r.scope.clone(), next: hits[r.visible].clone() })
+    }
+    for j in 0..indices.len() {
+        s.previews.push(Preview { location: r.locations[indices[j]].clone(), score: hits[j].score })
+    }
+    .None
+}
+
+priv fn finish_page(mut s: Search, c: Catalogue, r: Request, reply: Option<Vec<ranking.Hit>>) -> str fails { Refusal } {
+    if accept_page(mut s, c, r, reply) is .Some(error) {
+        fail Refusal { reason: match error {
+            .Discarded => "discarded",
+            .Changed => "results changed; search again",
+            .Unavailable(reason) => fallback(c, r.scope, reason),
+        } }
+    }
+    let offset = r.prior.len()
+    let tagged = tagged_objects(c, r.scope)
+    let objects: Vec<u64> = []
+    for j in offset..s.previews.len() {
+        let loc = s.previews[j].location
+        let .Some(i) = by_id(c, loc.object) else { fail Refusal { reason: fallback(c, r.scope, "stale source; refresh access") } }
+        if !objects.contains(i) { objects.push(i) }
+    }
+    if offset == 0 {
+        for i in tagged { if !objects.contains(i) { objects.push(i) } }
+    }
+    let rows = notices(s, tagged.len(), offset, r.input.passages.is_empty())
+    for i in objects {
+        let label = if tagged.contains(i) { "Tagged " } else { "" }
+        rows.push("$label#$i ${c.objects[i].kind}")
+        for j in offset..s.previews.len() {
+            let loc = s.previews[j].location
+            if c.objects[i].id != loc.object { continue }
+            rows.push("  Passage ${j+1} · lexical ${s.previews[j].score} · ${summary(loc.section.text, 160)}")
+        }
+    }
+    std.text.join(rows, "\n")
+}
+
+// What the counts and scores mean, before any row.
+priv fn notices(s: Search, tagged: u64, offset: u64, empty_scope: bool) -> Vec<str> {
+    let rows: Vec<str> = ["Tagged $tagged · Passages ${s.previews.len()}"]
+    if offset > 0 { rows.push("Showing ${offset + 1}–${s.previews.len()}") }
+    if s.more is .Some(next) {
+        let tied = s.previews[s.previews.len()-1].score == next.next.score
+        rows.push(if tied { "Equal lexical score beyond cutoff · type more to compare" } else { "More matches · type more" })
+    }
+    if !s.previews.is_empty() { rows.push("Lexical matches only · check the source") }
+    if s.previews.len() > 1 && s.previews[0].score == s.previews[1].score {
+        rows.push("Shared highest lexical score · compare the sources")
+    }
+    if s.notes.is_empty() { rows.push("no grants") }
+    else if empty_scope { rows.push("empty scope") }
+    else if s.previews.is_empty() { rows.push("no hits") }
+    rows
+}
+
+priv fn one_line(text: str) -> str { text.replace("\r\n", " ").replace("\n", " ") }
+
+priv fn summary(text: str, limit: u64) -> str {
+    let body = one_line(text)
+    if body.len() <= limit { return body }
+    let end = body.floor_char_boundary(limit)
+    // Keep an accent with its letter. "café" must not be shown as "cafe".
+    if end > 0 {
+        let last = std.text.prev_grapheme(body, end)
+        if std.text.next_grapheme(body, last) > end { end = last }
+    }
+    "${body[..end]}…"
+}
+
+priv fn show_hit(s: Search, c: Catalogue, number: u64) -> str fails { Refusal } {
+    if number == 0 || number > s.previews.len() || s.preview_revision != c.revision { fail Refusal { reason: "preview unavailable" } }
+    let loc = s.previews[number-1].location
+    if !authorized(s, loc) { fail Refusal { reason: "preview unavailable" } }
+    "${reviewed_excerpt(s, c, loc)}\nSHA-256 ${loc.digest}"
+}

@@ -1,0 +1,7 @@
+Package {
+    name: "cli"
+    version: "0.1.0"
+    entry: "cli.main"
+    caps: [.Stdio, .Random, .Fs, .Env]
+    deps: [Dep { name: "tags", caps: [.Stdio, .Random, .Fs, .Env] }]
+}

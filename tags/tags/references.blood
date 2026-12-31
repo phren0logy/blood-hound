@@ -1,0 +1,65 @@
+namespace tags
+
+// Interpret simple relative references against the same granted snapshot.
+// Never open a path supplied by a link or select the first duplicate heading.
+priv fn resolve_link(s: Search, c: Catalogue, from: str, target: str, wiki: bool) -> str {
+    let missing = "unresolved"
+    let parts = target.split("#")
+    if target.is_empty() || parts.len() > 2 || target.contains(":") || target.contains("|") { return missing }
+    let path = parts[0].clone()
+    if path.is_empty() { path = from.clone() }
+    else {
+        if !wiki && path.ends_with(".json") { return "reference only · JSON not opened" }
+        if wiki && !path.ends_with(".md") { path.push(".md") }
+        if !permitted_path(path) { return missing }
+        if from.contains("/") {
+            let parent = std.path.parent(from) ?? { return missing }
+            path = std.path.join(parent, path)
+        }
+    }
+    let selected = tagged_objects(c, s.preview_scope)
+    for note in s.notes {
+        if note.relative != path || note.lifecycle != "Current" { continue }
+        let .Some(i) = by_id(c, note.object) else { return missing }
+        if !(s.preview_scope is .All) && !selected.contains(i) { return missing }
+        if parts.len() == 1 { return path }
+        if parts[1].is_empty() { return missing }
+        let found = ""
+        for h in note.headings {
+            if h.title != parts[1] { continue }
+            if !found.is_empty() { return "ambiguous heading · choose a passage by byte range" }
+            found = "$path#${h.title} [${h.at}]"
+        }
+        if !found.is_empty() { return found }
+    }
+    missing
+}
+
+priv fn reviewed_excerpt(s: Search, c: Catalogue, loc: Location) -> str {
+    let result = excerpt(loc)
+    for n in s.notes {
+        if n.object != loc.object { continue }
+        let seen = false
+        for h in n.headings {
+            if h.title != loc.section.heading { continue }
+            if seen { result.push(" · Duplicate heading · use the byte range"); break }
+            seen = true
+        }
+    }
+    let line = loc.section.text
+    let at: u64 = 0
+    let count: u64 = 0
+    while at + 1 < line.len() {
+        let wiki = line.byte(at) == 91 && line.byte(at+1) == 91
+        if !wiki && !(line.byte(at) == 93 && line.byte(at+1) == 40) { at += 1; continue }
+        if count == 8 { result.push(" · More links unchecked"); break }
+        let close = if wiki { "]]" } else { ")" }
+        at += 2
+        let end = line[at..].find(close) ?? { result.push(" · Link unresolved"); break }
+        let status = resolve_link(s, c, loc.relative, line[at..at+end].clone(), wiki)
+        result.push(" · Link $status")
+        at += end + close.len()
+        count += 1
+    }
+    result
+}

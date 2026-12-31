@@ -1,0 +1,187 @@
+namespace tags
+
+// Treat a changed or missing file as a reason to ask for a new grant.
+// Never attach an old reference to a replacement file by path alone.
+priv fn refresh(mut s: Search) -> bool needs { std.sys.Fs } {
+    if s.root.is_empty() { return true }
+    let info = std.sys.Fs.lstat(s.root) ?? { revoke(mut s); return false }
+    if !directory(s.root) || info.file_id() != s.root_id {
+        revoke(mut s)
+        return false
+    }
+    let changed = false
+    let i = s.notes.len()
+    while i > 0 {
+        i -= 1
+        let n = s.notes[i]
+        if read_note(s.root, n.object, n.relative, n.identity) is .Some(now) {
+            if now == n { continue }
+        }
+        let _ = s.notes.try_remove(i)
+        changed = true
+    }
+    if changed { invalidate(mut s); s.grant += 1 }
+    !changed
+}
+
+priv fn cancel(mut s: Search, mut session: Session) -> str {
+    let targets: Vec<str> = []
+    if !session.pending.is_empty() { targets.push("edit") }
+    if s.pending.is_some() { targets.push("search") }
+    if !s.previews.is_empty() { targets.push("passage previews") }
+    session.pending.clear()
+    invalidate(mut s)
+    if targets.is_empty() { return "nothing pending" }
+    "cancelled ${std.text.join(targets, " and ")}"
+}
+
+priv fn allow(mut s: Search, c: Catalogue, args: str) -> str needs { std.sys.Fs } fails { Refusal } {
+    if s.root.is_empty() { fail Refusal { reason: "select a collection first" } }
+    let split = args.find(" ") ?? { fail Refusal { reason: "expected ID and relative path" } }
+    let .Some(i) = object_id(c, args[..split]) else { fail Refusal { reason: "unknown object" } }
+    grant_note(mut s, c, i, args[split+1..].trim())?
+}
+
+priv fn grant_note(mut s: Search, c: Catalogue, i: u64, path: str) -> str needs { std.sys.Fs } fails { Refusal } {
+    if c.objects[i].kind != "file" { fail Refusal { reason: "expected a file reference" } }
+    let object = c.objects[i].id
+    for n in s.notes {
+        if n.relative != path && std.text.ascii_lower_str(n.relative) == std.text.ascii_lower_str(path) {
+            revoke(mut s)
+            fail Refusal { reason: "case collision · grants revoked for review" }
+        }
+        if n.relative == path || n.object == object { fail Refusal { reason: "already bound; revoke before rebinding" } }
+    }
+    let .Some(note) = read_note(s.root, object, path) else { fail Refusal { reason: "source refused" } }
+    invalidate(mut s)
+    s.grant += 1
+    let status = note.lifecycle.clone()
+    s.notes.push(move note)
+    "allowed #$i · $status"
+}
+
+priv fn page(mut s: Search, c: Catalogue, query: str, scope: Scope, limit: u64, expected: Option<ranking.Hit> = .None) -> bool {
+    let prior = std.mem.take(mut s.previews)
+    let .Some(request) = begin(mut s, c, query, scope, limit + 1) else { return false }
+    request.visible = limit
+    if expected.is_some() {
+        request.prior = move prior
+        request.expected = expected.clone()
+    }
+    let reply = rank(request.input)
+    s.pending = .Some(Deferred { request: move request, reply: move reply })
+    true
+}
+
+priv fn revoke_note(mut s: Search, c: Catalogue, handle_text: str) -> str fails { Refusal } {
+    let .Some(handle) = object_id(c, handle_text) else { fail Refusal { reason: "unknown object" } }
+    for i in 0..s.notes.len() {
+        if s.notes[i].object == c.objects[handle].id {
+            let _ = s.notes.try_remove(i)
+            invalidate(mut s)
+            s.grant += 1
+            return "revoked #$handle"
+        }
+    }
+    "not granted"
+}
+
+// Leave the old collection first, so a mistyped switch never keeps its grants.
+priv fn collection(mut s: Search, line: str) -> str needs { std.sys.Fs } fails { Refusal } {
+    revoke(mut s)
+    if !line.starts_with("collection") { fail Refusal { reason: "collection revoked · type collection in lowercase" } }
+    if !line.starts_with("collection ") { fail Refusal { reason: "collection revoked · expected absolute directory without links" } }
+    let root = line[11..].trim()
+    if !directory(root) { fail Refusal { reason: "collection revoked · expected absolute directory without links" } }
+    let info = std.sys.Fs.lstat(root) ?? { fail Refusal { reason: "collection revoked · directory unavailable" } }
+    s.root_id = info.file_id()
+    s.root = move root
+    "collection selected; allow each note separately"
+}
+
+priv fn show_more(mut s: Search, c: Catalogue, move expansion: Expansion) fails { Refusal } {
+    if s.preview_revision != c.revision {
+        invalidate(mut s)
+        fail Refusal { reason: "stale catalogue; search again" }
+    }
+    let limit = s.previews.len() + 10
+    if !page(mut s, c, expansion.query, expansion.scope, limit, .Some(expansion.next)) { fail Refusal { reason: "invalid search" } }
+}
+
+priv fn search_command(mut s: Search, mut session: Session, line: str) -> str needs { std.sys.Fs } fails { Refusal } {
+    if line == "kitchen" { return kitchen() }
+    if line == "rerank-demo" { return rerank_demo() }
+    if line == "revoke" {
+        revoke(mut s)
+        return "collection revoked"
+    }
+    if line.starts_with("revoke ") { return revoke_note(mut s, session.catalogue, line[7..].trim())? }
+    if line == "abort" || line == "cancel" { return cancel(mut s, mut session) }
+    // Any case shows intent to switch. Only the lowercase command can select.
+    if std.text.ascii_lower_str(line).starts_with("collection") { return collection(mut s, line)? }
+    if line.starts_with("allow ") { return allow(mut s, session.catalogue, line[6..])? }
+    let verb = line.split(" ")[0]
+    let all = verb == "search-all" || verb == "start-all"
+    let searching = all || verb == "search" || verb == "start"
+    if !searching && line != "more" && !line.starts_with("finish ") && !line.starts_with("show ") {
+        return session_command(mut session, line)?
+    }
+    if searching { invalidate(mut s) }
+    if !refresh(mut s) { fail Refusal { reason: "stale source; review collection and allow changed notes again" } }
+    if line.starts_with("show ") {
+        let n = std.num.parse_u64(line[5..]) ?? { fail Refusal { reason: "expected passage number" } }
+        return show_hit(s, session.catalogue, n)?
+    }
+    if line == "more" {
+        let .Some(expansion) = std.mem.take(mut s.more) else { return "no more matches" }
+        show_more(mut s, session.catalogue, move expansion)?
+    } else if searching {
+        let args = line[verb.len()..].trim()
+        let scope: Scope = .All
+        let query = args.clone()
+        if !all {
+            let split = args.find(" ") ?? { fail Refusal { reason: "expected TAG followed by query" } }
+            scope = .Tagged(args[..split].clone())
+            query = args[split+1..].trim()
+        }
+        if !page(mut s, session.catalogue, query, scope, 10) {
+            fail Refusal { reason: "invalid scope or empty query" }
+        }
+        if verb == "start" || verb == "start-all" { return "pending search ${s.generation}" }
+    } else {
+        let generation = std.num.parse_u64(line[7..]) ?? { fail Refusal { reason: "expected search generation" } }
+        if generation != s.generation { fail Refusal { reason: "discarded" } }
+    }
+    let .Some(done) = std.mem.take(mut s.pending) else { fail Refusal { reason: "discarded" } }
+    if !refresh(mut s) { fail Refusal { reason: "stale source; review collection and allow changed notes again" } }
+    finish_page(mut s, session.catalogue, done.request, done.reply)?
+}
+
+priv fn picker(mut s: Search, mut session: Session, line: str) -> str needs { std.sys.Fs } {
+    search_command(mut s, mut session, line) catch { Refusal { reason } => reason }
+}
+
+// All four steps operate on disposable data, including the Markdown file.
+priv fn kitchen() -> str {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/notes") ?? { return "fixture unavailable" }
+        std.sys.write_text("/notes/quote.md", "# Kitchen\nThe contractor pays to move the sink.\n") ?? { return "fixture unavailable" }
+        let session = Session { catalogue: example_catalogue() }
+        let s = Search {}
+        let rows: Vec<str> = []
+        for line in [
+            "find home", "create 10 file local - note", "collection /notes", "allow 4 quote.md",
+            "search-all move the sink", "search home/kitchen move the sink", "assign 11 4 home/kitchen",
+            "search home/kitchen move the sink", "show 1", "start home/kitchen move the sink"
+        ] {
+            rows.push("> $line")
+            rows.push(picker(mut s, mut session, line))
+        }
+        let generation = s.generation
+        for line in ["revoke", "finish $generation", "show 1", "find home"] {
+            rows.push("> $line")
+            rows.push(picker(mut s, mut session, line))
+        }
+        std.text.join(rows, "\n")
+    }
+}

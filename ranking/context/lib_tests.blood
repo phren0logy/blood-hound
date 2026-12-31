@@ -1,0 +1,34 @@
+namespace context
+
+test "link café search results to the occurrences still available" {
+    let notes = [
+        ranking.Passage { id: "desk", text: "Café open" },
+        ranking.Passage { id: "board", text: "Café closed" },
+        ranking.Passage { id: "gate", text: "Café open" },
+        ranking.Passage { id: "draft", text: "Café hours pending" }
+    ]
+    let hits = ranking.lexical("café hours", 4, notes)?
+    assert hits[0].id == "draft"
+    let repeat = hits[1].clone()
+    hits.push(move repeat)
+
+    // The draft is no longer available. Keep both accounts and the two sources
+    // that use the same words. The allowed slice itself is not in rank order.
+    let all = select(hits, notes[..3], 32)?
+    assert !all.omitted_for_budget && all.passages.len() == 3
+    assert all.passages[0].id == "board" && all.passages[0].text == "Café closed"
+    assert all.passages[1].id == "desk" && all.passages[1].text == "Café open"
+    assert all.passages[2].id == "gate" && all.passages[2].text == "Café open"
+
+    // The first note needs 12 bytes. The second fits exactly in 10.
+    let small = select(hits, notes[..3], 10)?
+    assert small.omitted_for_budget && small.passages.len() == 1
+    assert small.passages[0].id == "desk" && small.passages[0].text == "Café open"
+    let short = select(hits, notes[..3], 9)?
+    assert short.omitted_for_budget && short.passages.is_empty()
+    let revoked = select(hits, [], 0)?
+    assert !revoked.omitted_for_budget && revoked.passages.is_empty()
+    let ambiguous = [notes[0].clone(), notes[0].clone()]
+    assert (try select(hits, ambiguous, 32)) is .Err(.DuplicateId)
+    assert (try select(hits, [ranking.Passage { id: "", text: "Café" }], 32)) is .Err(.EmptyId)
+}

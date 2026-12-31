@@ -1,0 +1,87 @@
+namespace tags_workflow
+
+// Two stores, one file carried between them, and a separate process per step.
+priv fn share_drill() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let tmp = std.r#test.TempDir.with_prefix("fibril-share")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let desk = tmp.join("desk")?
+    let phone = tmp.join("phone")?
+    for dir in [desk.clone(), phone.clone()] {
+        std.sys.Fs.make_dir_all(dir)?
+        if status("--init", dir)? != .Code(0) { return false }
+    }
+    if session("create 0 draft marrow profile note-7\ncreate-tag 1 0 harbor\ncreate-tag 3 0 private\nquit\n", desk)?.is_empty() { return false }
+    let offer = invoke([], ["--share", desk.clone(), "harbor"], 0)?
+    let .Some(sent) = after_code(offer) else { return false }
+    let path = tmp.join("tags.txt")?
+    // A refused send must leave the file from an earlier trip alone.
+    std.sys.write_text(path, "older")?
+    if !invoke([], ["--send", desk.clone(), "000000000000", path.clone(), "harbor"], 5)?.is_empty() ||
+        !invoke([], ["--send", desk.clone(), sent.clone(), path.clone(), "harbor"], 5)?.is_empty() ||
+        std.sys.Fs.read(path)? != std.bytes.of_str("older") { return false }
+    let file = sent_file(tmp.join("new.txt")?, desk, sent, "harbor")?
+    let item = first_id(api(desk, r#"{"version":1,"op":"find","name":"private"}"#)?) ?? { return false }
+    if file.is_empty() || file.contains("$item\\") || file.contains("private") || file.contains("note-7") { return false }
+    let review = invoke(std.bytes.of_str(file), ["--receive", phone.clone()], 0)?
+    let .Some(approved) = after_code(review) else { return false }
+    if !review.starts_with("new tag harbor\n") { return false }
+    if invoke(std.bytes.of_str(file), ["--accept", phone.clone(), approved.clone()], 0)? != "saved\n" { return false }
+    // The catalogue changed, so the same approval cannot be used twice.
+    let saved = std.sys.Fs.read("$phone/catalogue.fibril")?
+    if !invoke(std.bytes.of_str(file), ["--accept", phone.clone(), approved], 0)?.is_empty() { return false }
+    if std.sys.Fs.read("$phone/catalogue.fibril")? != saved { return false }
+    if !invoke(std.bytes.of_str(file), ["--receive", phone.clone()], 0)?.starts_with("nothing new\n") { return false }
+    // One tag, one ID on both sides.
+    let tag = r#"{"version":1,"op":"resolve_tag","name":"harbor"}"#
+    let mine = tag_part(api(desk, tag)?)
+    if mine.is_none() || mine != tag_part(api(phone, tag)?) { return false }
+    carried_change(desk, phone)?
+}
+
+// An editor on the second device is showing its drafts by tag when a carried
+// merge and rename arrive. Its old view is refused and a new one is its own.
+priv fn carried_change(desk: str, phone: str) -> bool needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let draft = first_id(api(phone, r#"{"version":1,"op":"register","revision":1,"app":"marrow","account":"profile","key":"3"}"#)?) ?? { return false }
+    let old = tag_id(api(phone, r#"{"version":1,"op":"resolve_tag","name":"harbor"}"#)?) ?? { return false }
+    let assign = "{\"version\":1,\"op\":\"assign\",\"revision\":2,\"id\":\"$draft\",\"tag\":\"$old\"}"
+    // The first device's draft uses the same app and account, so only a leak could find it.
+    let look = r#"{"version":1,"op":"lookup","app":"marrow","account":"profile","keys":["note-7","3"]}"#
+    let none = r#"{"id":"","kind":"draft","tags":[]}"#
+    if api(phone, assign)?.is_empty() || api(phone, look)? != batch_reply(3, [none.clone(), tagged(draft, old, "harbor")]) { return false }
+    if session("create-tag 5 0 sea\nmerge 7 harbor sea\nrename 8 sea ocean\nquit\n", desk)?.is_empty() { return false }
+    let .Some(sent) = after_code(invoke([], ["--share", desk.clone(), "ocean"], 0)?) else { return false }
+    let file = sent_file("$desk/second.txt", desk, sent, "ocean")?
+    let review = invoke(std.bytes.of_str(file), ["--receive", phone.clone()], 0)?
+    if !review.starts_with("harbor becomes ocean (also harbor, sea)\nitem #0 changes from [harbor] to [ocean]\ncode ") { return false }
+    let .Some(approved) = after_code(review) else { return false }
+    if invoke(std.bytes.of_str(file), ["--accept", phone.clone(), approved], 0)? != "saved\n" { return false }
+    let now = tag_id(api(phone, r#"{"version":1,"op":"resolve_tag","name":"ocean"}"#)?) ?? { return false }
+    let remove = "{\"version\":1,\"op\":\"remove\",\"revision\":3,\"id\":\"$draft\",\"tag\":\"$old\"}"
+    now != old && api(phone, remove, 1)? == error_reply("stale", 6) &&
+        api(phone, remove.replace("\"revision\":3", "\"revision\":6"), 1)? == error_reply("retired_tag", 6) &&
+        api(phone, look)? == batch_reply(6, [none, tagged(draft, now, "ocean")])
+}
+
+priv fn tagged(id: str, tag: str, name: str) -> str {
+    "{\"id\":\"$id\",\"kind\":\"draft\",\"tags\":[{\"id\":\"$tag\",\"name\":\"$name\"}]}"
+}
+
+priv fn tag_id(raw: str) -> str fails { std.json.Bad } {
+    std.json.Cursor.new(raw).field("tag")?.field("id")?.as_str()?
+}
+
+priv fn after_code(review: str) -> Option<str> {
+    let parts = review.trim().split("\ncode ")
+    if parts.len() == 2 { .Some(parts[1].clone()) } else { .None }
+}
+
+priv fn tag_part(reply: str) -> Option<str> {
+    let at = reply.find("\"tag\":") ?? { return .None }
+    .Some(reply[at..].clone())
+}
+
+priv fn sent_file(path: str, desk: str, code: str, tag: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if invoke([], ["--send", desk.clone(), code.clone(), path.clone(), tag.clone()], 0)? != "wrote $path\n" { return "" }
+    if std.sys.Fs.stat(path)?.mode % 512 != 384 { return "" }
+    std.sys.Fs.read(path)?.to_str() ?? ""
+}

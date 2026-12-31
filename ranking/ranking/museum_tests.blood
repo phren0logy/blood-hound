@@ -1,0 +1,41 @@
+namespace ranking
+
+priv fn museum() -> Vec<Passage> {
+    [
+        passage("M01", "The brass diving helmet in the Harbor Room belonged to Ottilie Brannock, who used it to recover lost anchors from Wrenmouth Bay."),
+        passage("M02", "The museum's oldest map, drawn in 1742, shows a ferry crossing where the stone bridge now stands."),
+        passage("M03", "Schoolchildren found the mammoth tooth on display in a gravel pit behind the Tollan Mill in 1968."),
+        passage("M04", "The blue wedding dress in the textile gallery was sewn from a wartime parachute by seamstress Ilse Varga."),
+        passage("M05", "The clock above the museum entrance stopped at 4:17 during the flood of 1911 and has been left unrepaired as a memorial."),
+        passage("M06", "Baker Aldous Finch's iron waffle press stamps each waffle with a heron, the emblem of the town."),
+        passage("M07", "The stuffed otter named Pickles served as the fire brigade's mascot before being given to the museum."),
+        passage("M08", "A locked sea chest donated by the Quillfeather family was finally opened in 2009 and found to hold hundreds of unsent love letters."),
+        passage("M09", "The printing gallery's hand press produced the first issue of the Wrenmouth Lantern, a weekly newspaper."),
+        passage("M10", "Visitors may ring the old schoolhouse bell only on Founders' Day, when the museum offers free admission.")
+    ]
+}
+
+priv fn museum_questions() -> Vec<Judgment> {
+    [
+        Judgment { question: "Who wore the brass helmet to retrieve anchors from the bay?", source: "M01" },
+        Judgment { question: "What did people use to get across the water before the stone bridge, according to the oldest map?", source: "M02" },
+        Judgment { question: "Where did the children dig up the giant tooth from a mammoth?", source: "M03" },
+        Judgment { question: "What material was the blue bridal gown made from?", source: "M04" },
+        Judgment { question: "Why has nobody fixed the stopped clock over the front door?", source: "M05" },
+        Judgment { question: "Which bird appears on waffles made with the baker's press?", source: "M06" },
+        Judgment { question: "Which animal was once the mascot of the town's firefighters?", source: "M07" },
+        Judgment { question: "What was discovered inside the family's sea chest when it was unlocked?", source: "M08" },
+        Judgment { question: "Which newspaper's first edition came off the hand press?", source: "M09" },
+        Judgment { question: "On what day are guests allowed to ring the school bell?", source: "M10" }
+    ]
+}
+
+priv fn museum_controls() -> Vec<str> {
+    [
+        "How much did the museum pay for the brass diving helmet?",
+        "Who drew the 1742 map of the ferry crossing?",
+        "What time does the museum close on Founders' Day?",
+        "To whom were the unsent love letters in the sea chest addressed?",
+        "How do I replace a flat tire on a bicycle?"
+    ]
+}

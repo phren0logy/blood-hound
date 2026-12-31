@@ -1,0 +1,35 @@
+namespace mobile
+
+// Only public functions and no child process, as in an app on a phone.
+test "an app without the command creates a catalogue, picks a tag for a saved draft and reads it back" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let register = r#"{"version":1,"op":"register","revision":0,"app":"marrow","account":"phone","key":"7"}"#
+        assert tags.create_store("/app") is .Refused
+        std.sys.Fs.make_dir_all("/app")?
+        assert tags.ask("/app", register).contains("\"code\":\"store_error\"")
+        assert tags.create_store("/app") is .Created
+        let first = std.sys.Fs.read("/app/catalogue.fibril")?
+        assert tags.create_store("/app") is .Exists && std.sys.Fs.read("/app/catalogue.fibril")? == first
+        let id = std.json.Cursor.new(tags.ask("/app", register)).field("objects")?.index(0)?.field("id")?.as_str()?.clone()
+        // The first tag is new, on another draft. The second draft picks it.
+        assert tags.ask("/app", "{\"version\":1,\"op\":\"create_tag\",\"revision\":1,\"id\":\"$id\",\"name\":\"sea/pier\"}").contains("\"code\":\"ok\"")
+        let other = std.json.Cursor.new(tags.ask("/app", r#"{"version":1,"op":"register","revision":3,"app":"marrow","account":"phone","key":"8"}"#)).field("objects")?.index(0)?.field("id")?.as_str()?.clone()
+        let s = tags.selection("/app", other) ?? { fail std.NotFound {} }
+        assert s.choices.len() == 1 && s.choices[0].name == "sea/pier"
+        let stale = tags.selection("/app", other) ?? { fail std.NotFound {} }
+        assert tags.attach(s, 0) == "ok"
+        let saved = std.sys.Fs.read("/app/catalogue.fibril")?
+        // A second tap on an old screen changes nothing.
+        assert tags.attach(stale, 0) == "stale"
+        let tag = "{\"id\":\"${s.choices[0].id}\",\"name\":\"sea/pier\"}"
+        assert tags.ask("/app", r#"{"version":1,"op":"lookup","app":"marrow","account":"phone","keys":["9","8"]}"#) ==
+            "{\"version\":1,\"code\":\"ok\",\"revision\":5,\"objects\":[{\"id\":\"\",\"kind\":\"draft\",\"tags\":[]},{\"id\":\"$other\",\"kind\":\"draft\",\"tags\":[$tag]}],\"capabilities\":[]}"
+        let long = "{\"version\":1,\"op\":\"capabilities\"}${" ".repeat(16384)}"
+        assert tags.ask("/app", long).contains("invalid_request") && !tags.ask("/app", "").contains("ok")
+        assert std.sys.Fs.read("/app/catalogue.fibril")? == saved
+        // A damaged catalogue is reported, never replaced.
+        std.sys.write_text("/app/catalogue.fibril", "damaged")?
+        assert tags.create_store("/app") is .Exists && tags.ask("/app", register).contains("store_error")
+        assert std.sys.Fs.read_text("/app/catalogue.fibril")? == "damaged"
+    }
+}

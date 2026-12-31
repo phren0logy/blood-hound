@@ -1,0 +1,109 @@
+namespace ranking
+
+priv fn reserve_sources() -> Vec<Passage> {
+    [
+        passage("R01", "Foot passengers holding Marram Sound passes board the festival ferry at Pier 3 in Caddow Harbour, with the first sailing leaving at 7:15 each morning."),
+        passage("R02", "Vehicles heavier than 3.5 tonnes may cross to Ossel Island only on the flat barge that runs at high tide on Tuesdays and Wednesdays before the gates open."),
+        passage("R03", "If winds in the Skerry Channel exceed 40 knots, all boat crossings are suspended and ticket holders are sheltered in the Caddow school gymnasium until the harbourmaster clears departures."),
+        passage("R04", "Wristbands are collected from the blue kiosk beside the lighthouse steps, where each attendee must show the booking code and a photo ID."),
+        passage("R05", "Tents may be pitched in Bracken Meadow from noon on Thursday, but the dune strip to the west is closed to campers to protect nesting terns."),
+        passage("R06", "Campervans are limited to 60 reserved bays on the old airstrip, and none of them has an electrical hookup."),
+        passage("R07", "Free drinking water comes from five copper taps along the sheep track, supplied by a desalination unit parked behind the chapel ruins."),
+        passage("R08", "Food stalls and bars accept only the tap-to-pay shell token, which can be topped up at the green hut and refunded within 30 days of the closing night."),
+        passage("R09", "Performers' instruments travel in climate-sealed crates on the 5:40 cargo launch and are signed over to stage managers at the Net Loft."),
+        passage("R10", "Visiting musicians sleep in the converted herring cottages at Gull Row, with keys handed out by the artist liaison, Perrin Vale."),
+        passage("R11", "The Tidal Stage must finish all amplified sound by 11 pm under the island council permit, while the underground Cellar Stage may continue until 3 am."),
+        passage("R12", "Power for both main stages comes from a solar array on the boathouse roof, backed by two generators burning recycled cooking oil."),
+        passage("R13", "The medical tent stands next to the red windsock, and serious casualties are flown to the mainland hospital by helicopter from the cricket pitch."),
+        passage("R14", "Children who become separated from their adults are taken to the yellow yurt behind the merchandise stall, where volunteers wait with them until a guardian arrives."),
+        passage("R15", "Lost belongings are logged at the post office counter during the festival and afterwards sent to the Caddow library, where they are held for six weeks."),
+        passage("R16", "Volunteers earn a free weekend pass and two hot meals a day in exchange for three shifts of five hours each."),
+        passage("R17", "Glass bottles, drones and fire pits are banned across the whole site, and stewards confiscate them at the arrival jetty."),
+        passage("R18", "Wheelchair users can book a ride on the electric buggy that links the jetty, the accessible viewing deck and the adapted toilets."),
+        passage("R19", "Rubbish is sorted into three colours of sack and shipped off the island every Monday on the returning supply barge."),
+        passage("R20", "Mobile reception is patchy, so staff coordinate on handheld radios, with channel 4 reserved for emergencies."),
+        passage("R21", "The overnight shuttle tractor carries tired revellers from the Cellar Stage to Bracken Meadow every twenty minutes between midnight and 3:30 am."),
+        passage("R22", "Dogs are not admitted to Marram Sound apart from registered assistance animals, which receive their own tag at check-in."),
+        passage("R23", "Lockers with phone charging sockets are rented by the day from the lifeboat shed for four pounds."),
+        passage("R24", "Passes can be transferred to another person through the ticket portal until ten days before opening, after which the name on the booking is fixed."),
+        passage("R25", "Merchants must deliver their stock to the Caddow warehouse by the Monday before the festival so it can be inspected and loaded onto pallets."),
+    ]
+}
+
+priv fn reserve_questions() -> Vec<Judgment> {
+    [
+        Judgment { question: "Where do people travelling without a car catch the boat to the festival?", source: "R01" },
+        Judgment { question: "What time does the earliest passenger crossing set off each day?", source: "R01" },
+        Judgment { question: "How can a large heavy truck get over to Ossel?", source: "R02" },
+        Judgment { question: "On which weekdays does the flat vessel for oversized vehicles operate?", source: "R02" },
+        Judgment { question: "What happens to attendees when gales stop the boats from sailing?", source: "R03" },
+        Judgment { question: "How strong must the wind be before crossings are called off?", source: "R03" },
+        Judgment { question: "Where do I pick up my entry wristband?", source: "R04" },
+        Judgment { question: "What identification should I bring to get my wristband issued?", source: "R04" },
+        Judgment { question: "How early in the week can campers start setting up their tents?", source: "R05" },
+        Judgment { question: "Why is the sandy area on the western side off limits for camping?", source: "R05" },
+        Judgment { question: "Can I plug my motorhome into mains electricity?", source: "R06" },
+        Judgment { question: "How many spaces are set aside for people sleeping in camper vehicles?", source: "R06" },
+        Judgment { question: "Where can I refill my bottle without paying?", source: "R07" },
+        Judgment { question: "How is seawater turned into something festivalgoers can drink?", source: "R07" },
+        Judgment { question: "What payment method do I need to buy a meal or a pint?", source: "R08" },
+        Judgment { question: "How long do I have to get my unspent credit back after the event ends?", source: "R08" },
+        Judgment { question: "How are the bands' guitars and drums protected on the way across?", source: "R09" },
+        Judgment { question: "At what location do stage crews take charge of the musical equipment?", source: "R09" },
+        Judgment { question: "What accommodation is provided for the acts playing at the festival?", source: "R10" },
+        Judgment { question: "Who gives artists the keys to their lodgings?", source: "R10" },
+        Judgment { question: "By what hour does the music have to stop on the stage named for the tide?", source: "R11" },
+        Judgment { question: "Which venue is allowed to keep playing into the small hours?", source: "R11" },
+        Judgment { question: "What source of electricity runs the biggest performance areas?", source: "R12" },
+        Judgment { question: "What fuel do the backup generators use?", source: "R12" },
+        Judgment { question: "How would a badly injured person be taken off the island?", source: "R13" },
+        Judgment { question: "What landmark should I look for to find first aid?", source: "R13" },
+        Judgment { question: "If my kid wanders off, where will they be looked after?", source: "R14" },
+        Judgment { question: "Who stays with a lost youngster until a parent turns up?", source: "R14" },
+        Judgment { question: "I left my jacket behind and have gone home, so where is it likely to be kept?", source: "R15" },
+        Judgment { question: "For how long are unclaimed possessions stored after the festival?", source: "R15" },
+        Judgment { question: "What do helpers receive in return for working at the event?", source: "R16" },
+        Judgment { question: "How many hours of work are expected from someone who signs up to volunteer?", source: "R16" },
+        Judgment { question: "Am I allowed to fly a remote-controlled camera aircraft over the site?", source: "R17" },
+        Judgment { question: "At what point are prohibited items taken away from visitors?", source: "R17" },
+        Judgment { question: "What transport help is there for guests with limited mobility?", source: "R18" },
+        Judgment { question: "Which places does the accessibility buggy connect?", source: "R18" },
+        Judgment { question: "When does the trash leave the island?", source: "R19" },
+        Judgment { question: "How is waste separated before it is carried away?", source: "R19" },
+        Judgment { question: "How does the crew communicate when phone signal is unreliable?", source: "R20" },
+        Judgment { question: "Which radio frequency slot is kept free for urgent incidents?", source: "R20" },
+        Judgment { question: "Is there a late-night lift back to the tents from the underground venue?", source: "R21" },
+        Judgment { question: "How often does the tractor run after midnight?", source: "R21" },
+        Judgment { question: "May I bring my pet puppy along for the weekend?", source: "R22" },
+        Judgment { question: "What is given to a guide dog when its owner arrives?", source: "R22" },
+        Judgment { question: "Where can I power up my phone while my valuables are locked away?", source: "R23" },
+        Judgment { question: "What is the daily charge for secure storage?", source: "R23" },
+        Judgment { question: "Can I give my ticket to a friend if I am unable to go?", source: "R24" },
+        Judgment { question: "What is the deadline for changing the name on a booking?", source: "R24" },
+        Judgment { question: "Where should traders send their goods ahead of the event?", source: "R25" },
+        Judgment { question: "When must vendor inventory arrive to be checked and packed?", source: "R25" },
+    ]
+}
+
+// Structure only. No scoring or query inspection in development runs.
+test "encoder reserve has two distinct judgments per source" {
+    let sources = reserve_sources()
+    let cases = reserve_questions()
+    assert sources.len() == 25
+    assert cases.len() == 50
+    let ids: Set<str> = Set.new()
+    let questions: Set<str> = Set.new()
+    for p in sources {
+        assert !p.id.is_empty() && !p.text.is_empty()
+        assert ids.insert(p.id.clone())
+        let n: u64 = 0
+        for item in cases {
+            if item.source == p.id { n += 1 }
+        }
+        assert n == 2
+    }
+    for item in cases {
+        assert !item.question.is_empty()
+        assert questions.insert(item.question.clone())
+    }
+}

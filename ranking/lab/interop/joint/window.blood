@@ -1,0 +1,50 @@
+namespace joint
+
+// 64 active lanes at ±1/8 give exact unit rows. Only the final document
+// row matches the query. Skipping it reverses the sign of every maximum.
+priv fn window_rows(role: embeddings.Role, rows: u64, last_matches: bool) -> embeddings.Embedding
+    fails { embeddings.MatrixError, embeddings.EmbeddingError } {
+    let values: Vec<f32> = Vec.with_capacity(rows * 128)
+    let positions: Vec<u64> = Vec.with_capacity(rows)
+    for i in 0..rows {
+        positions.push(i)
+        let positive = role is .Query || (last_matches && i+1 == rows)
+        let x: f32 = if positive { 0.125 } else { -0.125 }
+        for j in 0..64 {
+            values.push(0.0)
+            values.push(x)
+        }
+    }
+    input(role, move positions, move values, "window", 128, "synthetic")?
+}
+
+test "window scoring reaches the last row and retains negative maxima" {
+    let q = window_rows(.Query, 3, false)?
+    let a = window_rows(.Document, 4, true)?
+    let b = window_rows(.Document, 4, false)?
+    let hits = ranking.rerank(borrowed(q), 2, [
+        ranking.Candidate { id: "p1", document: borrowed(b) },
+        ranking.Candidate { id: "p2", document: borrowed(a) }
+    ])?
+    assert hits.len() == 2
+    assert hits[0].id == "p2" && hits[0].score == 3.0
+    assert hits[1].id == "p1" && hits[1].score == -3.0
+}
+
+priv fn time_window() needs { std.sys.Clock, std.sys.Stdio }
+    fails { embeddings.MatrixError, embeddings.EmbeddingError, ranking.InputError, ranking.VectorError, std.sys.IoError } {
+    let q = window_rows(.Query, 1005, false)?
+    let a = window_rows(.Document, 4096, true)?
+    let b = window_rows(.Document, 4096, true)?
+    let pool = [
+        ranking.Candidate { id: "p1", document: borrowed(a) },
+        ranking.Candidate { id: "p2", document: borrowed(b) }
+    ]
+    let start = std.sys.Clock.now()
+    let hits = ranking.rerank(borrowed(q), pool.len(), pool)?
+    let elapsed = std.sys.Clock.now() - start
+    assert hits.len() == 2
+    assert hits[0].id == "p1" && hits[0].score == 1005.0
+    assert hits[1].id == "p2" && hits[1].score == 1005.0
+    std.sys.Stdio.write_out("rerank_ns=$elapsed\n")?
+}

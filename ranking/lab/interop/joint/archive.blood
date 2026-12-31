@@ -1,0 +1,63 @@
+namespace joint
+
+// Whole invented notes are the authorized passages. Preserve source order,
+// but allow independently held judgments to arrive in any question order.
+priv fn source_header(docs: [ranking.Passage], questions: [Prompt]) -> str {
+    let bytes = "notes ${docs.len()}\n"
+    for d in docs { bytes.push("${d.id.len()}:${d.id}${d.text.len()}:${d.text}") }
+    let frames: Vec<str> = []
+    for q in questions { frames.push("${q.id.len()}:${q.id}${q.text.len()}:${q.text}") }
+    frames.sort_by { a, b => a.cmp(b) }
+    bytes.push("questions ${frames.len()}\n")
+    for frame in frames { bytes.push(frame) }
+    let digest = std.crypto.sha256(std.bytes.of_str(bytes))
+    "sources-sha256 ${std.enc.hex_32(digest)}\n"
+}
+
+priv fn parse_order(docs: [ranking.Passage], question: Prompt, line: str) -> Ranking fails { TrialError } {
+    let lexical = ranking.lexical(question.text, docs.len(), docs) ?? { fail .InvalidArchive }
+    let pool: Set<str> = Set.new()
+    for h in lexical {
+        if pool.len() == 5 { break }
+        pool.insert(h.id.clone())
+    }
+    let full: Vec<ranking.MaxSimHit> = []
+    let restricted: Vec<ranking.MaxSimHit> = []
+    let fields = line.replace("=", " ").split(" ")
+    let remaining: Set<str> = Set.new()
+    for d in docs { remaining.insert(d.id.clone()) }
+    for j in 2..fields.len() {
+        let pair = fields[j].split(":")
+        if pair.len() != 2 || !remaining.remove(pair[0]) { fail .InvalidArchive }
+        let score = std.num.parse_f64(pair[1]) ?? { fail .InvalidArchive }
+        if !score.is_finite() { fail .InvalidArchive }
+        if !full.is_empty() {
+            let prev = full[full.len()-1]
+            if prev.score < score || (prev.score == score && prev.id >= pair[0]) { fail .InvalidArchive }
+        }
+        full.push(signed(pair[0], score))
+        if pool.contains(pair[0]) { restricted.push(signed(pair[0], score)) }
+    }
+    if full.len() != docs.len() { fail .Incomplete }
+    Ranking { question: question.id.clone(), lexical: move lexical, full: move full, restricted: move restricted }
+}
+
+// Recompute membership from the fixed source revision. Only the full vector
+// scores must come from the archive. Compare every line before grading.
+priv fn parse_orders(docs: [ranking.Passage], raw: str, questions: [Prompt]) -> Vec<Ranking> fails { TrialError } {
+    let lines = raw.trim().split("\n")
+    if lines.len() != 1 + 3 * questions.len() { fail .Incomplete }
+    let batch: Vec<Ranking> = []
+    let keys: Map<str, u64> = Map.new()
+    for i in 0..questions.len() { index_id(mut keys, questions[i].id, i)? }
+    if lines[0] != source_header(docs, questions).trim() { fail .InvalidArchive }
+    for i in 0..questions.len() {
+        let header = lines[3*i+1].split(" ")
+        if header.len() < 2 { fail .InvalidArchive }
+        let id = header[0]
+        let index = keys.remove(id) ?? { fail .InvalidQuestion }
+        batch.push(parse_order(docs, questions[index], lines[3*i+3])?)
+    }
+    if raw_orders(batch, questions, docs)? != raw { fail .InvalidArchive }
+    move batch
+}

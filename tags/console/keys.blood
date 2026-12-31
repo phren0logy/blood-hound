@@ -1,0 +1,112 @@
+namespace console
+
+// Input state that belongs to this screen rather than to the picker.
+priv struct Screen {
+    field: tui.TextInputState
+    cols: u16 = 80
+    rows: u16 = 24
+    // First visible line of an open passage.
+    line: u32 = 0
+    // When the send key last arrived, held or not.
+    send_ns: u64 = 0
+}
+
+priv fn screen(p: picker.State) -> Screen {
+    Screen { field: tui.TextInputState.single_line().with_text(p.query.clone()) }
+}
+
+// Smaller screens could hide the selected row or the host a search sends to.
+priv fn fits(s: Screen) -> bool { s.cols >= 40 && s.rows >= 18 }
+
+priv fn wide(s: Screen) -> bool { s.cols >= 100 && s.rows >= 20 }
+
+priv fn mapped(p: picker.State, s: Screen) -> bool {
+    p.results is .Some(r) && wide(s) && picker.layout(p) == .Sonar && p.cursor < r.rows.len()
+}
+
+// Many terminals cannot report Ctrl+Enter, Ctrl+Shift+L or Ctrl with a digit.
+// Each action therefore has a key every terminal sends.
+priv fn chord(ev: terminal.Event, code: u32, mods: u8 = 0) -> bool { tui.matches_chord(tui.chord(code, mods), ev) }
+
+// None means the key belongs to the search field.
+priv fn action(p: picker.State, s: Screen, ev: terminal.Event) -> Option<picker.Act> {
+    let ctrl = terminal.MOD_CTRL
+    let choosing = p.source.is_some()
+    if chord(ev, terminal.KEY_ESCAPE) { return .Some(.Dismiss) }
+    if chord(ev, terminal.KEY_UP) { return .Some(.Up) }
+    if chord(ev, terminal.KEY_DOWN) { return .Some(.Down) }
+    if chord(ev, terminal.KEY_PAGE_UP) { return .Some(.Previous) }
+    if chord(ev, terminal.KEY_PAGE_DOWN) { return .Some(.Next) }
+    if chord(ev, terminal.KEY_PAGE_UP, ctrl) { return .Some(.First) }
+    if chord(ev, terminal.KEY_PAGE_DOWN, ctrl) { return .Some(.Last) }
+    if chord(ev, 'l', ctrl) { return .Some(.Layout) }
+    if chord(ev, terminal.KEY_F1 + 1) || chord(ev, 'l', ctrl | terminal.MOD_SHIFT) { return .Some(.LayoutAll) }
+    let main = chord(ev, terminal.KEY_ENTER, ctrl)
+    if choosing { return if main || chord(ev, 's', ctrl) { .Some(.Apply) } else { .None } }
+    if main || chord(ev, 'g', ctrl) { return .Some(if p.file.is_some() { .Approve } else { .Semantic }) }
+    if chord(ev, 's', ctrl) { return .Some(.Carry) }
+    if chord(ev, 'o', ctrl) { return .Some(.Files) }
+    if chord(ev, terminal.KEY_ENTER) { return .Some(.Accept) }
+    if chord(ev, 'r', ctrl) { return .Some(.Revoke) }
+    if chord(ev, 't', ctrl) { return .Some(.Method) }
+    if mapped(p, s) {
+        for i in 0..picker.LINKS { if chord(ev, '1' + i.to_u32(), terminal.MOD_ALT) { return .Some(.Follow(i)) } }
+    }
+    .None
+}
+
+priv fn moves(act: picker.Act) -> bool {
+    match act { .Up | .Down | .Previous | .Next | .First | .Last => true, _ => false }
+}
+
+// Apply one decoded event. `input` holds the bytes a paste points into.
+priv fn handle(mut p: picker.State, mut s: Screen, ev: terminal.Event, input: [u8], now: u64, mut browser: Option<tags.Browser>) needs { std.sys.Fs } {
+    if chord(ev, 'c', terminal.MOD_CTRL) { p.closed = true; return }
+    if !fits(s) {
+        if chord(ev, terminal.KEY_ESCAPE) { p.closed = true }
+        return
+    }
+    if ev is .Focus { gained } {
+        // Keys may have gone elsewhere. The choice must be made again.
+        if !gained { picker.blur(mut p); p.active = true; p.selection = .Suggested }
+        return
+    }
+    if ev is .Paste { span } {
+        // Pasted text only fills the field, whatever characters it holds.
+        let from = span.off.to_u64()
+        let text = input[from..from+span.len.to_u64()].to_str() ?? { return }
+        if s.field.paste(text) { type_text(mut p, mut s) }
+        return
+    }
+    let .Key { code, mods, kind, .. } = ev else { return }
+    if kind == terminal.KEY_RELEASE { return }
+    let .Some(act) = action(p, s, ev) else {
+        if s.field.handle_key(tui.KeyEvent { code, mods, kind }) == .Changed { type_text(mut p, mut s) }
+        return
+    }
+    if p.preview.is_some() && moves(act) {
+        s.line = match act {
+            .Up => s.line - (if s.line > 0 { 1 } else { 0 }), .Down => s.line + 1,
+            .Previous => if s.line > 10 { s.line - 10 } else { 0 }, .Next => s.line + 10,
+            .First => 0, _ => s.line,
+        }
+        return
+    }
+    // A held key acts once. A terminal that cannot report a held key sends the
+    // same press again and again, so a send also needs a pause since the last.
+    if kind == terminal.KEY_REPEAT && !moves(act) { return }
+    if act is .Semantic || act is .Approve {
+        let held = s.send_ns != 0 && now - s.send_ns < 700000000
+        s.send_ns = now
+        if held { return }
+    }
+    let _ = picker.act(mut p, move act)
+    if !picker.settle(mut p, mut browser) { p.closed = true; return }
+    if p.preview.is_none() { s.line = 0 }
+    if s.field.text() != p.query { s.field.set_text(p.query.clone()) }
+}
+
+priv fn type_text(mut p: picker.State, mut s: Screen) {
+    s.line = 0
+    let _ = picker.act(mut p, .Changed(s.field.text()))
+}

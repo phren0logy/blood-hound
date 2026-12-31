@@ -1,0 +1,128 @@
+namespace tags
+
+// A single outstanding request per browser. No identifiers from the
+// catalogue, paths or headings cross the worker pipe. Every worker reads
+// this input and writes one `ID SCORE` line per passage, best first.
+pub struct Job {
+    pub input: str
+    request: Request
+}
+
+// Word search needs no job. Hybrid takes the local reply, then the online one.
+@derive(Copy, Eq, Show)
+pub enum Method { Local, Online, Hybrid }
+
+@derive(Copy)
+pub enum ModelError { Changed, Unsupported, TooMany, TooLong, Superseded, InvalidReply }
+
+pub fn prepare(mut b: Browser, text: str) -> Job needs { std.sys.Fs } fails { ModelError } {
+    invalidate(mut b.search)
+    if !current(mut b) { fail .Changed }
+    let query = text.trim()
+    if !query.starts_with("#") || query.contains("\n") || query.contains("\r") { fail .Unsupported }
+    let end = query.find(" ") ?? { fail .Unsupported }
+    let .Some(r) = begin(mut b.search, b.catalogue, query[end+1..].trim(), .Tagged(query[1..end].clone()), 8) else { fail .Unsupported }
+    if r.input.passages.is_empty() { fail .Unsupported }
+    if r.input.passages.len() > 8 { fail .TooMany }
+    let input = "${r.input.query}\n"
+    for p in r.input.passages {
+        let body = one_line(p.text)
+        if body.contains("\r") { fail .Unsupported }
+        input.push("${p.id} $body\n")
+    }
+    if input.len() > 4096 { fail .TooLong }
+    Job { input: move input, request: move r }
+}
+
+// Call before each worker starts, so an edit or revocation during the first
+// search stops the second from sending anything.
+pub fn recheck(mut b: Browser, job: Job) needs { std.sys.Fs } fails { ModelError } {
+    let r = job.request
+    if b.search.generation != r.generation || b.search.grant != r.grant ||
+        b.catalogue.revision != r.revision { fail .Superseded }
+    if !current(mut b) { fail .Changed }
+}
+
+priv fn read_scores(r: Request, output: str) -> RankedPool fails { ModelError } {
+    if output.len() > 4096 || !output.ends_with("\n") { fail .InvalidReply }
+    let hits: Vec<ranking.MaxSimHit> = []
+    for line in output[..output.len()-1].clone().split("\n") {
+        let pair = line.split(" ")
+        if pair.len() != 2 { fail .InvalidReply }
+        let score = std.num.parse_f64(pair[1]) ?? { fail .InvalidReply }
+        hits.push(ranking.MaxSimHit { id: pair[0].clone(), score })
+    }
+    let indices: Vec<u64> = []
+    for i in 0..r.locations.len() { indices.push(i) }
+    validated_pool(r, indices, move hits) ?? { fail .InvalidReply }
+}
+
+// Equal scores share a place.
+priv fn place(pool: RankedPool, id: str) -> u64 {
+    let score = 0.0
+    for hit in pool.hits { if hit.id == id { score = hit.score } }
+    let place: u64 = 1
+    for hit in pool.hits { if hit.score > score { place += 1 } }
+    place
+}
+
+priv struct Ranked { id: str, label: str, order: u64, location: Location }
+
+// Both replies rank every passage, so adding the two places is enough.
+// Scores from different models are never compared.
+priv fn combined(local: RankedPool, online: RankedPool) -> Vec<Ranked> {
+    let rows: Vec<Ranked> = []
+    for i in 0..local.hits.len() {
+        let id = local.hits[i].id
+        let a = place(local, id)
+        let b = place(online, id)
+        rows.push(Ranked { id: id.clone(), label: "local $a · online $b", order: a + b, location: local.locations[i].clone() })
+    }
+    rows.sort_by({ x, y => if x.order != y.order { x.order.cmp(y.order) } else { x.id.cmp(y.id) } })
+    rows
+}
+
+priv fn scored(pool: RankedPool, name: str) -> Vec<Ranked> {
+    let rows: Vec<Ranked> = []
+    for i in 0..pool.hits.len() {
+        rows.push(Ranked { id: pool.hits[i].id.clone(), label: "$name ${pool.hits[i].score}", order: i, location: pool.locations[i].clone() })
+    }
+    rows
+}
+
+priv fn passage_handle(b: Browser, selected: Vec<u64>, loc: Location) -> u64 fails { ModelError } {
+    let .Some(handle) = by_id(b.catalogue, loc.object) else { fail .InvalidReply }
+    if !selected.contains(handle) || !authorized(b.search, loc) { fail .InvalidReply }
+    handle
+}
+
+pub fn finish_job(mut b: Browser, move job: Job, method: Method, replies: [str]) -> Results needs { std.sys.Fs } fails { ModelError } {
+    recheck(mut b, job)?
+    let r = job.request
+    invalidate(mut b.search)
+    if replies.len() != (if method == .Hybrid { 2 } else { 1 }) { fail .InvalidReply }
+    let first = read_scores(r, replies[0])?
+    let ranked = match method {
+        .Local => scored(first, "MaxSim"),
+        .Online => scored(first, "online"),
+        .Hybrid => combined(first, read_scores(r, replies[1])?),
+    }
+    let status = match method {
+        .Local => "Local MaxSim · check the source",
+        .Online => "Online ranking · check the source",
+        .Hybrid => "Local + online · check the source",
+    }
+    let result = Results { status, passages: ranked.len() }
+    let selected = tagged_objects(b.catalogue, r.scope)
+    for i in 0..ranked.len() {
+        let loc = ranked[i].location
+        let handle = passage_handle(b, selected, loc)?
+        result.rows.push(passage_row(b.catalogue, handle, loc, ranked[i].label.clone()))
+    }
+    b.search.preview_scope = r.scope.clone()
+    b.search.preview_revision = r.revision
+    for row in ranked { b.search.previews.push(Preview { location: row.location.clone(), score: 0 }) }
+    name_notes(mut result.rows, b.search.previews)
+    tell_apart(mut result.rows, b.search.previews)
+    result
+}

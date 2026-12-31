@@ -1,0 +1,234 @@
+namespace desktop
+
+test "picker options set up each search method and refuse a hidden destination" {
+    let cases: Vec<(Vec<str>, u64, tags.Method)> = [
+        (["/db"], 1, .Local),
+        (["/db", "--notes", "/n", "0", "a.md"], 2, .Local),
+        (["/db", "--worker", "/w", "--notes", "/n", "0", "a.md"], 4, .Local),
+        (["/db", "--online", "/o", "rerank", "https://rank.example/v2/rerank", "m1", "--notes", "/n", "0", "a.md"], 7, .Online),
+        (["/db", "--online", "/o", "rerank", "https://rank.example/v2/rerank", "m1", "--worker", "/w", "--notes", "/n", "0", "a.md"], 9, .Local),
+    ]
+    for case in cases {
+        let p = picker.State {}
+        assert picker.configure(mut p, case.0.view_of()) == .Some(case.1) && p.method == case.2
+    }
+    let refused: Vec<Vec<str>> = [
+        ["/db", "--notes", "/n", "0"], ["/db", "--worker", "/w"], ["/db", "--worker", "w", "--notes", "/n", "0", "a.md"],
+        ["/db", "--worker", "/w", "--worker", "/w", "--notes", "/n", "0", "a.md"],
+        ["/db", "--online", "/o", "rerank", "https://rank.example/v2/rerank", "--notes", "/n", "0", "a.md"],
+        ["/db", "--online", "/o", "rerank", "http://rank.example/v2/rerank", "m1", "--notes", "/n", "0", "a.md"],
+        ["/db", "--online", "/o", "rerank", "https://a@rank.example/v2/rerank", "m1", "--notes", "/n", "0", "a.md"],
+        ["/db", "--online", "/o", "openai", "https://rank.example/v2/rerank", "m1", "--notes", "/n", "0", "a.md"],
+        ["/db", "--other", "/w", "--notes", "/n", "0", "a.md"],
+    ]
+    for args in refused {
+        let p = picker.State {}
+        assert picker.configure(mut p, args.view_of()).is_none()
+    }
+}
+
+test "the picker names the host before anything is sent and keeps the words when the method changes" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        let sends = "Sends those words and passages to rank.example"
+        let modifier = if std.os.macos() { "Cmd" } else { "Ctrl" }
+        let switch = "$modifier+T  Local, online or both"
+        let service = picker.Service { worker: "/o", format: "rerank", url: "https://rank.example/v2/rerank", model: "m1", host: "rank.example" }
+        let word = picker.State { active: true }
+        let _ = update(mut word, .Semantic, ui.Cmds.new())
+        let _ = update(mut word, .Method, ui.Cmds.new())
+        assert !word.running && word.method == .Local && !displays(word, sends) && !displays(word, switch)
+        let alone = picker.State { active: true, method: .Online, service: .Some(service.clone()) }
+        let _ = update(mut alone, .Method, ui.Cmds.new())
+        assert alone.method == .Online && displays(alone, sends) && !displays(alone, switch)
+        let p = picker.State { active: true, worker: "/w", service: .Some(move service), query: "#home sink" }
+        assert displays(p, switch) && !displays(p, sends)
+        let browser: Option<tags.Browser> = .None
+        let sh = ui.Window.headless(.Dark)
+        defer sh.close()
+        let scene = ui.Scene.new<picker.Act>(540.0, 520.0)
+        let change = key_event(ui.engine.EV_KEY, 116, 1)
+        for method in [tags.Method.Online, .Hybrid, .Local] {
+            p.running = true
+            scene.invalidate()
+            present_picker(p, mut sh, mut scene)
+            // The method cannot change while a search runs.
+            route_batch(mut p, mut sh, mut scene, [change], mut browser)
+            assert p.running
+            p.running = false
+            scene.invalidate()
+            present_picker(p, mut sh, mut scene)
+            route_batch(mut p, mut sh, mut scene, [change], mut browser)
+            assert p.method == method && !p.running && p.query == "#home sink"
+            assert displays(p, sends) == (method != .Local)
+        }
+    }
+}
+
+test "an online search needs a new key press after a frame that names the host" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        std.sys.Fs.make_dir_all("/db")?
+        let service = picker.Service { worker: "/o", format: "rerank", url: "https://rank.example/v2/rerank", model: "m1", host: "rank.example" }
+        let browser: Option<tags.Browser> = .None
+        let start = key_event(ui.engine.EV_KEY, 13, 1)
+        let change = key_event(ui.engine.EV_KEY, 116, 1)
+        let activate = key_event(ui.engine.EV_KEY, 107, 1)
+        let sh = ui.Window.headless(.Dark)
+        defer sh.close()
+        let scene = ui.Scene.new<picker.Act>(540.0, 520.0)
+        let p = picker.State { active: true, worker: "/w", service: .Some(service.clone()), query: "#home sink" }
+        present_picker(p, mut sh, mut scene)
+        route_batch(mut p, mut sh, mut scene, [change, start], mut browser)
+        assert p.method == .Online && !p.running
+        present_picker(p, mut sh, mut scene)
+        let held = ui.engine.MOD_REPEAT
+        route_batch(mut p, mut sh, mut scene, [key_event(ui.engine.EV_KEY, 13, 1 | held), key_event(ui.engine.EV_KEY, 116, 1 | held)], mut browser)
+        assert p.method == .Online && !p.running
+        route_batch(mut p, mut sh, mut scene, [start], mut browser)
+        assert p.running && p.serial == 1
+        let late = picker.State { service: .Some(move service), method: .Online, query: "#home sink" }
+        let other = ui.Scene.new<picker.Act>(540.0, 520.0)
+        present_picker(late, mut sh, mut other)
+        assert picker_cli("--init", "")? == ""
+        let opened = tags.browser("/db", [])
+        assert opened.is_some()
+        route_batch(mut late, mut sh, mut other, [activate, start], mut opened)
+        assert late.active && !late.closed && !late.running
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum Online { Alone, Both, LocalFails, Edited, Retagged, Escaped, Revoked, Refused, Silent }
+
+// Answer one waiting connection. The listener does not block.
+priv fn answer(listener: std.os.Fd, status: str) -> Option<str> needs { std.sys.Net, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let fd = std.sys.Net.accept_nonblocking(listener) ?? { return .None }
+    defer std.sys.Fs.close_quiet(move fd)
+    let got = std.bytes.Bytes.new()
+    for _ in 0..200 {
+        let ready = std.sys.Net.readable(fd)?
+        if ready > 0 { let _ = std.sys.Net.recv_upto(fd, mut got, ready)? }
+        if (got.to_str() ?? "").ends_with("}") { break }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    let body = r#"{"results":[{"index":0,"relevance_score":0.75}]}"#
+    std.sys.Net.send(fd, std.bytes.of_str("HTTP/1.1 $status\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"))?
+    .Some(got.to_str()?)
+}
+
+// The picker's real job path, the built online worker and a server on this
+// computer. The lab probe stands in for the local model.
+test "picker search sends text to the named server only when every earlier step allows it" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.join(".fibril-seat.test")?
+        std.sys.Fs.make_dir_all(dir)?
+        for (entry, output) in [("probe.main", "local"), ("online.main", "online")] {
+            let build = worker_build_command()
+            build.args = ["--db", tmp.join("store-$output")?, "build", "--dev", entry.clone(), "-o", "$dir/$output"]
+            build.stderr = .Inherit
+            let _ = std.sys.Process.run(build)?
+        }
+        assert picker_cli("--init", "", dir)? == ""
+        let _ = picker_cli("--store", "create 0 file local - private-name\ncreate-tag 1 0 home\nquit\n", dir)?
+        for case in [Online.Alone, .Both, .LocalFails, .Edited, .Retagged, .Escaped, .Revoked, .Refused, .Silent] {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            defer std.sys.Fs.close_quiet(move listener)
+            std.sys.Net.set_nonblocking(listener, true)?
+            let host = "127.0.0.1:${std.sys.Net.local_port(listener)?}"
+            let mode = match case { .LocalFails => "fail", .Edited | .Retagged => "revoke", .Escaped | .Revoked => "cancel", _ => "finish" }
+            std.sys.write_text("$dir/mode", mode)?
+            std.sys.Fs.remove("$dir/$mode.started") ?? ()
+            std.sys.write_text("$dir/secret-path.md", "move sink")?
+            let browser = tags.browser(dir, [dir.clone(), "0", "secret-path.md"])
+            let p = picker.State { active: true, query: "#home sink" }
+            let args: Vec<str> = [dir.clone(), "--worker", "$dir/local", "--online", "$dir/online", "rerank", "http://$host/v2/rerank", "m1", "--notes", dir.clone(), "0", "secret-path.md"]
+            assert picker.configure(mut p, args.view_of()).is_some()
+            p.method = if case == .Alone || case == .Refused || case == .Silent { .Online } else { .Hybrid }
+            if case == .Silent { p.service_ns = 300000000 }
+            let sh = ui.Window.headless(.Dark)
+            defer sh.close()
+            let scene = ui.Scene.new<picker.Act>(540.0, 520.0)
+            present_picker(p, mut sh, mut scene)
+            let enter = key_event(ui.engine.EV_KEY, 13)
+            if case == .Retagged {
+                // Start with a passage on screen.
+                route_batch(mut p, mut sh, mut scene, [enter], mut browser)
+                route_batch(mut p, mut sh, mut scene, [enter], mut browser)
+                assert std.text.join(texts(p), "\n").contains("move sink")
+                scene.invalidate()
+                present_picker(p, mut sh, mut scene)
+            }
+            route_batch(mut p, mut sh, mut scene, [key_event(ui.engine.EV_KEY, 13, 1)], mut browser)
+            assert p.running && !std.text.join(texts(p), "\n").contains("move sink")
+            scene.invalidate()
+            present_picker(p, mut sh, mut scene)
+            let sent: Vec<str> = []
+            let edited = false
+            let stopped = false
+            let patch = std.sys.EnvPatch.new().set("HOME", dir)?.set("FIBRIL_ONLINE_KEY", "test-key")?
+            provide { std.sys.Env.Overlay(move patch) } {
+                picker.run_model(mut p, mut browser) { mut p, mut browser =>
+                    if case == .Edited && !edited && (try std.sys.Fs.exists("$dir/revoke.started")) is .Ok(true) {
+                        edited = (try std.sys.write_text("$dir/secret-path.md", "sink move")) is .Ok(_)
+                    }
+                    if case == .Retagged && !edited && (try std.sys.Fs.exists("$dir/revoke.started")) is .Ok(true) {
+                        let reply: Option<str> = try picker_cli("--store", "create-tag 3 0 late\nquit\n", dir)
+                        edited = (reply ?? "").ends_with("rev 5\n")
+                    }
+                    if (case == .Escaped || case == .Revoked) && !stopped && (try std.sys.Fs.exists("$dir/cancel.started")) is .Ok(true) {
+                        stopped = true
+                        route_batch(mut p, mut sh, mut scene, [if case == .Escaped { key_event(ui.engine.EV_KEY, 27) } else { key_event(ui.engine.EV_KEY, 114, 1) }], mut browser)
+                    }
+                    if case != .Silent {
+                        let status = if case == .Refused { "503 Service Unavailable" } else { "200 OK" }
+                        if (answer(listener, status) ?? .None) is .Some(text) { sent.push(text) }
+                    }
+                    true
+                }
+            }
+            // A worker that ran unseen would leave its connection waiting.
+            if case != .Silent { assert (answer(listener, "200 OK") ?? .None).is_none() }
+            assert !p.running
+            let page = p.results ?? tags.Results { status: "none" }
+            if case == .Alone || case == .Both || case == .Refused {
+                assert sent.len() == 1
+                let lower = std.text.ascii_lower_str(sent[0])
+                assert lower.starts_with("post /v2/rerank http/1.1\r\n") && lower.contains("\r\nauthorization: bearer test-key\r\n")
+                assert sent[0].ends_with("\r\n\r\n{\"model\":\"m1\",\"query\":\"sink\",\"documents\":[\"move sink\"]}")
+                for private in ["secret-path", "private-name", "home", "p1", ".fibril-seat"] { assert !sent[0].contains(private) }
+            } else { assert sent.is_empty() }
+            assert stopped == (case == .Escaped || case == .Revoked)
+            assert page.status == match case {
+                .Escaped => "none",
+                .Revoked => "Notes are closed",
+                .Alone => "Online ranking · check the source",
+                .Both => "Local + online · check the source",
+                .LocalFails => "The local model failed",
+                .Edited | .Retagged => "Tags or notes changed",
+                .Refused => "Online search failed",
+                .Silent => "Online search timed out",
+            }
+            assert edited == (case == .Edited || case == .Retagged)
+            assert page.passages == (if case == .Alone || case == .Both { 1 } else { 0 })
+            if case == .Both { assert page.rows[0].rank == "local 1 · online 1" }
+            if case == .Retagged {
+                assert std.text.join(texts(p), "\n").contains("Search again to browse tags. Reopen to search notes.") && !std.text.join(texts(p), "\n").contains("move sink")
+                scene.invalidate()
+                present_picker(p, mut sh, mut scene)
+                route_batch(mut p, mut sh, mut scene, [enter], mut browser)
+                let again = p.results ?? tags.Results { status: "none" }
+                assert again.status == "Tagged 1 · Passages 0 · No notes open to search" && again.rows.len() == 1
+            }
+            if case == .Refused {
+                scene.invalidate()
+                present_picker(p, mut sh, mut scene)
+                // Keys still held from the first request start nothing.
+                route_batch(mut p, mut sh, mut scene, [key_event(ui.engine.EV_KEY, 13, 1 | ui.engine.MOD_REPEAT)], mut browser)
+                assert !p.running && p.serial == 1
+                route_batch(mut p, mut sh, mut scene, [key_event(ui.engine.EV_KEY, 13)], mut browser)
+                assert (p.results ?? tags.Results { status: "none" }).passages == 1
+            }
+        }
+    }
+}

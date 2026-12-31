@@ -1,0 +1,99 @@
+namespace embeddings
+
+// Unicode 9.0.0 NFC (UAX #15), the version used by tokenizers 0.23.3.
+// Later assignments pass through unchanged as unassigned code points.
+
+priv fn combining_class(cp: u32) -> u64 {
+    let i = std.slice.partition_point(NFC_CCC_FIRST) { first => first <= cp }
+    if i == 0 || cp > NFC_CCC_LAST[i - 1] { return 0 }
+    NFC_CCC[i - 1].to_u64()
+}
+
+// An element is combining class * 0x200000 + code point.
+priv fn push_classed(cp: u32, mut out: Vec<u64>) {
+    out.push(combining_class(cp) * 0x200000 + cp.to_u64())
+}
+
+priv fn decompose(cp: u32, mut out: Vec<u64>) {
+    // Hangul syllables decompose arithmetically into starters.
+    if cp >= 0xAC00 && cp < 0xD7A4 {
+        let index = cp.to_u64() - 0xAC00
+        out.push(0x1100 + index / 588)
+        out.push(0x1161 + index % 588 / 28)
+        if index % 28 != 0 { out.push(0x11A7 + index % 28) }
+        return
+    }
+    let found = std.slice.binary_search_by(NFC_DECOMPOSABLE) { key => key.cmp(cp) } catch {
+        std.NotFound { .. } => {
+            push_classed(cp, mut out)
+            return
+        }
+    }
+    let span = NFC_SPAN[found].to_u64()
+    for i in span / 8..span / 8 + span % 8 { push_classed(NFC_EXPANDED[i], mut out) }
+}
+
+// Stable order by class within each run of non-starters, O(n log n).
+priv fn order_run(mut chars: Vec<u64>, start: u64, end: u64) {
+    if end - start < 2 { return }
+    std.slice.sort_by(mut chars[start..end]) { a, b => (a / 0x200000).cmp(b / 0x200000) }
+}
+
+priv fn compose(a: u64, b: u64) -> Option<u64> {
+    if a >= 0x1100 && a < 0x1113 && b >= 0x1161 && b < 0x1176 {
+        return .Some(0xAC00 + (a - 0x1100) * 588 + (b - 0x1161) * 28)
+    }
+    if a >= 0xAC00 && a < 0xD7A4 && (a - 0xAC00) % 28 == 0 && b > 0x11A7 && b < 0x11C3 {
+        return .Some(a + (b - 0x11A7))
+    }
+    let pair = a * 0x200000 + b
+    let found = std.slice.binary_search_by(NFC_PAIR) { key => key.cmp(pair) } catch {
+        std.NotFound { .. } => { return .None }
+    }
+    .Some(NFC_COMPOSED[found].to_u64())
+}
+
+priv fn normalize_nfc(text: str) -> str {
+    // Everything below U+0300 is already NFC in any combination.
+    let low = for c in std.text.chars(text) {
+        if c >= 0x300 { break false }
+    } else {
+        true
+    }
+    if low { return text.clone() }
+
+    let chars: Vec<u64> = []
+    for c in std.text.chars(text) { decompose(c, mut chars) }
+    let run: u64 = 0
+    for i in 0..chars.len() {
+        if chars[i] < 0x200000 {
+            order_run(mut chars, run, i)
+            run = i + 1
+        }
+    }
+    order_run(mut chars, run, chars.len())
+
+    // Compose in place. The write position never passes the read position.
+    let len: u64 = 0
+    let starter: u64 = 0
+    let last: u64 = 0
+    for i in 0..chars.len() {
+        let cp = chars[i] % 0x200000
+        let rank = chars[i] / 0x200000
+        if len > 0 && (last == 0 || last < rank) {
+            if compose(chars[starter], cp) is .Some(joined) {
+                chars[starter] = joined
+                continue
+            }
+        }
+        if rank == 0 { starter = len }
+        chars[len] = cp
+        len += 1
+        last = rank
+    }
+    let result = ""
+    for i in 0..len {
+        std.text.push_scalar(mut result, chars[i].to_u32())
+    }
+    move result
+}

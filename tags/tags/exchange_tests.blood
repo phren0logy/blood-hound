@@ -1,0 +1,310 @@
+namespace tags
+
+priv fn source_device() -> Catalogue {
+    let c = offline(10)
+    let _ = command(mut c, "create 0 url browser alice https://private.invalid")
+    let _ = command(mut c, "create-tag 1 0 home")
+    let _ = command(mut c, "alias 3 home house")
+    let _ = command(mut c, "remove 4 0 house")
+    c
+}
+
+test "explicit selection omits bindings and unselected tags on a round trip" {
+    assert exchange_demo() == "received 3, retry 0\nleft: #0 file [home/kitchen, private, quotes]\nright: #1 file (unbound) [home/kitchen, quotes]"
+    let c = source_device()
+    let data = c.journal.replica.snapshot()
+    assert !data.contains("browser")
+    assert !data.contains("alice")
+    assert !data.contains("private.invalid")
+    assert select_ops(c, ["10:1", "10:10"]).is_none()
+    assert select_ops(c, ["10:1", "10:1"]).is_none()
+}
+
+test "same writer conflicting contents rejects the entire delivery" {
+    let c = source_device()
+    let peer = offline(10)
+    let _ = command(mut peer, "create 0 draft local - other")
+    let before = peer.clone()
+    let batch = select_ops(c, ["10:1", "10:2"])
+    assert batch.is_some()
+    if batch is .Some(b) { assert deliver(mut peer, b).is_none() }
+    assert peer == before
+}
+
+test "independent handles and duplicate tag names converge with canonical precedence" {
+    let a = offline(1)
+    let b = offline(2)
+    let _ = command(mut a, "create 0 file fs - a")
+    let _ = command(mut b, "create 0 file fs - b")
+    let _ = command(mut a, "create-tag 1 0 home")
+    let _ = command(mut b, "create-tag 1 0 home")
+    let _ = command(mut a, "alias 3 home office")
+    let _ = command(mut b, "create-tag 3 0 office")
+    let left = select_ops(a, ["1:1", "1:2", "1:3", "1:4"])
+    let right = select_ops(b, ["2:1", "2:2", "2:3", "2:4", "2:5"])
+    assert left.is_some() && right.is_some()
+    if left is .Some(x) { assert deliver(mut b, x) == .Some(4) }
+    if right is .Some(x) { assert deliver(mut a, x) == .Some(5) }
+    assert history(a) == history(b)
+    assert a.tags == b.tags
+    assert a.tags.len() == 2
+    assert a.tags[0].ids.len() == 2
+    assert a.objects[0].id == "1:1"
+    assert b.objects[0].id == "2:1"
+    assert find_objects(a, "home").len() == 2
+    assert find_objects(b, "home").len() == 2
+    assert find_objects(a, "home")[0] == 0
+    assert find_objects(b, "home")[0] == 1
+    assert command(mut a, "find office") == "#1 file (unbound) [home, office]"
+    assert command(mut b, "find office") == "#0 file [home, office]"
+}
+
+test "a later reassignment survives concurrent removal in either direction" {
+    let a = source_device()
+    let b = offline(20)
+    let base = select_ops(a, ["10:1", "10:2", "10:3", "10:4"])
+    assert base.is_some()
+    if base is .Some(x) { assert deliver(mut b, x) == .Some(4) }
+    assert command(mut b, "remove 4 0 home") == "ok"
+    assert command(mut b, "assign 5 0 house") == "ok"
+    let left = select_ops(a, ["10:5"])
+    let right = select_ops(b, ["20:5", "20:6"])
+    assert left.is_some() && right.is_some()
+    if left is .Some(x) { assert deliver(mut b, x) == .Some(1) }
+    if right is .Some(x) { assert deliver(mut a, x) == .Some(2) }
+    assert history(a) == history(b)
+    assert command(mut a, "find house") == "#0 url [home]"
+    assert command(mut b, "find house") == "#0 url (unbound) [home]"
+}
+
+@derive(Copy)
+priv struct Deliveries {
+    concurrent: bool
+}
+
+impl verify.Model<str, str> for Deliveries {
+    fn init(_m: Self, mut out: Vec<str>) { out.push("") }
+    fn actions(m: Self, s: str, mut out: Vec<str>) {
+        let digits: Vec<str> = if m.concurrent { ["1", "2", "3", "4"] } else { ["1", "2", "3", "4", "5"] }
+        for digit in digits {
+            if !s.contains(digit) { out.push(digit.clone()) }
+        }
+    }
+    fn step(_m: Self, s: str, action: str) -> Option<str> { .Some("$s$action") }
+    fn check(m: Self, path: str, mut broken: Vec<verify.FailureId>) {
+        let ok = if m.concurrent { concurrent_matches(path) } else { delivery_matches(path) }
+        if !ok { broken.push(verify.FailureId.invariant("delivery", .Custom("unexpected view or revision"))) }
+    }
+}
+
+priv fn delivery_matches(path: str) -> bool {
+    let source = source_device()
+    let target = offline(20)
+    for i in 0..path.len() {
+        let digit = path[i..i+1].clone()
+        let .Some(batch) = select_ops(source, ["10:$digit"]) else { return false }
+        if deliver(mut target, batch) != .Some(1) { return false }
+        let before = target.clone()
+        if deliver(mut target, batch) != .Some(0) || target != before { return false }
+    }
+    let visible = path.contains("1") && path.contains("2") && path.contains("3") && !path.contains("5")
+    target.revision.to_u64() == path.len() &&
+        !target.objects.is_empty() == path.contains("1") &&
+        !find_objects(target, "home").is_empty() == visible &&
+        !find_objects(target, "house").is_empty() == (visible && path.contains("4")) &&
+        (path.len() < 5 || history(target) == history(source))
+}
+
+// Tick 4: alias on 10, remove on 20. Tick 5: remove on 10, assign on 20.
+priv fn concurrent_matches(path: str) -> bool {
+    let left = source_device()
+    let right = offline(20)
+    let peer = offline(30)
+    let .Some(base) = select_ops(left, ["10:1", "10:2", "10:3"]) else { return false }
+    if deliver(mut right, base) != .Some(3) || deliver(mut peer, base) != .Some(3) { return false }
+    if command(mut right, "remove 3 0 home") != "ok" { return false }
+    if command(mut right, "assign 4 0 home") != "ok" { return false }
+    let ids: Vec<str> = ["10:4", "10:5", "20:4", "20:5"]
+    for i in 0..path.len() {
+        let j = path.byte(i).to_u64() - 49
+        let batch = if j < 2 { select_ops(left, [ids[j].clone()]) } else { select_ops(right, [ids[j].clone()]) }
+        let .Some(x) = batch else { return false }
+        if deliver(mut peer, x) != .Some(1) { return false }
+    }
+    let assigned = path.contains("4") || (!path.contains("2") && !path.contains("3"))
+    peer.revision.to_u64() == path.len() + 3 &&
+        !find_objects(peer, "home").is_empty() == assigned &&
+        !find_objects(peer, "house").is_empty() == (assigned && path.contains("1"))
+}
+
+priv fn prove_deliveries(concurrent: bool, states: u64) needs { std.r#test.Asserts } {
+    let result = verify.spec<Deliveries, str, str>(Deliveries { concurrent }).try_explore(.{})
+    result.verdict.assert_proved()
+    assert result.space.is_exhausted()
+    assert result.space.states_len() == states
+    assert result.space.generated_edges() == states - 1
+}
+
+test "verify all delivery prefixes and duplicate retries against an independent oracle" {
+    prove_deliveries(false, 326)
+}
+
+test "verify two offline writers converge under every order of four concurrent edits" {
+    prove_deliveries(true, 65)
+}
+
+test "partial delivery cannot claim the local writer or smuggle a binding" {
+    let c = offline(10)
+    let before = c.clone()
+    let other = source_device()
+    let partial = select_ops(other, ["10:2"])
+    assert partial.is_some()
+    if partial is .Some(x) { assert deliver(mut c, x).is_none() }
+    let replica = circulation.Replica.new(50)
+    replica.append(DOCUMENT, std.json.encode(Operation { id: "50:1", verb: "create", kind: "file" }))?
+    replica.append(DOCUMENT, std.json.encode(Operation {
+        id: "50:2", verb: "create", kind: "file", name: "local-only"
+    }))?
+    let batch = try replica.selected([true, true])
+    assert batch.is_ok()
+    if batch is .Ok(x) { assert deliver(mut c, x).is_none() }
+    assert c == before
+}
+
+test "a received operation invalidates a preview while a retry preserves it" {
+    let s = Session { catalogue: offline(42) }
+    let source = source_device()
+    let selection = select_ops(source, ["10:1"])
+    assert selection.is_some()
+    if selection is .Some(x) {
+        let _ = submit(mut s, "preview create 0 app calendar - event")
+        assert deliver(mut s.catalogue, x) == .Some(1)
+        assert submit(mut s, "confirm") == "error: stale revision"
+        let _ = submit(mut s, "preview create-tag 1 0 home")
+        assert deliver(mut s.catalogue, x) == .Some(0)
+        assert submit(mut s, "confirm") == "ok"
+        assert submit(mut s, "get 0") == "#0 url (unbound) [home]"
+    }
+}
+
+test "confirmed export and retry retain reviewed bytes after equal length log replacement" {
+    let source = offline(42)
+    let _ = command(mut source, "create 0 file local - secret")
+    let _ = command(mut source, "create-tag 1 0 kitchen")
+    let _ = command(mut source, "create-tag 3 0 private")
+    let .Some(frozen) = prepare_export(source, ["42:1", "42:2", "42:3"]) else { assert false; return }
+    let approved: Vec<Operation> = [
+        Operation { id: "42:1", verb: "create", kind: "file" },
+        Operation { id: "42:2", verb: "assign", tag: "42:2", name: "kitchen" },
+        Operation { id: "42:3", verb: "assign", object: "42:1", tag: "42:2" }
+    ]
+    assert frozen.review == approved
+    // Simulate an erroneous restore reusing the same writer and operation IDs.
+    source = offline(42)
+    let _ = command(mut source, "create 0 file local - replacement")
+    let _ = command(mut source, "create-tag 1 0 private")
+    let _ = command(mut source, "create-tag 3 0 kitchen")
+    assert source.journal.replica.entry_count() == 5
+    let .Some(live) = prepare_export(source, ["42:1", "42:2", "42:3"]) else { assert false; return }
+    assert live.review != approved
+    let target = offline(99)
+    assert deliver(mut target, frozen.batch) == .Some(3)
+    assert deliver(mut target, frozen.batch) == .Some(0)
+    assert history(target) == .Some(approved)
+    assert command(mut target, "find kitchen") == "#0 file (unbound) [kitchen]"
+    assert command(mut target, "find private") == "no matches"
+}
+
+test "a reviewed assignment travels alone with no implicit prerequisite" {
+    let c = offline(10)
+    let _ = command(mut c, "create 0 file local - note")
+    let _ = command(mut c, "create-tag 1 0 amber")
+    let _ = command(mut c, "create-tag 3 0 secret")
+    let .Some(only) = prepare_export(c, ["10:2", "10:3"]) else { assert false; return }
+    let expected: Vec<Operation> = [
+        Operation { id: "10:2", verb: "assign", tag: "10:2", name: "amber" },
+        Operation { id: "10:3", verb: "assign", object: "10:1", tag: "10:2" }
+    ]
+    assert only.review == expected && only.batch.len() == 2
+    let peer = offline(20)
+    assert deliver(mut peer, only.batch) == .Some(2)
+    let snapshot = peer.journal.replica.snapshot()
+    assert history(peer) == .Some(expected)
+    assert peer.objects.is_empty()
+    assert deliver(mut peer, only.batch) == .Some(0)
+    assert peer.journal.replica.snapshot() == snapshot
+}
+
+// A file copy is the same writer. Private bindings are deliberately absent
+// from the journal, so a second writable copy cannot be detected on receipt.
+test "two writable restores collapse distinct local draft bindings at one writer tick" {
+    let base = offline(7)
+    let _ = command(mut base, "create 0 file fs - seed")
+    let image = encode_store(base)
+    let .Some(a) = decode_store(image) else { assert false; return }
+    let .Some(b) = decode_store(image) else { assert false; return }
+    assert command(mut a, "create 1 draft marrow profile 11") == "created #1"
+    assert command(mut b, "create 1 draft marrow profile 12") == "created #1"
+    assert a.objects[1].binding != b.objects[1].binding
+    assert a.objects[1].id == "7:2" && b.objects[1].id == "7:2"
+    let .Some(batch) = select_ops(b, ["7:2"]) else { assert false; return }
+    let before = a.clone()
+    assert deliver(mut a, batch) == .Some(0)
+    assert a == before
+}
+
+test "fresh writer receives selected history before independent draft registration" {
+    let a = offline(7)
+    let _ = command(mut a, "create 0 file fs - seed")
+    let b = offline(8)
+    let .Some(seed) = select_ops(a, ["7:1"]) else { assert false; return }
+    assert deliver(mut b, seed) == .Some(1)
+    let .Some(restored) = decode_store(encode_store(b)) else { assert false; return }
+    assert restored.objects[0].binding.is_none()
+    let _ = command(mut a, "create 1 draft marrow profile 11")
+    let _ = command(mut restored, "create 1 draft marrow profile 12")
+    let .Some(left) = select_ops(a, ["7:2"]) else { assert false; return }
+    let .Some(right) = select_ops(restored, ["8:2"]) else { assert false; return }
+    assert deliver(mut a, right) == .Some(1)
+    assert deliver(mut restored, left) == .Some(1)
+    assert history(a) == history(restored)
+    assert a.objects.len() == 3 && restored.objects.len() == 3
+    assert a.objects[1].id == "7:2" && restored.objects[1].id == "8:2"
+    assert a.objects[2].binding.is_none() && restored.objects[2].binding.is_none()
+}
+
+// An invented selection as exact text. The relay holds only reviewed entries.
+priv fn relayed(count: u64) -> Option<(str, Export)> {
+    let source = offline(42)
+    let ids: Vec<str> = []
+    for i in 0..count {
+        let _ = command(mut source, "create ${i * 3} file private-ns private-account pond-$i")
+        ids.push("42:${i * 3 + 1}")
+        let _ = command(mut source, "create-tag ${i * 3 + 1} $i ${if i % 2 == 0 { "lake" } else { "withheld" }}/$i")
+        if i % 2 == 0 { ids.push("42:${i * 3 + 2}"); ids.push("42:${i * 3 + 3}") }
+    }
+    let .Some(frozen) = prepare_export(source, ids) else { return .None }
+    let relay = circulation.Replica.new(77)
+    if (relay.apply(frozen.batch) ?? 0) != ids.len() { return .None }
+    .Some((relay.snapshot(), move frozen))
+}
+
+test "a selection sent as exact bytes keeps the review and omits private bindings" {
+    let .Some((text, frozen)) = relayed(20) else { assert false; return }
+    assert text.len() > 384 && text.len() < 4194304
+    for private in ["private-ns", "private-account", "pond-", "withheld"] { assert !text.contains(private) }
+    let relay = circulation.Replica.restore(text)?
+    assert relay.snapshot() == text && relay.entry_count() == 40
+    let mask = Vec.filled(relay.entry_count(), true)
+    let batch = relay.selected(mask)?
+    let target = offline(8)
+    let _ = command(mut target, "create 0 file fs - mine")
+    assert deliver(mut target, batch) == .Some(40)
+    let after = encode_store(target)
+    assert deliver(mut target, batch) == .Some(0)
+    assert encode_store(target) == after
+    assert target.objects.len() == 21 && target.tags.len() == 10
+    for op in frozen.review { assert (history(target) ?? []).contains(op) }
+    // Damaged text is refused whole.
+    assert (try circulation.Replica.restore(text[..text.len() - 1])) is .Err(_)
+}

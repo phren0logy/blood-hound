@@ -1,0 +1,123 @@
+namespace ranking
+
+pub struct Passage {
+    pub id: str
+    pub text: str
+}
+
+@derive(Copy, Eq)
+pub enum Reason { Lexical }
+
+@derive(Eq)
+pub struct Hit {
+    pub id: str
+    pub score: u64
+    pub reason: Reason
+}
+
+@derive(Copy, Eq)
+pub enum InputError { ZeroLimit, EmptyId, DuplicateId }
+
+// Leave directional formatting controls U+202A–U+202E inside words.
+priv fn unicode_separator(c: std.text.Char) -> bool {
+    std.text.is_whitespace(c) || c == 0xab || c == 0xbb ||
+        (c >= 0x2010 && c <= 0x2029) || (c >= 0x202f && c <= 0x205e)
+}
+
+// Both callers start at zero. Consume the full scalar before returning.
+priv fn next_word(lower: str, mut offset: u64) -> Option<view str> from { lower } {
+    let start = offset
+    while offset < lower.len() {
+        let end = offset
+        let b = lower.byte(offset)
+        if b >= 32 && b <= 126 {
+            offset += 1
+            if std.text.is_ascii_alnum(b) { continue }
+        } else if b < 128 {
+            offset += 1
+            if b < 9 || b > 13 { continue }
+        } else {
+            let decoded = std.text.decode_char(lower, offset)
+            offset += decoded.len
+            if !unicode_separator(decoded.c) { continue }
+        }
+        if start < end { return .Some(lower[start..end]) }
+        start = offset
+    }
+    if start < offset { return .Some(lower[start..offset]) }
+    .None
+}
+
+// Scanner offsets belong to this temporary string. A fold can change byte length.
+priv fn fold_terms(text: str) -> str {
+    if std.text.is_ascii(text) { return std.text.ascii_lower_str(text) }
+    let out = std.text.Builder.with_capacity(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b < 128 {
+            out.push_byte(std.text.ascii_lower(b))
+            i += 1
+        } else {
+            let decoded = std.text.decode_char(text, i)
+            out.push_char(std.text.fold_char(decoded.c))
+            i += decoded.len
+        }
+    }
+    out.finish()
+}
+
+priv fn index_query(query: str) -> Map<str, u64> {
+    let lower = fold_terms(query)
+    let wanted: Map<str, u64> = Map.new()
+    let offset: u64 = 0
+    while next_word(lower, mut offset) is .Some(word) {
+        if !wanted.contains(word) {
+            let index = wanted.len()
+            wanted.insert(word.to_owned(), index)
+        }
+    }
+    move wanted
+}
+
+priv fn accept_id(mut ids: Set<view str>, id: view str) fails { InputError } {
+    if id.is_empty() { fail .EmptyId }
+    if !ids.insert(move id) { fail .DuplicateId }
+}
+
+/// Rank only this request's passages by distinct whole-term overlap.
+pub fn lexical(query: str, limit: u64, passages: [Passage]) -> Vec<Hit> fails { InputError } {
+    if limit == 0 { fail .ZeroLimit }
+    let ids: Set<view str> = Set.with_capacity(passages.len())
+    for p in passages {
+        accept_id(mut ids, p.id)?
+    }
+
+    let wanted = index_query(query)
+    let hits: Vec<Hit> = []
+    if wanted.len() == 0 { return [] }
+    // Passage numbers start at one. A slot records the last passage that
+    // scored this query word, so repetitions never add another point.
+    let seen: Vec<u64> = Vec.filled(wanted.len(), 0)
+    for i in 0..passages.len() {
+        let p = passages[i]
+        let lower = fold_terms(p.text)
+        let offset: u64 = 0
+        let score: u64 = 0
+        while next_word(lower, mut offset) is .Some(word) {
+            let .Some(index) = wanted.lookup(word) else { continue }
+            if seen[index] == i + 1 { continue }
+            seen[index] = i + 1
+            score += 1
+            if score == wanted.len() { break }
+        }
+        if score > 0 {
+            hits.push(Hit { id: p.id.clone(), score, reason: .Lexical })
+        }
+    }
+    hits.sort_by { a, b =>
+        if a.score != b.score { b.score.cmp(a.score) } else { a.id.cmp(b.id) }
+    }
+    if hits.len() > limit { hits.truncate(limit) }
+    move hits
+}

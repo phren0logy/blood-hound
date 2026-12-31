@@ -1,0 +1,37 @@
+namespace ranking
+
+// Fixed before the first candidate run. Test-only English query reduction.
+priv fn reduced_query(query: str) -> str {
+    let ignored = "a an the is are was were be do does did to of for in on at by from with and or how what which who where when why can i my".split(" ")
+    let words = terms(query)
+    let keep: Vec<str> = []
+    for word in words.items_view() {
+        if !ignored.contains(word) { keep.push(word.clone()) }
+    }
+    std.text.join(keep, " ")
+}
+
+priv fn reduced_queries(queries: [str]) -> Vec<str> {
+    let reduced: Vec<str> = []
+    for q in queries { reduced.push(reduced_query(q)) }
+    move reduced
+}
+
+test "English function word removal prevents three of nine unanswered offers" {
+    assert offer_counts(ferry(), reduced_queries(unanswered()))? == [0, 3, 2, 0]
+    assert offer_counts(museum(), reduced_queries(museum_controls()))? == [5, 1, 4, 1, 0]
+}
+
+test "festival ranks at five after English function word removal" {
+    let corpus = reserve_sources()
+    let cases = reserve_questions()
+    let reduced: Vec<Judgment> = []
+    for item in cases {
+        reduced.push(Judgment { question: reduced_query(item.question), source: item.source.clone() })
+    }
+    assert ranks_at_five(corpus, reduced)? == [
+        1,2,1,1,0,3,0,0,1,0, 0,0,0,0,0,0,0,1,0,1,
+        3,0,0,1,0,0,0,4,0,2, 0,2,3,0,0,1,3,0,0,0,
+        0,1,0,0,4,0,4,1,3,3
+    ]
+}

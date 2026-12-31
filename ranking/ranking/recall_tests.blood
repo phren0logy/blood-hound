@@ -1,0 +1,38 @@
+namespace ranking
+
+// One relevant source per question. Zero means outside the displayed five.
+priv fn ranks_at_five(corpus: [Passage], cases: [Judgment]) -> Vec<u64> fails { InputError } {
+    let ranks: Vec<u64> = []
+    for item in cases {
+        let hits = lexical(item.question, 5, corpus)?
+        let rank: u64 = 0
+        for i in 0..hits.len() {
+            if hits[i].id == item.source { rank = i + 1 }
+        }
+        ranks.push(rank)
+    }
+    move ranks
+}
+
+test "frozen lexical ranks on the garden ferry museum and festival questions" {
+    assert ranks_at_five(garden(), judgments())? == [0, 0, 2, 0, 4, 1, 1, 0, 0, 1]
+    assert ranks_at_five(ferry(), ferry_questions())? == [1, 3, 1, 1, 5, 2, 0, 1, 2, 5, 2, 2]
+    // M06 matches the/of/town/s and precedes M07 (was/the/mascot/of) by ID.
+    assert ranks_at_five(museum(), museum_questions())? == [1, 1, 1, 1, 1, 1, 2, 1, 1, 1]
+    assert ranks_at_five(reserve_sources(), reserve_questions())? == [
+        5,1,1,1,0,2,1,0,1,2, 0,0,0,0,0,5,2,2,0,0,
+        0,0,0,1,0,0,0,1,5,1, 0,0,0,0,0,2,3,0,0,2,
+        0,1,0,0,5,0,1,1,0,1
+    ]
+}
+
+priv fn offer_counts(corpus: [Passage], queries: [str]) -> Vec<u64> fails { InputError } {
+    let counts: Vec<u64> = []
+    for q in queries { counts.push(lexical(q, 5, corpus)?.len()) }
+    move counts
+}
+
+test "lexical offers candidates for all nine unanswered controls" {
+    assert offer_counts(ferry(), unanswered())? == [5, 5, 2, 5]
+    assert offer_counts(museum(), museum_controls())? == [5, 5, 5, 5, 5]
+}

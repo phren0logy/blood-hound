@@ -1,0 +1,248 @@
+namespace tags
+
+// Each device starts from its own writer. Commands use invented references.
+priv fn device(dir: str, writer: u64, edits: [str]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let c = offline(writer)
+    for line in edits { assert command(mut c, line) == "ok" || line.starts_with("create ") }
+    assert publish("$dir/catalogue.fibril", c) == .Saved
+}
+
+priv fn store(dir: str) -> Catalogue needs { std.sys.Fs } { open_store("$dir/catalogue.fibril") ?? { Catalogue {} } }
+
+priv fn run(words: str, input: str = "", exit: u8 = 0) -> str needs { std.sys.Fs, std.sys.Random }
+    fails { std.sys.IoError, std.os.Errno, StoreFailure, std.Malformed } {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        for a in words.split(" ") { std.sys.Env.Test.push_arg(a) }
+        std.sys.Stdio.Capture.feed_text(input)
+        assert run_cli()? == exit
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        // A refusal says why on stderr, and never leaves half a file on stdout.
+        assert out.is_empty() == (exit != 0)
+        if exit == 0 { out } else { std.sys.Stdio.Capture.stderr_text()? }
+    }
+}
+
+priv fn code_of(review: str) -> str {
+    let parts = review.trim().split("\ncode ")
+    parts[parts.len()-1].clone()
+}
+
+priv fn sent(from: str, tag: str) -> str needs { std.sys.Fs, std.sys.Random }
+    fails { std.sys.IoError, std.os.Errno, StoreFailure, std.Malformed } {
+    assert run("--send $from ${code_of(run("--share $from $tag")?)} /file $tag")? == "wrote /file\n"
+    let text = std.sys.Fs.read_text("/file")?
+    std.sys.Fs.remove("/file")?
+    text
+}
+
+priv fn carried(from: str, to: str, tag: str) -> str needs { std.sys.Fs, std.sys.Random }
+    fails { std.sys.IoError, std.os.Errno, StoreFailure, std.Malformed } {
+    let file = sent(from, tag)?
+    let review = run("--receive $to", file)?
+    assert run("--accept $to ${code_of(review)}", file)? == "saved\n"
+    review
+}
+
+test "a carried file gives two devices the same tag and leaves everything else behind" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        device("/desk", 11, ["create 0 draft marrow profile-a note-7", "create-tag 1 0 harbor", "rename 3 harbor sea",
+            "create-tag 4 0 private", "alias 6 sea water"])?
+        device("/phone", 22, ["create 0 draft marrow profile-b note-1", "create-tag 1 0 local"])?
+        let review = run("--share /desk water")?
+        // The old name travels, so the review has to show it.
+        assert review.starts_with("tag harbor\nharbor is renamed sea\nsea is also called water\ncode ")
+        let file = sent("/desk", "water")?
+        for word in ["private", "marrow", "profile", "note", "create\\\""] { assert !file.contains(word) }
+        let before = std.sys.Fs.read("/phone/catalogue.fibril")?
+        let offer = run("--receive /phone", file)?
+        assert offer.starts_with("new tag sea (also harbor, water)\ncode ")
+        assert std.sys.Fs.read("/phone/catalogue.fibril")? == before
+        assert run("--accept /phone ${code_of(offer)}", file)? == "saved\n"
+        let phone = store("/phone")
+        assert phone.objects.len() == 1 && command(mut phone, "assign 6 0 sea") == "ok"
+        assert command(mut phone, "rename 7 sea ocean") == "ok"
+        assert publish("/phone/catalogue.fibril", phone) == .Saved
+        // The reply renames a tag in use, so the item that shows it is listed.
+        let back = carried("/phone", "/desk", "ocean")?
+        assert back.contains("sea (also harbor, water) becomes ocean (also harbor, sea, water)")
+        assert back.contains("item #0 changes from [private, sea] to [ocean, private]")
+        let desk = store("/desk")
+        phone = store("/phone")
+        assert resolve(desk, "sea") is .Some(a) && resolve(phone, "sea") is .Some(b) && desk.tags[a] == phone.tags[b]
+        assert desk.objects.len() == 1 && resolve(desk, "local").is_none()
+    }
+}
+
+test "tags made separately with one name join, and a received merge is shown before it is saved" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        device("/a", 11, ["create 0 file local - one", "create-tag 1 0 home"])?
+        device("/b", 22, ["create 0 file local - two", "create-tag 1 0 home", "create-tag 3 0 house"])?
+        assert carried("/a", "/b", "home")?.starts_with("your home is now the same tag as theirs\ncode ")
+        assert carried("/b", "/a", "home")?.starts_with("your home is now the same tag as theirs\ncode ")
+        let _ = carried("/b", "/a", "house")?
+        let b = store("/b")
+        assert command(mut b, "merge ${b.revision} house home") == "ok"
+        assert publish("/b/catalogue.fibril", b) == .Saved
+        let review = carried("/b", "/a", "home")?
+        assert review.contains("home and house become one tag home (also house)")
+        assert carried("/b", "/a", "home")?.starts_with("nothing new\ncode ")
+        assert store("/a").tags.len() == 1 && store("/a").tags[0] == store("/b").tags[0]
+    }
+}
+
+test "a changed file, tag or catalogue needs a new review and changes nothing" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        device("/a", 11, ["create 0 file local - one", "create-tag 1 0 home"])?
+        device("/b", 22, ["create 0 file local - two"])?
+        let shown = code_of(run("--share /a home")?)
+        assert run("--send /a $shown /tags.txt home")? == "wrote /tags.txt\n"
+        let file = std.sys.Fs.read_text("/tags.txt")?
+        // An older file stays whole, whether the code is right or wrong.
+        assert run("--send /a $shown /tags.txt home", "", 5)? == "that file already exists; choose a new name\n"
+        assert run("--send /a 000000000000 /tags.txt home", "", 5)?.contains("review them again")
+        assert run("--send /a 000000000000 /new.txt home", "", 5)?.contains("review them again")
+        assert std.sys.Fs.read_text("/tags.txt")? == file && !std.sys.Fs.exists("/new.txt")?
+        assert run("--send /a $shown /missing/tags.txt home", "", 5)? == "cannot create a file there\n"
+        let approved = code_of(run("--receive /b", file)?)
+        let a = store("/a")
+        assert command(mut a, "rename 3 home secret") == "ok" && publish("/a/catalogue.fibril", a) == .Saved
+        assert run("--send /a $shown /late.txt secret", "", 5)?.contains("review them again")
+        let newer = sent("/a", "secret")?
+        let before = std.sys.Fs.read("/b/catalogue.fibril")?
+        assert run("--accept /b $approved", newer, 5)?.contains("review it again")
+        assert run("--accept /b 000000000000", file, 5)?.contains("review it again")
+        assert run("--share /a missing", "", 5)? == "unknown tag missing\n"
+        assert std.sys.Fs.read("/b/catalogue.fibril")? == before
+        let b = store("/b")
+        assert command(mut b, "create-tag 1 0 other") == "ok" && publish("/b/catalogue.fibril", b) == .Saved
+        let edited = std.sys.Fs.read("/b/catalogue.fibril")?
+        assert run("--accept /b $approved", file, 5)?.contains("review it again")
+        assert std.sys.Fs.read("/b/catalogue.fibril")? == edited
+    }
+}
+
+test "a file with anything but a sound tag history is refused" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        device("/a", 11, ["create 0 file local - one", "create-tag 1 0 home", "remove 3 0 home"])?
+        device("/b", 22, ["create 0 file local - two", "create-tag 1 0 kept"])?
+        let before = std.sys.Fs.read("/b/catalogue.fibril")?
+        let good = sent("/a", "home")?
+        let a = store("/a")
+        // Selected by hand: an item, and what is attached to it.
+        for ids in [["11:1", "11:2"], ["11:2", "11:4"]] {
+            let copy = circulation.Replica.new(0)
+            if select_ops(a, [id.clone() for id in ids]) is .Some(batch) { assert copy.apply(batch)? == 2 }
+            assert run("--receive /b", "$PARCEL\n${copy.snapshot()}\n", 5)?.contains("names items as well as tags")
+        }
+        // A forged entry from this device, and a clock that would block its next save.
+        let forged = good.replace("11", "22")
+        assert forged != good && run("--receive /b", forged, 5)?.contains("conflicts")
+        let late = good.replace("\"clock\":2", "\"clock\":4294967296").replace("\"tick\":2", "\"tick\":4294967296")
+        assert circulation.Replica.restore(late[PARCEL.len()+1..late.len()-1].clone())?.entry_count() == 1
+        for bad in ["", PARCEL, "$PARCEL\n", "$PARCEL\n\n", good[..good.len()-1].clone(), "$good\n", good.replace("home", ""), late] {
+            assert run("--receive /b", bad, 5)?.contains("not a Hound tag file")
+        }
+        assert std.sys.Fs.read("/b/catalogue.fibril")? == before
+    }
+}
+
+test "a file marked as another version is refused in those words, and damage is not" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        device("/a", 11, ["create 0 file local - one", "create-tag 1 0 home"])?
+        device("/b", 22, ["create 0 file local - two"])?
+        let before = std.sys.Fs.read("/b/catalogue.fibril")?
+        let good = sent("/a", "home")?
+        let body = good["fibril-tags-1\n".len()..].clone()
+        // The rest is never read, so it cannot matter and is never repeated.
+        for marked in ["fibril-tags-2\n$body", "fibril-tags-10\nho\u{1b}[2Jme", "fibril-tags-0\n"] {
+            let said = run("--receive /b", marked, 5)?
+            assert said.contains("marked as another version") && !said.contains("damaged") && !said.contains("home") && !said.contains("\u{1b}")
+            assert run("--accept /b 000000000000", marked, 5)? == said
+        }
+        for bad in ["fibril-tags-2", "fibril-tags-\n$body", "fibril-tags-2 \n$body", "fibril-tags-2\r\n$body", "fibril-tags--2\n$body",
+            "fibril-tags-12345\n$body", "fibril-tags-2x\n$body", " fibril-tags-2\n$body", "other-tags-2\n$body", "fibril-tags-1\n{", "fibril-tags-1\n2$body"] {
+            assert run("--receive /b", bad, 5)? == "this is not a Hound tag file, or it is damaged\n"
+        }
+        assert std.sys.Fs.read("/b/catalogue.fibril")? == before
+        assert run("--receive /b", good)?.contains("new tag home")
+    }
+}
+
+// The number of an item says nothing by itself, but beside a tag it says what
+// was tagged. No carried file may hold one.
+test "a carried file never says which item a tag was made for" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        device("/a", 11, ["create 0 draft marrow profile note-7", "create 1 file local - other", "create-tag 2 0 home",
+            "assign 4 1 home", "create-tag 5 1 work", "merge 7 work home"])?
+        let file = sent("/a", "home")?
+        assert file.contains("11:3") && file.contains("11:6") && file.contains("home")
+        for item in ["11:1\\", "11:2\\", "11:4", "11:5", "11:7"] { assert !file.contains(item) }
+        let c = offline(33)
+        let id = "33:2"
+        let _ = command(mut c, "create 0 draft marrow profile note-7")
+        // Written before the tag and its first use were separate entries.
+        record(mut c, Operation { id: id.clone(), verb: "assign", object: "33:1", tag: id.clone(), name: "old" })?
+        assert publish("/a/catalogue.fibril", c) == .Saved
+        let before = std.sys.Fs.read("/a/catalogue.fibril")?
+        assert find_objects(store("/a"), "old") == [0]
+        assert run("--share /a old", "", 5)?.contains("was made by an older version and names an item")
+        let copy = circulation.Replica.new(0)
+        if select_ops(store("/a"), ["33:2"]) is .Some(batch) { assert copy.apply(batch)? == 1 }
+        device("/b", 22, ["create 0 file local - two"])?
+        assert run("--receive /b", "$PARCEL\n${copy.snapshot()}\n", 5)?.contains("names items as well as tags")
+        assert std.sys.Fs.read("/a/catalogue.fibril")? == before
+    }
+}
+
+test "names from another device cannot disguise themselves in a review" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        device("/a", 11, ["create 0 file local - one", "create-tag 1 0 ho\u{202e}me\u{1b}[2J"])?
+        device("/b", 22, ["create 0 file local - two"])?
+        let review = carried("/a", "/b", "ho\u{202e}me\u{1b}[2J")?
+        assert review.contains(r#"new tag ho\u{202e}me\u{001b}[2J"#) && !review.contains("\u{202e}")
+    }
+}
+
+test "approval compares the whole file, not only its short code" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        device("/desk", 1, ["create 0 file local - list", "create-tag 1 0 radio/field"])?
+        device("/laptop", 2, ["create 0 file local - mine"])?
+        let text = sent("/desk", "radio/field")?
+        let other = text.replace("radio/field", "radio/other")
+        std.sys.write_text("/laptop/one", text)?
+        std.sys.write_text("/laptop/two", other)?
+        let .Some(b) = browser("/laptop", []) else { assert false; return }
+        let .Ok(shown) = incoming(mut b, "/laptop/one") else { assert false; return }
+        let .Ok(second) = incoming(mut b, "/laptop/two") else { assert false; return }
+        let before = std.sys.Fs.read("/laptop/catalogue.fibril")?
+        // As if the swapped file had the same code.
+        std.sys.write_text("/laptop/one", other)?
+        let collided = shown.clone()
+        collided.code = second.code.clone()
+        let (outcome, said) = approve(mut b, collided)
+        assert outcome == .Refused && said.help.contains("the file changed")
+        assert std.sys.Fs.read("/laptop/catalogue.fibril")? == before
+        std.sys.write_text("/laptop/one", text)?
+        let (again, _) = approve(mut b, shown)
+        assert again == .Done && std.sys.Fs.read_text("/laptop/catalogue.fibril")?.contains("radio/field")
+    }
+}
+
+// Captured with the original CLI at 561c685, using an empty catalogue and
+// the invented tag sky. Keep these bytes independent of the current encoder.
+test "tags opens a Fibril catalogue and carries its original tag file unchanged" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let image = "fibril-2 f17885d25178ac32609163e3f91b1279f3af02c8a93ece4fa7cda0f7c77ec497\n"
+        image.push(r#"{"journal":"{\"id\":15214051511347512926,\"clock\":0,\"entries\":[]}","handles":[]}"#)
+        let file = "fibril-tags-1\n"
+        file.push(r#"{"id":0,"clock":2,"entries":[{"writer":10383638413773531956,"tick":2,"document":"fibril.catalogue.v2","text":"{\"id\":\"10383638413773531956:2\",\"verb\":\"assign\",\"kind\":\"\",\"object\":\"\",\"tag\":\"10383638413773531956:2\",\"survivor\":\"\",\"name\":\"sky\"}"}]}"#)
+        file.push("\n")
+        std.sys.Fs.make_dir_all("/desk")?
+        std.sys.write_text("/desk/catalogue.fibril", image)?
+        assert run("--receive /desk", file)? == "new tag sky\ncode bd0066d65948\n"
+        assert std.sys.Fs.read_text("/desk/catalogue.fibril")? == image
+        assert run("--accept /desk bd0066d65948", file)? == "saved\n"
+        assert sent("/desk", "sky")? == file
+    }
+}

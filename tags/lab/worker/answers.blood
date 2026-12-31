@@ -1,0 +1,55 @@
+namespace worker
+
+priv fn refused() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("No answer delivered. Check the tag, file grants and input limits, then search again.")
+    5
+}
+
+priv fn answers(args: [str]) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks }
+    fails { std.sys.IoError, std.Malformed } {
+    if args.len() < 6 || (args[0] != "answers" && args[0] != "words") || args.len() % 2 != 0 {
+        std.sys.Stdio.eprintln("usage: local-search (words|answers) STORE TEXT_BYTES NOTES ID FILE [ID FILE ...] < query")
+        return 2
+    }
+    let budget = std.num.parse_u64(args[2]) ?? { return refused() }
+    let query = std.sys.Stdio.read_all_bytes(4096)?.to_str()?
+    let b = tags.browser(args[1], args[3..]) ?? { return refused() }
+    let job = tags.prepare(mut b, query) ?? { return refused() }
+    if args[0] == "words" { return deliver(mut b, move job, .None, budget)? }
+    let model = load() ?? .None
+    let .Some(cpu) = model else {
+        std.sys.Stdio.eprintln("Cannot load the local model. Check the cache or run local-search words with the same arguments for word matches only.")
+        return 3
+    }
+    let (text, passages) = tags.encoding_inputs(mut b, job) ?? { return refused() }
+    let .Some(e) = encode(cpu, text, passages) ?? .None else {
+        std.sys.Stdio.eprintln("Cannot encode the complete search. Check the model and shorten the input.")
+        return 4
+    }
+    let pool = candidates(passages, e.docs, e.vectors)
+    let semantic = retrieval.Semantic { query: borrowed(e.query), documents: pool.view_of(), depth: 1 }
+    deliver(mut b, move job, .Some(move semantic), budget)?
+}
+
+priv fn deliver(mut b: tags.Browser, move job: tags.Job, semantic: Option<retrieval.Semantic>, budget: u64)
+    -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let output = ""
+    tags.with_answers(mut b, move job, semantic, budget) { rows, omitted =>
+        for row in rows {
+            let p = row.hit.passage
+            output.push("${p.id} ${std.json.encode(row.relative)} [${row.start}..${row.end}] ${std.json.encode(row.heading)}\n")
+            if row.hit.word_rank is .Some(n) { output.push("Word rank $n\n") }
+            if row.hit.semantic_rank is .Some(n) { output.push("Meaning rank $n\n") }
+            output.push("${std.json.encode(p.text)}\nSHA-256 ${row.digest}\n")
+        }
+        if omitted { output.push("Some passages did not fit the text budget.\n") }
+    } catch {
+        tags.ModelError.Changed | tags.ModelError.Superseded => {
+            std.sys.Stdio.eprintln("The catalogue or notes changed. Reopen the permitted notes and try again.")
+            return 5
+        }
+        _ => { std.sys.Stdio.eprintln("Invalid ranking. Check the local model and try again."); return 5 }
+    }
+    std.sys.Stdio.write_out(output)?
+    0
+}

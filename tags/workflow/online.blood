@@ -1,0 +1,75 @@
+namespace tags_workflow
+
+// Answer every connection for `wait_ms`. Each entry is one whole request.
+priv fn requests(listener: std.os.Fd, wait_ms: u64) -> Vec<str> needs { std.sys.Net, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let seen: Vec<str> = []
+    for _ in 0..wait_ms / 10 {
+        std.sys.Clock.sleep(std.time.millis(10))
+        let fd = std.sys.Net.accept_nonblocking(listener) catch { std.sys.IoError { kind: .WouldBlock, .. } => { continue }, _ => ? }
+        defer std.sys.Fs.close_quiet(move fd)
+        let got = std.bytes.Bytes.new()
+        for _ in 0..200 {
+            let ready = std.sys.Net.readable(fd)?
+            if ready > 0 { let _ = std.sys.Net.recv_upto(fd, mut got, ready)? }
+            if (got.to_str() ?? "").ends_with("}") { break }
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+        let body = r#"{"results":[{"index":0,"relevance_score":0.75}]}"#
+        std.sys.Net.send(fd, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"))?
+        seen.push(got.to_str()?)
+    }
+    seen
+}
+
+// Real windows and real key repeats against a server on this computer.
+priv fn online_trial(host: Seat, binary: str, worker: str, probe: str) -> bool
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Net }
+    fails { std.sys.IoError, std.sys.Nonzero, std.Malformed } {
+    let dir = host.dir
+    std.sys.write_text("$dir/sink.md", "# Contract\nmove sink\n")?
+    std.sys.write_text("$dir/mode", "finish")?
+    let before = std.sys.Fs.read_text("$dir/catalogue.fibril")?
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Fs.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let url = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/v2/rerank"
+    for mode in ["words", "online", "switched", "held"] {
+        let args: Vec<str> = [dir.clone(), "--online", worker.clone(), "rerank", url.clone(), "m1", "--notes", dir.clone(), "1", "sink.md"]
+        if mode == "switched" { args = [dir.clone(), "--worker", probe.clone(), "--online", worker.clone(), "rerank", url.clone(), "m1", "--notes", dir.clone(), "1", "sink.md"] }
+        let app = launch_child(isolated(binary, dir, host.display, move args))?
+        defer std.sys.IoChild.abort(move app)
+        app.close_stdin()
+        if !mapped(dir, host.display, host.ipc, false)? { return false }
+        press(host, ["-M", "ctrl", "k", "-m", "ctrl", "#amber sink"])?
+        // The host must be drawn before a search can start.
+        if mode == "switched" { press(host, ["-M", "ctrl", "t", "-m", "ctrl"])? }
+        std.sys.Clock.sleep(std.time.millis(200))
+        let keys: Vec<str> = if mode == "words" { ["-k", "Return"] }
+            else if mode == "held" { ["-M", "ctrl", "-P", "Return", "-s", "1500", "-p", "Return", "-m", "ctrl"] }
+            else { ["-M", "ctrl", "-k", "Return", "-m", "ctrl"] }
+        // Answer while the keys are still down, so a repeat could send again.
+        let typing = launch_child(isolated("/usr/bin/wtype", dir, host.display, move keys))?
+        defer std.sys.IoChild.abort(move typing)
+        let sent = requests(listener, if mode == "held" { 2500 } else { 1000 })?
+        if typing.wait_within(1000000000)? != .Some(.Code(0)) { return false }
+        if sent.len() != (if mode == "words" { 0 } else { 1 }) { std.sys.Stdio.eprintln("$mode sent ${sent.len()} requests"); return false }
+        for text in sent {
+            if !text.ends_with("\r\n\r\n{\"model\":\"m1\",\"query\":\"sink\",\"documents\":[\"move sink\"]}") { std.sys.Stdio.eprintln("unexpected request $text"); return false }
+        }
+        if std.sys.Fs.exists("$dir/finish.started")? { std.sys.Stdio.eprintln("local worker ran"); return false }
+        // One Escape closes the excerpt, one leaves the field, one the window.
+        press(host, ["-k", "Return"])?
+        press(host, ["-k", "Escape"])?
+        press(host, ["-k", "Escape"])?
+        if app.wait_within(200000000)?.is_some() { std.sys.Stdio.eprintln("$mode result did not open"); return false }
+        press(host, ["-k", "Escape"])?
+        if app.wait_within(3000000000)? != .Some(.Code(0)) { return false }
+        if std.sys.Fs.read_text("$dir/catalogue.fibril")? != before { return false }
+        std.sys.Stdio.eprintln("ok: online $mode")
+    }
+    true
+}
+
+priv fn press(host: Seat, move keys: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let _ = std.sys.Process.run(isolated("/usr/bin/wtype", host.dir, host.display, move keys))?
+}

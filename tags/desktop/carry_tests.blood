@@ -1,0 +1,94 @@
+namespace desktop
+
+test "every layout names the file before a click or key can write it" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        std.sys.Fs.make_dir_all("/db")?
+        assert picker_cli("--init", "")? == ""
+        assert picker_cli("--store", "create 0 file local - one\ncreate-tag 1 0 home\ncreate-tag 3 0 urgent\nquit\n")?.ends_with("rev 5\n")
+        let store = std.sys.Fs.read("/db/catalogue.fibril")?
+        let ask = key_event(ui.engine.EV_KEY, 115, 1)
+        let write = key_event(ui.engine.EV_KEY, 13, 1)
+        for look in [picker.Layout.Relay, .Sonar, .Press] {
+            for size in [(920.0f32, 520.0f32), (540.0, 420.0)] {
+                let home = "/${picker.layout_name(look)}${size.0}"
+                std.sys.Fs.make_dir_all(home)?
+                let browser = tags.browser("/db", [])
+                let sh = ui.Window.headless(.Dark)
+                defer sh.close()
+                let scene = ui.Scene.new<picker.Act>(size.0, size.1)
+                let p = picker.State { active: true, pending: true, folder: home.clone(), worker: "/w" }
+                p.look.layouts = picker.Layouts { choose: look, browse: look, read: look }
+                assert picker.settle(mut p, mut browser)
+                present_picker(p, mut sh, mut scene)
+                assert displays(p, "Ctrl+S  Carry tag") || displays(p, "Cmd+S  Carry tag")
+                route_batch(mut p, mut sh, mut scene, [ask, write], mut browser)
+                let .Some(o) = p.file.clone() else { assert false; return }
+                assert !std.sys.Fs.exists(o.path)? && !p.running
+                present_picker(p, mut sh, mut scene)
+                assert displays(p, "■ NOTHING WRITTEN YET") && std.text.join(texts(p), "\n").contains(o.path)
+                route_batch(mut p, mut sh, mut scene, [write], mut browser)
+                assert std.sys.Fs.read_text(o.path)?.contains("home") && !std.sys.Fs.read_text(o.path)?.contains("urgent")
+                present_picker(p, mut sh, mut scene)
+                assert displays(p, "Tag file written") && !p.running
+                // The same steps the other way. This file is our own, so it adds nothing.
+                route_batch(mut p, mut sh, mut scene, [key_event(ui.engine.EV_KEY, 111, 1), key_event(ui.engine.EV_KEY, 13), write], mut browser)
+                present_picker(p, mut sh, mut scene)
+                assert p.file is .Some(f) && f.incoming && displays(p, "■ NOTHING SAVED YET") && std.text.join(texts(p), "\n").contains("nothing new")
+                route_batch(mut p, mut sh, mut scene, [write], mut browser)
+                present_picker(p, mut sh, mut scene)
+                assert displays(p, "Tags saved") && std.sys.Fs.read("/db/catalogue.fibril")? == store
+            }
+        }
+    }
+}
+
+test "a job shows its review at once in every layout, and closes only when it is done" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        for dir in ["/db", "/home"] { std.sys.Fs.make_dir_all(dir)? }
+        assert picker_cli("--init", "")? == ""
+        assert picker_cli("--store", "create 0 draft marrow profile a\ncreate-tag 1 0 home\ncreate-tag 3 0 urgent\nquit\n")?.ends_with("rev 5\n")
+        let reply = picker_cli("--api", r#"{"version":1,"op":"lookup","app":"marrow","account":"profile","keys":["a"]}"#)?
+        let draft = std.json.Cursor.new(reply).field("objects")?.index(0)?.field("id")?.as_str()?
+        let yes = key_event(ui.engine.EV_KEY, 13, 1)
+        for look in [picker.Layout.Relay, .Sonar, .Press] {
+            for size in [(920.0f32, 520.0f32), (540.0, 420.0)] {
+                let home = "/${picker.layout_name(look)}${size.0}"
+                std.sys.Fs.make_dir_all(home)?
+                let sent = ""
+                for mode in ["--carry", "--receive"] {
+                    let args: Vec<str> = ["/db", mode.clone(), if sent.is_empty() { draft.clone() } else { sent.clone() }]
+                    let p = picker.State { folder: home.clone() }
+                    p.look.layouts = picker.Layouts { choose: look, browse: look, read: look }
+                    assert picker.configure(mut p, args.view_of()) == .Some(3)
+                    let browser = tags.browser("/db", [])
+                    assert picker.start_job(mut p, mut browser)
+                    let sh = ui.Window.headless(.Dark)
+                    defer sh.close()
+                    let scene = ui.Scene.new<picker.Act>(size.0, size.1)
+                    present_picker(p, mut sh, mut scene)
+                    if sent.is_empty() {
+                        assert displays(p, "#home") && displays(p, "#urgent") && displays(p, "Esc  Close")
+                        route_batch(mut p, mut sh, mut scene, [key_event(ui.engine.EV_KEY, 13), yes], mut browser)
+                        assert !p.closed && p.file.is_some()
+                        present_picker(p, mut sh, mut scene)
+                    }
+                    assert !displays(p, "#tag, words, or #tag words") && !displays(p, "Ctrl+O  Open tag file")
+                    // Going to another window closes the review.
+                    route_batch(mut p, mut sh, mut scene, [key_event(ui.engine.EV_BLUR, 0), yes], mut browser)
+                    present_picker(p, mut sh, mut scene)
+                    assert !p.closed && displays(p, "The review was closed") && displays(p, "REVIEW  Enter")
+                    route_batch(mut p, mut sh, mut scene, [key_event(ui.engine.EV_KEY, 13)], mut browser)
+                    present_picker(p, mut sh, mut scene)
+                    if sent.is_empty() {
+                        route_batch(mut p, mut sh, mut scene, [key_event(ui.engine.EV_KEY, 13)], mut browser)
+                        present_picker(p, mut sh, mut scene)
+                    }
+                    assert std.text.join(texts(p), "\n").contains(if sent.is_empty() { "tag home" } else { "nothing new" })
+                    route_batch(mut p, mut sh, mut scene, [yes], mut browser)
+                    assert p.closed && (if sent.is_empty() { p.reply.starts_with(home) } else { p.reply == "ok" })
+                    sent = p.reply.clone()
+                }
+            }
+        }
+    }
+}

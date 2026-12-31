@@ -1,0 +1,456 @@
+namespace tags_workflow
+
+// Private seat setup adapted from Marrow's MIT-licensed desktop trial.
+
+priv fn isolated(binary: str, dir: str, display: str, move args: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command(binary)
+    cmd.args = move args
+    cmd.cwd = dir.clone()
+    cmd.stderr = .Inherit
+    cmd.timeout_ns = 5000000000
+    cmd.env = .Some([
+        "HOME=$dir", "XDG_RUNTIME_DIR=$dir", "PATH=/usr/bin", "LANG=C.UTF-8",
+        "WLR_BACKENDS=headless", "WLR_HEADLESS_OUTPUTS=1", "WLR_RENDERER=pixman",
+        "WLR_LIBINPUT_NO_DEVICES=1", "WAYLAND_DISPLAY=$display",
+    ])
+    cmd
+}
+
+priv fn launch_child(cmd: std.sys.Command) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .Inherit
+    std.sys.spawn_io(cmd, options)?
+}
+
+priv fn socket(dir: str, prefix: str, suffix: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    for _ in 0..250 {
+        for entry in std.sys.Fs.list(dir)? {
+            if entry.name.starts_with(prefix) && entry.name.ends_with(suffix) && !entry.name.ends_with(".lock") {
+                return entry.name.clone()
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    ""
+}
+
+priv fn mapped(dir: str, display: str, ipc: str, prior: bool) -> bool needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.sys.Nonzero } {
+    for _ in 0..200 {
+        let tree = std.sys.Process.run(isolated("/usr/bin/swaymsg", dir, display, ["-s", "$dir/$ipc", "-r", "-t", "get_tree"]))?
+        let name = if prior { "fibrilprior" } else { "tagspicker" }
+        if tree.stdout.contains(name) { return true }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    false
+}
+
+priv fn checked_reply(mut app: std.sys.IoChild) -> str fails { std.sys.IoError, std.Malformed } {
+    let output = std.bytes.Bytes.new()
+    while app.read_stdout_within(mut output, 5000000000)? > 0 {}
+    let errors = std.bytes.Bytes.new()
+    if app.read_stderr_within(mut errors, 5000000000)? != 0 { return "" }
+    let mode = output.to_str()?.trim().clone()
+    if mode != "ok" && mode != "stale" && mode != "cancelled" { return "" }
+    let expected: u8 = if mode == "ok" { 0 } else if mode == "stale" { 1 } else { 2 }
+    if app.wait_within(5000000000)? == .Some(.Code(expected)) && output.to_str()? == "$mode\n" { mode } else { "" }
+}
+
+priv struct Seat {
+    dir: str
+    display: str
+    ipc: str
+}
+
+@derive(Copy)
+priv enum Trial { Existing, MissingChord, ImmediateChord, Pointer }
+
+priv fn expected_attachment(trial: Trial, reply: str, read: str) -> bool {
+    if trial is .MissingChord { return reply == "cancelled" && read.ends_with("[]\nrev 8\n") }
+    reply == "ok" && read.ends_with("[café/Δ]\nrev 9\n")
+}
+
+test "only the missing activation trial accepts cancellation" {
+    let unchanged = "[]\nrev 8\n"
+    let exact = "[café/Δ]\nrev 9\n"
+    assert expected_attachment(.MissingChord, "cancelled", unchanged)
+    assert !expected_attachment(.MissingChord, "ok", exact)
+    for trial in [Trial.ImmediateChord, Trial.Existing] {
+        assert !expected_attachment(trial, "cancelled", unchanged)
+        assert !expected_attachment(trial, "ok", "[afé/Δ]\nrev 9\n")
+        assert expected_attachment(trial, "ok", exact)
+    }
+}
+
+priv fn first_key(seat: Seat, binary: str, trial: Trial) -> bool
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.sys.Nonzero, std.Malformed } {
+    let dir = std.path.join(seat.dir, "first-key")
+    std.sys.Fs.make_dir_all(dir)?
+    if status("--init", dir)? != .Code(0) { return false }
+    let reg = api(dir, r#"{"version":1,"op":"register","revision":0,"app":"marrow","account":"isolated","key":"first"}"#)?
+    let id = first_id(reg) ?? { return false }
+    let seed = session("create 1 file fs - seed\ncreate-tag 2 1 afé/Δ\ncreate-tag 4 1 café/Δ\ncreate-tag 6 1 café/A\nquit\n", dir)?
+    if !seed.ends_with("rev 8\n") { return false }
+    let app = std.sys.spawn_io(isolated(binary, seat.dir, seat.display, [dir.clone(), id]), std.sys.SpawnOptions.piped())?
+    defer std.sys.IoChild.abort(move app)
+    app.close_stdin()
+    if !mapped(seat.dir, seat.display, seat.ipc, false)? { return false }
+    if trial is .Existing {
+        let _ = std.sys.Process.run(isolated("/usr/bin/wtype", seat.dir, seat.display, ["-M", "ctrl", "k", "-m", "ctrl", "café"]))?
+        for action in ["move scratchpad", "scratchpad show"] {
+            let _ = std.sys.Process.run(isolated("/usr/bin/swaymsg", seat.dir, seat.display, ["-s", "${seat.dir}/${seat.ipc}", action.clone()]))?
+        }
+        // A truncated suffix is itself a valid tag. It must not confirm
+        // against the pre-blur prefix while the field is suspended.
+        let _ = std.sys.Process.run(isolated("/usr/bin/wtype", seat.dir, seat.display, ["/A", "-k", "Down", "-M", "ctrl", "-k", "Return", "-m", "ctrl"]))?
+        if app.wait_within(200000000)?.is_some() || !session("get 0\nquit\n", dir)?.ends_with("[]\nrev 8\n") {
+            std.sys.Stdio.eprintln("input after focus loss escaped the resume prompt")
+            return false
+        }
+        let _ = std.sys.Process.run(isolated("/usr/bin/wtype", seat.dir, seat.display, ["-M", "ctrl", "k", "-m", "ctrl", "/Δ", "-k", "Down", "-M", "ctrl", "-k", "Return", "-m", "ctrl"]))?
+    } else if trial is .ImmediateChord {
+        let _ = std.sys.Process.run(isolated("/usr/bin/wtype", seat.dir, seat.display, ["-M", "ctrl", "k", "-m", "ctrl", "café/Δ", "-k", "Down", "-M", "ctrl", "-k", "Return", "-m", "ctrl", "-k", "Escape"]))?
+    } else {
+        let _ = std.sys.Process.run(isolated("/usr/bin/wtype", seat.dir, seat.display, ["café/Δ", "-k", "Down", "-M", "ctrl", "-k", "Return", "-m", "ctrl", "-M", "ctrl", "-k", "Return", "-m", "ctrl", "-k", "Escape"]))?
+    }
+    let reply = checked_reply(mut app)?
+    let read = session("get 0\nquit\n", dir)?
+    if !expected_attachment(trial, reply, read) {
+        std.sys.Stdio.eprintln("unexpected keyboard trial result: $reply and $read")
+        return false
+    }
+    if trial is .MissingChord { return true }
+    std.sys.Stdio.eprintln("ok: café/Δ selected")
+    true
+}
+
+priv fn desktop_trial(binary: str, trial: Trial, probe: str = "", online: str = "") -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.sys.Nonzero, std.Malformed } {
+    if !binary.starts_with("/") || !std.sys.Fs.exists(binary)? { std.sys.Stdio.eprintln("no picker at $binary"); return false }
+    let temp = std.r#test.TempDir.with_prefix("fibril-seat")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let dir = temp.path().clone()
+    let config = temp.join("config")?
+    std.sys.write_text(config, "xwayland disable\noutput * resolution 1280x720\nfocus_follows_mouse no\nfor_window [app_id=\"tagspicker\"] floating enable, border none, move absolute position 100 100\n")?
+    let sway = launch_child(isolated("/usr/bin/sway", dir, "", ["-c", config]))?
+    defer std.sys.IoChild.abort(move sway)
+    let display = socket(dir, "wayland-", "")?
+    let ipc = socket(dir, "sway-ipc.", ".sock")?
+    if display.is_empty() || ipc.is_empty() { return false }
+    let host = Seat { dir: dir.clone(), display: display.clone(), ipc: ipc.clone() }
+    if trial is .MissingChord || trial is .ImmediateChord { return first_key(host, binary, trial)? }
+
+    if status("--init", dir)? != .Code(0) { return false }
+    let reg = api(dir, r#"{"version":1,"op":"register","revision":0,"app":"marrow","account":"private-account","key":"private-key"}"#)?
+    let id = first_id(reg) ?? { return false }
+    let seed = session("create 1 file fs - seed\ncreate-tag 2 1 amber\ncreate-tag 4 1 kitchen/a\ncreate-tag 6 1 kitchen/b\nquit\n", dir)?
+    if !seed.ends_with("rev 8\n") { return false }
+    let seat = launch_child(isolated("/usr/bin/wtype", dir, display, ["-s", "300000"]))?
+    defer std.sys.IoChild.abort(move seat)
+    if trial is .Pointer { return pointer_trial(move host, binary, probe)? }
+    if !online.is_empty() { return online_trial(host, binary, online, probe)? }
+    if !probe.is_empty() { return model_trial(host, binary, probe)? }
+    if !attach_trial(host, binary, id)? || seat.try_wait()?.is_some() { return false }
+    if !browse_trial(host, binary)? { return false }
+    if !carry_trial(host, binary)? || !job_trial(host, binary)? { return false }
+    if !first_key(host, binary, .Existing)? { return false }
+    let seed_more = "alias 10 orange kitchen\n"
+    for i in 0..8 { seed_more.push("create-tag ${11 + 2 * i} 1 shelf/$i\n") }
+    if !session(seed_more, dir)?.ends_with("rev 27\n") { return false }
+    navigation_trial(host, binary, id)?
+}
+
+// Cancel, a revision that moves underneath, and a successful attachment.
+priv fn attach_trial(host: Seat, binary: str, id: str) -> bool
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.sys.Nonzero, std.Malformed } {
+    let dir = host.dir
+    let display = host.display
+    let ipc = host.ipc
+    for mode in ["cancelled", "stale", "ok"] {
+        let control = "$dir/$mode"
+        let prior = launch_child(isolated("/usr/bin/foot", dir, display, ["-d", "error", "-a", "fibrilprior", "/usr/bin/tee", control.clone()]))?
+        defer std.sys.IoChild.abort(move prior)
+        if !mapped(dir, display, ipc, true)? { return false }
+        let app = std.sys.spawn_io(isolated(binary, dir, display, [dir.clone(), id.clone()]), std.sys.SpawnOptions.piped())?
+        defer std.sys.IoChild.abort(move app)
+        app.close_stdin()
+        if !mapped(dir, display, ipc, false)? { std.sys.Stdio.eprintln("the picker opened no window"); return false }
+        // An Enter left over from launching must not select the first tag.
+        if mode == "cancelled" {
+            let _ = std.sys.Process.run(isolated("/usr/bin/wtype", dir, display, ["-k", "Return"]))?
+        }
+        let _ = std.sys.Process.run(isolated("/usr/bin/wtype", dir, display, ["-M", "ctrl", "k", "-m", "ctrl", "kitchen", "-k", "Down", "-k", "Down"]))?
+        if mode == "cancelled" {
+            let _ = std.sys.Process.run(isolated("/usr/bin/wtype", dir, display, ["-k", "Return", "-k", "Return"]))?
+            if app.wait_within(200000000)?.is_some() {
+                std.sys.Stdio.eprintln("plain Return applied the selected tag")
+                return false
+            }
+        }
+        if mode == "stale" {
+            let _ = std.sys.Process.run(isolated("/usr/bin/swaymsg", dir, display, ["-s", "$dir/$ipc", "[app_id=fibrilprior] focus"]))?
+            if !session("rename 8 amber orange\nquit\n", dir)?.ends_with("rev 9\n") { return false }
+            let _ = std.sys.Process.run(isolated("/usr/bin/wtype", dir, display, ["away"]))?
+            let _ = std.sys.Process.run(isolated("/usr/bin/swaymsg", dir, display, ["-s", "$dir/$ipc", "[app_id=tagspicker] focus"]))?
+            let _ = std.sys.Process.run(isolated("/usr/bin/wtype", dir, display, ["-M", "ctrl", "-k", "Return", "-m", "ctrl"]))?
+            if app.wait_within(200000000)?.is_some() {
+                std.sys.Stdio.eprintln("Ctrl+Enter submitted a selection armed before blur")
+                return false
+            }
+        }
+        let keys: Vec<str> = if mode == "cancelled" { ["-k", "Escape"] }
+            else if mode == "ok" { ["-M", "ctrl", "-k", "Return", "-k", "Return", "-m", "ctrl"] }
+            else { ["-M", "ctrl", "k", "-m", "ctrl", "-k", "Down", "-M", "ctrl", "-k", "Return", "-m", "ctrl"] }
+        let _ = std.sys.Process.run(isolated("/usr/bin/wtype", dir, display, move keys))?
+        let reply = checked_reply(mut app)?
+        if reply != mode { std.sys.Stdio.eprintln("expected $mode, got $reply"); return false }
+        let _ = std.sys.Process.run(isolated("/usr/bin/wtype", dir, display, ["back", "-k", "Return", "-M", "ctrl", "d", "-m", "ctrl"]))?
+        let typed = if mode == "stale" { "awayback\n" } else { "back\n" }
+        if prior.wait_within(5000000000)? != .Some(.Code(0)) { std.sys.Stdio.eprintln("prior still open"); return false }
+        let seen = std.sys.Fs.read_text(control)?
+        if seen != typed { std.sys.Stdio.eprintln("focus return $mode got ${std.json.encode(seen)}"); return false }
+        let read = api(dir, "{\"version\":1,\"op\":\"get\",\"id\":\"$id\"}")?
+        let rev: u32 = if mode == "ok" { 10 } else if mode == "stale" { 9 } else { 8 }
+        let tag = id.replace(":1", ":7")
+        let tags = if mode == "ok" { "[{\"id\":\"$tag\",\"name\":\"kitchen/b\"}]" } else { "[]" }
+        if read != "{\"version\":1,\"code\":\"ok\",\"revision\":$rev,\"objects\":[{\"id\":\"$id\",\"kind\":\"draft\",\"tags\":$tags}],\"capabilities\":[]}\n" { std.sys.Stdio.eprintln("membership mismatch $read"); return false }
+        std.sys.Stdio.eprintln("ok: $mode and keyboard return")
+    }
+    true
+}
+
+priv fn navigation_trial(host: Seat, binary: str, id: str) -> bool
+    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.sys.Nonzero, std.Malformed } {
+    let dir = host.dir
+    let display = host.display
+    let ipc = host.ipc
+    let cases: Vec<Vec<str>> = [
+        ["-M", "ctrl", "k", "-m", "ctrl", "missing", "-M", "ctrl", "-k", "Return", "-m", "ctrl", "-k", "Escape"],
+        ["-M", "ctrl", "k", "-m", "ctrl", "kitchen", "-M", "ctrl", "-k", "Return", "-m", "ctrl", "-M", "ctrl", "-k", "Return", "-m", "ctrl", "-k", "Escape"],
+        ["-M", "ctrl", "k", "-m", "ctrl", "kit", "-k", "Down", "chen", "-M", "ctrl", "-k", "Return", "-m", "ctrl", "-M", "ctrl", "-k", "Return", "-m", "ctrl", "-k", "Escape"],
+        ["-M", "ctrl", "k", "-m", "ctrl", "kitchen", "-k", "Down", "-M", "ctrl", "-k", "Return", "-m", "ctrl"],
+        ["-M", "ctrl", "k", "-m", "ctrl", "shelf", "-k", "Page_Down", "/", "-M", "ctrl", "-k", "Return", "-m", "ctrl", "-k", "Down", "-M", "ctrl", "-k", "Return", "-m", "ctrl"],
+        ["-M", "ctrl", "k", "-m", "ctrl", "shelf", "-M", "ctrl", "-k", "Page_Down", "-m", "ctrl", "-M", "ctrl", "-k", "Return", "-m", "ctrl"],
+        ["-M", "ctrl", "k", "-m", "ctrl", "shelf", "-k", "Page_Down", "-M", "ctrl", "-k", "Page_Up", "-m", "ctrl", "-M", "ctrl", "-k", "Return", "-m", "ctrl"]
+    ]
+    let expected = [
+        "[kitchen/b]\nrev 27\n",
+        "[kitchen/b]\nrev 27\n",
+        "[kitchen/b]\nrev 27\n",
+        "[kitchen/b, orange]\nrev 28\n",
+        "[kitchen/b, orange, shelf/6]\nrev 29\n",
+        "[kitchen/b, orange, shelf/6, shelf/7]\nrev 30\n",
+        "[kitchen/b, orange, shelf/6, shelf/7, shelf/0]\nrev 31\n"
+    ]
+    for i in 0..cases.len() {
+        let app = std.sys.spawn_io(isolated(binary, dir, display, [dir.clone(), id.clone()]), std.sys.SpawnOptions.piped())?
+        defer std.sys.IoChild.abort(move app)
+        app.close_stdin()
+        if !mapped(dir, display, ipc, false)? { return false }
+        let _ = std.sys.Process.run(isolated("/usr/bin/wtype", dir, display, cases[i].clone()))?
+        let expected_code = if i < 3 { "cancelled" } else { "ok" }
+        if checked_reply(mut app)? != expected_code { return false }
+        let read = session("get 0\nquit\n", dir)?
+        if !read.ends_with(expected[i]) { return false }
+        std.sys.Stdio.eprintln("ok: picker navigation case ${i+1}")
+    }
+    true
+}
+
+priv fn browse_trial(host: Seat, binary: str) -> bool
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.sys.Nonzero, std.Malformed } {
+    let dir = host.dir
+    let display = host.display
+    std.sys.write_text("$dir/sink.md", "# Contract\nmove sink\n")?
+    let before = std.sys.Fs.read_text("$dir/catalogue.fibril")?
+    for preview in [false, true] {
+        let control = "$dir/return-$preview"
+        let prior = launch_child(isolated("/usr/bin/foot", dir, display, ["-d", "error", "-a", "fibrilprior", "/usr/bin/tee", control.clone()]))?
+        defer std.sys.IoChild.abort(move prior)
+        if !mapped(dir, display, host.ipc, true)? { return false }
+        let args: Vec<str> = if preview { [dir.clone(), "--notes", dir.clone(), "1", "sink.md"] } else { [dir.clone()] }
+        let app = std.sys.spawn_io(isolated(binary, dir, display, move args), std.sys.SpawnOptions.piped())?
+        defer std.sys.IoChild.abort(move app)
+        app.close_stdin()
+        if !mapped(dir, display, host.ipc, false)? { return false }
+        let keys: Vec<str> = if preview {
+            ["-M", "ctrl", "k", "-m", "ctrl", "#kitchen sink", "-k", "Return", "-k", "Return", "-k", "Escape", "-k", "Escape"]
+        } else {
+            ["-M", "ctrl", "k", "-m", "ctrl", "#absent", "-k", "Return", "-k", "Escape"]
+        }
+        let _ = std.sys.Process.run(isolated("/usr/bin/wtype", dir, display, move keys))?
+        if app.wait_within(200000000)?.is_some() { return false }
+        let _ = std.sys.Process.run(isolated("/usr/bin/wtype", dir, display, ["-k", "Escape"]))?
+        if app.wait_within(3000000000)? != .Some(.Code(0)) { return false }
+        let bytes = std.bytes.Bytes.new()
+        if app.read_stdout_within(mut bytes, 100000000)? != 0 || app.read_stderr_within(mut bytes, 100000000)? != 0 { return false }
+        let _ = std.sys.Process.run(isolated("/usr/bin/wtype", dir, display, ["back", "-k", "Return", "-M", "ctrl", "d", "-m", "ctrl"]))?
+        if prior.wait_within(3000000000)? != .Some(.Code(0)) || std.sys.Fs.read_text(control)? != "back\n" { return false }
+        if std.sys.Fs.read_text("$dir/catalogue.fibril")? != before { return false }
+        std.sys.Stdio.eprintln("ok: read-only search preview=$preview and focus return")
+    }
+    true
+}
+
+// The first tag listed is kitchen/a, because amber is now orange.
+// Cancel once, then write one tag from the real window and accept it in a second
+// catalogue from another. HOME is the private folder, so the file lands beside the store.
+priv fn carry_trial(host: Seat, binary: str) -> bool
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.sys.Nonzero, std.Malformed } {
+    let dir = host.dir
+    let before = std.sys.Fs.read_text("$dir/catalogue.fibril")?
+    let app = std.sys.spawn_io(isolated(binary, dir, host.display, [dir.clone()]), std.sys.SpawnOptions.piped())?
+    defer std.sys.IoChild.abort(move app)
+    app.close_stdin()
+    if !mapped(dir, host.display, host.ipc, false)? { return false }
+    // wtype delivers only the first Ctrl shortcut of a run, so send one each.
+    let steps: Vec<Vec<str>> = [["-M", "ctrl", "k", "-m", "ctrl"], ["-M", "ctrl", "s", "-m", "ctrl"], ["-k", "Escape"]]
+    for step in steps {
+        let _ = std.sys.Process.run(isolated("/usr/bin/wtype", dir, host.display, step.clone()))?
+        std.sys.Clock.sleep(std.time.millis(300))
+    }
+    if app.try_wait()?.is_some() { std.sys.Stdio.eprintln("the picker closed instead of going back"); return false }
+    if carried_file(dir)?.is_some() { std.sys.Stdio.eprintln("a cancelled tag file was written"); return false }
+    let _ = std.sys.Process.run(isolated("/usr/bin/wtype", dir, host.display, ["-M", "ctrl", "s", "-m", "ctrl"]))?
+    // A write counts only after the review was painted, so ask until it is.
+    let file: Option<str> = .None
+    for _ in 0..30 {
+        std.sys.Clock.sleep(std.time.millis(100))
+        file = carried_file(dir)?
+        if file.is_some() { break }
+        let _ = std.sys.Process.run(isolated("/usr/bin/wtype", dir, host.display, ["-M", "ctrl", "-k", "Return", "-m", "ctrl"]))?
+    }
+    let .Some(path) = file else { std.sys.Stdio.eprintln("no tag file was written"); return false }
+    if std.sys.Fs.stat(path)?.mode % 512 != 384 || std.sys.Fs.read_text("$dir/catalogue.fibril")? != before { std.sys.Stdio.eprintln("the tag file is not private, or the catalogue changed"); return false }
+    let _ = std.sys.Process.run(isolated("/usr/bin/wtype", dir, host.display, ["-k", "Escape"]))?
+    if app.wait_within(3000000000)? != .Some(.Code(0)) { std.sys.Stdio.eprintln("the picker did not close after writing"); return false }
+    let other = "$dir/other"
+    std.sys.Fs.create_dir(other)?
+    if status("--init", other)? != .Code(0) { return false }
+    let empty = std.sys.Fs.read_text("$other/catalogue.fibril")?
+    let there = std.sys.spawn_io(isolated(binary, dir, host.display, [other.clone()]), std.sys.SpawnOptions.piped())?
+    defer std.sys.IoChild.abort(move there)
+    there.close_stdin()
+    if !mapped(dir, host.display, host.ipc, false)? { return false }
+    let ask: Vec<Vec<str>> = [["-M", "ctrl", "k", "-m", "ctrl"], ["-M", "ctrl", "o", "-m", "ctrl"], ["-k", "Return"]]
+    for step in ask {
+        if std.sys.Fs.read_text("$other/catalogue.fibril")? != empty { std.sys.Stdio.eprintln("tags were accepted before approval"); return false }
+        let _ = std.sys.Process.run(isolated("/usr/bin/wtype", dir, host.display, step.clone()))?
+        std.sys.Clock.sleep(std.time.millis(300))
+    }
+    for _ in 0..30 {
+        if std.sys.Fs.read_text("$other/catalogue.fibril")? != empty { break }
+        let _ = std.sys.Process.run(isolated("/usr/bin/wtype", dir, host.display, ["-M", "ctrl", "-k", "Return", "-m", "ctrl"]))?
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    if !invoke([], ["--share", other.clone(), "kitchen/a"], 0)?.starts_with("tag kitchen/a\ncode ") { std.sys.Stdio.eprintln("the second catalogue has no kitchen/a"); return false }
+    if !invoke(std.sys.Fs.read(path)?, ["--receive", other], 0)?.starts_with("nothing new\n") { return false }
+    std.sys.Stdio.eprintln("ok: one tag cancelled, then written from one window and accepted in another")
+    true
+}
+
+// Open for one job as Marrow does: carry a draft's tag, then review that file
+// from another folder and name in a second catalogue.
+priv fn job_trial(host: Seat, binary: str) -> bool
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.sys.Nonzero, std.Malformed } {
+    let root = "${host.dir}/job"
+    let (desk, laptop) = ("$root/desk", "$root/laptop")
+    for dir in [root.clone(), desk.clone(), laptop.clone()] { std.sys.Fs.create_dir(dir)? }
+    if status("--init", desk)? != .Code(0) || status("--init", laptop)? != .Code(0) { return false }
+    if !session("create 0 draft marrow demo one\ncreate-tag 1 0 radio/field\ncreate 3 file local - list\ncreate-tag 4 1 rations\nquit\n", desk)?.ends_with("rev 6\n") { return false }
+    let reply = api(desk, r#"{"version":1,"op":"lookup","app":"marrow","account":"demo","keys":["one"]}"#)?
+    let draft = reply.split("\"id\":\"")[1].split("\"")[0].clone()
+    let before = std.sys.Fs.read_text("$desk/catalogue.fibril")?
+    let escape: Vec<str> = ["-k", "Escape"]
+    let approve: Vec<str> = ["-M", "ctrl", "-k", "Return", "-m", "ctrl"]
+    if job(host, binary, [desk.clone(), "--carry", draft.clone()], escape)? != "2 cancelled\n" { std.sys.Stdio.eprintln("a cancelled job answered wrongly"); return false }
+    let answer = job(host, binary, [desk.clone(), "--carry", draft.clone()], approve)?
+    if !answer.starts_with("0 /") || !answer.ends_with(".txt\n") { std.sys.Stdio.eprintln("no file from the job, got $answer"); return false }
+    let written = answer[2..answer.len()-1].clone()
+    let text = std.sys.Fs.read_text(written)?
+    if text.contains("rations") || text.contains("$draft\\") || std.sys.Fs.read_text("$desk/catalogue.fibril")? != before { std.sys.Stdio.eprintln("the job carried too much, or changed the catalogue"); return false }
+    let released = "$root/released"
+    std.sys.write_text(released, text)?
+    let empty = std.sys.Fs.read_text("$laptop/catalogue.fibril")?
+    if job(host, binary, [laptop.clone(), "--receive", released.clone()], escape)? != "2 cancelled\n" || std.sys.Fs.read_text("$laptop/catalogue.fibril")? != empty { std.sys.Stdio.eprintln("a cancelled review changed the catalogue"); return false }
+    // Swapped after its release: the approval key has nothing to approve.
+    let digest = std.enc.hex_32(std.hash.blake3(std.bytes.of_str(text)))
+    std.sys.write_text(released, text.replace("radio/field", "radio/other"))?
+    let both: Vec<str> = ["-M", "ctrl", "-k", "Return", "-m", "ctrl", "-k", "Escape"]
+    if job(host, binary, [laptop.clone(), "--receive", released.clone(), digest.clone()], both)? != "2 cancelled\n" || std.sys.Fs.read_text("$laptop/catalogue.fibril")? != empty { std.sys.Stdio.eprintln("a swapped file was accepted"); return false }
+    std.sys.write_text(released, text)?
+    if job(host, binary, [laptop.clone(), "--receive", released.clone(), move digest], approve)? != "0 ok\n" { std.sys.Stdio.eprintln("the released file was not accepted"); return false }
+    if !invoke([], ["--share", laptop.clone(), "radio/field"], 0)?.starts_with("tag radio/field\ncode ") { return false }
+    if job(host, binary, [laptop.clone(), "--carry", draft], escape)? != "3 " { std.sys.Stdio.eprintln("a draft from another catalogue was opened"); return false }
+    std.sys.Stdio.eprintln("ok: one draft's tag carried and accepted, each in a window of its own")
+    true
+}
+
+// Run one job, pressing `keys` until it closes. The answer is its code and output.
+priv fn job(host: Seat, binary: str, move args: Vec<str>, keys: Vec<str>) -> str
+    needs { std.sys.Process }
+    fails { std.sys.IoError, std.sys.Nonzero, std.Malformed } {
+    let app = std.sys.spawn_io(isolated(binary, host.dir, host.display, move args), std.sys.SpawnOptions.piped())?
+    defer std.sys.IoChild.abort(move app)
+    app.close_stdin()
+    for _ in 0..50 {
+        if app.wait_within(200000000)? is .Some(.Code(code)) {
+            let out = std.bytes.Bytes.new()
+            while app.read_stdout_within(mut out, 5000000000)? > 0 {}
+            return "$code ${out.to_str()?}"
+        }
+        // An approval counts only after the review was painted.
+        let _ = std.sys.Process.run(isolated("/usr/bin/wtype", host.dir, host.display, keys.clone()))?
+    }
+    "still open"
+}
+
+priv fn carried_file(dir: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    for entry in std.sys.Fs.list(dir)? { if entry.name.starts_with("fibril-tags-") { return .Some("$dir/${entry.name}") } }
+    .None
+}
+
+priv fn model_trial(host: Seat, binary: str, probe: str) -> bool
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.sys.Nonzero, std.Malformed } {
+    let dir = host.dir
+    let display = host.display
+    std.sys.write_text("$dir/sink.md", "# Contract\nmove sink\n")?
+    let before = std.sys.Fs.read_text("$dir/catalogue.fibril")?
+    for mode in ["cancel", "revoke", "finish"] {
+        std.sys.write_text("$dir/mode", mode)?
+        let args: Vec<str> = [dir.clone(), "--worker", probe.clone(), "--notes", dir.clone(), "1", "sink.md"]
+        let app = launch_child(isolated(binary, dir, display, move args))?
+        defer std.sys.IoChild.abort(move app)
+        app.close_stdin()
+        if !mapped(dir, display, host.ipc, false)? { return false }
+        let keys: Vec<str> = ["-M", "ctrl", "k", "-m", "ctrl", "#amber sink", "-M", "ctrl", "-k", "Return", "-m", "ctrl"]
+        let _ = std.sys.Process.run(isolated("/usr/bin/wtype", dir, display, move keys))?
+        if socket(dir, "$mode.", ".started")?.is_empty() { std.sys.Stdio.eprintln("worker did not start"); return false }
+        if mode != "finish" {
+            let cancel: Vec<str> = if mode == "revoke" { ["-M", "ctrl", "r", "-m", "ctrl"] } else { ["-k", "Escape"] }
+            let _ = std.sys.Process.run(isolated("/usr/bin/wtype", dir, display, move cancel))?
+            std.sys.Clock.sleep(std.time.millis(1050))
+            if (std.sys.Fs.read_text("$dir/$mode.finished") ?? "") == "ok" { return false }
+        } else {
+            if socket(dir, "finish.", ".finished")?.is_empty() { return false }
+            std.sys.Clock.sleep(std.time.millis(150))
+        }
+        if mode != "revoke" {
+            let open: Vec<str> = if mode == "cancel" { ["-k", "Return", "-k", "Return"] } else { ["-k", "Return"] }
+            let _ = std.sys.Process.run(isolated("/usr/bin/wtype", dir, display, move open))?
+            let _ = std.sys.Process.run(isolated("/usr/bin/wtype", dir, display, ["-k", "Escape"]))?
+        }
+        let _ = std.sys.Process.run(isolated("/usr/bin/wtype", dir, display, ["-k", "Escape"]))?
+        if app.wait_within(200000000)?.is_some() { return false }
+        let _ = std.sys.Process.run(isolated("/usr/bin/wtype", dir, display, ["-k", "Escape"]))?
+        if app.wait_within(3000000000)? != .Some(.Code(0)) { return false }
+        if std.sys.Fs.read_text("$dir/catalogue.fibril")? != before { return false }
+        std.sys.Stdio.eprintln("ok: model $mode")
+    }
+    true
+}

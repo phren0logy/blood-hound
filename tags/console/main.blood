@@ -1,0 +1,28 @@
+namespace console
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let p = picker.State { active: true }
+    let browser: Option<tags.Browser> = .None
+    if args.len() == 2 {
+        p.source = tags.selection(args[0], args[1])
+        if p.source.is_none() { std.sys.Stdio.eprintln("tags-tui could not open this catalogue or draft. The draft is unchanged."); return 3 }
+        picker.filter_rows(mut p)
+    } else if picker.configure(mut p, args.view_of()) is .Some(start) {
+        browser = tags.browser(args[0], args.items.slice(start, args.len()))
+        if browser.is_none() { std.sys.Stdio.eprintln("tags-tui could not open this catalogue or one of its notes"); return 3 }
+    } else {
+        std.sys.Stdio.eprintln("usage: tags-tui DIR [DRAFT_ID | --carry DRAFT_ID | --receive ABSOLUTE_FILE [BLAKE3] | [--worker ABSOLUTE] [--online ABSOLUTE FORMAT URL MODEL] --notes ROOT FILE_HANDLE RELATIVE.md ...]")
+        return 2
+    }
+    p.notes = browser is .Some(b) && tags.has_notes(b)
+    p.look = picker.open_look(args[0])
+    p.folder = std.sys.Env.var("HOME") ?? ""
+    if !picker.start_job(mut p, mut browser) { std.sys.Stdio.eprintln("tags-tui could not find this draft"); return 3 }
+    let shown = provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+        session(mut p, mut browser)
+    }
+    if !shown { std.sys.Stdio.eprintln("tags-tui needs an interactive terminal"); return 3 }
+    // The screen is closed. Only the result goes to standard output.
+    picker.finish(p)?
+}

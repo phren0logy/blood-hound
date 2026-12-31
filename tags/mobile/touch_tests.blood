@@ -1,0 +1,364 @@
+namespace mobile
+
+priv fn cli(mode: str, input: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.os.Errno, tags.StoreFailure, std.Malformed } {
+    provide { std.sys.Env.Test, std.sys.Random.Fixed, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.push_arg(mode)
+        std.sys.Env.Test.push_arg("/db")
+        std.sys.Stdio.Capture.feed_text(input)
+        assert tags.run_cli()? == 0
+        std.sys.Stdio.Capture.stdout_text()?
+    }
+}
+
+priv fn draft(names: [str]) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.os.Errno, tags.StoreFailure, std.Malformed, std.json.Bad } {
+    std.sys.Fs.make_dir_all("/db")?
+    assert cli("--init", "")? == ""
+    let reply = cli("--api", r#"{"version":1,"op":"register","revision":0,"app":"marrow","account":"test","key":"one"}"#)?
+    let lines = "create 1 file local - seed\n"
+    for i in 0..names.len() { lines.push("create-tag ${2 * i + 2} 1 ${names[i]}\n") }
+    assert cli("--store", "${lines}quit\n")?.ends_with("rev ${2 * names.len() + 2}\n")
+    std.json.Cursor.new(reply).field("objects")?.index(0)?.field("id")?.as_str()?.clone()
+}
+
+priv fn wire(kind: u32, x: f32 = 0.0, y: f32 = 0.0, a: i32 = 0) -> ui.engine.HostEvent {
+    ui.engine.HostEvent { kind, a: if a != 0 { a } else { (x * 16.0).to_i32() }, b: (y * 16.0).to_i32(), t_ns: 1000, mods: 0 }
+}
+
+priv fn open(args: [str], layouts: picker.Layouts = picker.Layouts {}) -> Touch needs { std.sys.Fs, ui.WindowHost } fails { std.NotFound } {
+    let t = Touch.open(args, layouts)?? { fail std.NotFound {} }
+    t.event(wire(ui.engine.EV_RESIZE, 320.0, 560.0), [])
+    t.frame(0)
+    t
+}
+
+priv fn spot(t: Touch, path: [str]) -> Option<ui.Rect> {
+    let id = ui.key("picker")
+    for name in path { id = id.child(name) }
+    t.surface.window.rect_of(id)
+}
+
+// Every target must be large enough to touch and wholly on the screen.
+priv fn tap(mut t: Touch, path: [str]) needs { std.sys.Fs, ui.WindowHost } {
+    t.frame(0)
+    let .Some(r) = spot(t, path) else { assert false; return }
+    assert r.w >= 48.0 && r.h >= 48.0 && r.x >= 0.0 && r.y >= 0.0 && r.x + r.w <= t.model.width && r.y + r.h <= t.model.height
+    let (x, y) = (r.x + r.w * 0.5, r.y + r.h * 0.5)
+    t.event(wire(ui.engine.EV_DOWN, x, y), [])
+    t.frame(0)
+    t.event(wire(ui.engine.EV_UP, x, y), [])
+    t.frame(0)
+}
+
+priv fn type_line(mut t: Touch, text: str) needs { std.sys.Fs, ui.WindowHost } {
+    if !typing(t) { tap(mut t, ["entry", "query"]) }
+    t.event(wire(ui.engine.EV_COMMIT), std.bytes.of_str(text))
+    t.frame(0)
+}
+
+test "a tap selects and only the attach button attaches, in every layout" {
+    for changes in 0..3 {
+        provide { std.sys.MemFs, ui.WindowHost } {
+            let id = draft(["alpha", "beta", "betas"])?
+            let store = std.sys.Fs.read("/db/catalogue.fibril")?
+            let t = open(["/db", id.clone()])?
+            for _ in 0..changes { tap(mut t, ["head", "looks", "layout"]) }
+            assert spot(t, ["actions", "main"]).is_none()
+            type_line(mut t, "bet")
+            t.event(wire(ui.engine.EV_KEY, 0.0, 0.0, ui.engine.HOST_KEY_ENTER), [])
+            t.frame(0)
+            assert t.result().is_empty() && spot(t, ["actions", "main"]).is_none()
+            tap(mut t, ["rows", "row1"])
+            assert t.model.p.selection == .Selected && t.model.p.cursor == 1
+            // A layout change and a repeated line keep the selection.
+            tap(mut t, ["head", "looks", "layout"])
+            tap(mut t, ["head", "looks", "all"])
+            tap(mut t, ["entry", "query"])
+            t.event(wire(ui.engine.EV_COMMIT), std.bytes.of_str("bet"))
+            t.event(wire(ui.engine.EV_KEY, 0.0, 0.0, ui.engine.HOST_KEY_ENTER), [])
+            assert typing(t) && t.result().is_empty()
+            // A drag begins with a cancelled touch. It must not reset the choice.
+            t.event(wire(ui.engine.EV_BLUR), [])
+            assert t.model.p.selection == .Selected && t.model.p.cursor == 1 && t.model.p.query == "bet"
+            let l = t.layouts()
+            assert l.choose == l.browse && l.browse == l.read
+            assert std.sys.Fs.read("/db/catalogue.fibril")? == store
+            tap(mut t, ["actions", "main"])
+            assert t.result() == "attached"
+            assert cli("--store", "get 0\nquit\n")?.ends_with("[betas]\nrev 9\n")
+            // Nothing more happens once it is done.
+            t.event(wire(ui.engine.EV_DOWN, 200.0, 520.0), [])
+            t.event(wire(ui.engine.EV_UP, 200.0, 520.0), [])
+            assert cli("--store", "quit\n")?.ends_with("rev 9\n")
+        }
+    }
+}
+
+test "marked text hides the attach button until it is finished" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        let id = draft(["alpha", "beta"])?
+        let t = open(["/db", id.clone()])?
+        type_line(mut t, "")
+        tap(mut t, ["rows", "row0"])
+        assert spot(t, ["actions", "main"]).is_some()
+        tap(mut t, ["entry", "query"])
+        t.event(wire(ui.engine.EV_PREEDIT), std.bytes.of_str("か"))
+        t.frame(0)
+        assert spot(t, ["actions", "main"]).is_none() && t.model.p.query.is_empty()
+        // Cancelling the composition still asks for a new choice.
+        t.event(wire(ui.engine.EV_COMMIT), [])
+        t.frame(0)
+        assert spot(t, ["actions", "main"]).is_none() && t.model.p.selection == .Suggested
+    }
+}
+
+test "a stale attach changes nothing and asks for the choice again" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        let id = draft(["alpha", "beta"])?
+        let t = open(["/db", id.clone()])?
+        type_line(mut t, "b")
+        tap(mut t, ["rows", "row0"])
+        assert cli("--store", "rename 6 alpha amber\nquit\n")?.ends_with("rev 7\n")
+        tap(mut t, ["actions", "main"])
+        assert t.result().is_empty() && t.model.refused == .Some("stale")
+        assert cli("--store", "get 0\nquit\n")?.ends_with("[]\nrev 7\n")
+        assert spot(t, ["actions", "main"]).is_none() && spot(t, ["rows", "row0"]).is_none()
+        tap(mut t, ["actions", "reload"])
+        assert t.model.p.query == "b" && t.model.refused.is_none() && spot(t, ["actions", "main"]).is_none()
+        tap(mut t, ["rows", "row0"])
+        tap(mut t, ["actions", "main"])
+        assert t.result() == "attached" && cli("--store", "get 0\nquit\n")?.ends_with("[beta]\nrev 8\n")
+        let u = open(["/db", id])?
+        tap(mut u, ["actions", "back"])
+        assert u.result() == "cancelled" && cli("--store", "quit\n")?.ends_with("rev 8\n")
+    }
+}
+
+test "browsing by touch opens, follows, returns, reads and hides notes" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        std.sys.Fs.make_dir_all("/db")?
+        std.sys.Fs.make_dir_all("/notes")?
+        std.sys.write_text("/notes/a.md", "# Sink\nsink in the kitchen")?
+        assert cli("--init", "")? == ""
+        assert cli("--store", "create 0 file local - one\ncreate-tag 1 0 home\ncreate-tag 3 0 urgent\nquit\n")?.ends_with("rev 5\n")
+        let store = std.sys.Fs.read("/db/catalogue.fibril")?
+        let closing = open(["/db", "--notes", "/notes", "0", "a.md"])?
+        tap(mut closing, ["actions", "revoke"])
+        assert spot(closing, ["actions", "revoke"]).is_none()
+        type_line(mut closing, "sink")
+        tap(mut closing, ["actions", "main"])
+        assert closing.model.p.results is .Some(none) && none.rows.is_empty() && none.status == "No notes open to search"
+        let t = open(["/db", "--notes", "/notes", "0", "a.md"])?
+        tap(mut t, ["rows", "row0"])
+        assert t.model.p.query.is_empty()
+        tap(mut t, ["actions", "main"])
+        assert t.model.p.query == "#home"
+        // The buttons that follow a tag belong to the selected row too.
+        t.model.missed = true
+        t.surface.window.invalidate()
+        t.frame(0)
+        assert spot(t, ["link0"]).is_none()
+        apply(mut t.model, .Act(.Follow(0)))
+        assert t.model.p.query == "#home"
+        t.model.missed = false
+        t.surface.window.invalidate()
+        t.frame(0)
+        tap(mut t, ["link0"])
+        assert t.model.p.query == "#urgent"
+        tap(mut t, ["actions", "back"])
+        assert t.model.p.query == "#home" && t.result().is_empty()
+        tap(mut t, ["actions", "back"])
+        assert t.model.p.query.is_empty() && t.result().is_empty()
+        assert t.model.p.results is .Some(tags) && [r.title.clone() for r in tags.rows] == ["#home", "#urgent"]
+        type_line(mut t, "#home sink")
+        t.event(wire(ui.engine.EV_KEY, 0.0, 0.0, ui.engine.HOST_KEY_ENTER), [])
+        t.frame(0)
+        tap(mut t, ["actions", "main"])
+        assert t.model.p.preview is .Some(text) && text.contains("sink in the kitchen")
+        // An open passage closes by itself when its note changes.
+        std.sys.write_text("/notes/a.md", "# Sink\nchanged")?
+        t.event(ui.engine.HostEvent { kind: ui.engine.EV_TICK, mods: 0, a: 0, b: 0, t_ns: 400000000 }, [])
+        assert t.model.p.preview.is_none()
+        // It was the only note, so there is none left to close.
+        t.frame(0)
+        assert spot(t, ["actions", "revoke"]).is_none()
+        std.sys.write_text("/notes/a.md", "# Sink\nsink in the kitchen")?
+        type_line(mut t, "sink")
+        tap(mut t, ["actions", "main"])
+        assert t.model.p.results is .Some(r) && r.passages == 0
+        for _ in 0..4 { if t.result().is_empty() { tap(mut t, ["actions", "back"]) } }
+        assert t.result() == "closed" && std.sys.Fs.read("/db/catalogue.fibril")? == store
+    }
+}
+
+test "the host interface refuses search workers and unsafe input" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("fibril-mobile")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.path()
+        provide { std.sys.Env.Test, std.sys.Random.Fixed, std.sys.Stdio.Capture } {
+            std.sys.Env.Test.push_arg("--init")
+            std.sys.Env.Test.push_arg(path)
+            assert tags.run_cli()? == 0
+        }
+        let refused: Vec<str> = [
+            "", "[]", "{", r#"["/missing"]"#, "[\"$path\",\"missing\"]",
+            "[\"$path\",\"--worker\",\"/w\",\"--notes\",\"$path\",\"0\",\"a.md\"]",
+            "[\"$path\",\"--online\",\"/o\",\"rerank\",\"https://rank.example/v2/rerank\",\"m1\",\"--notes\",\"$path\",\"0\",\"a.md\"]",
+        ]
+        for args in refused { assert open_touch(std.bytes.of_str(args), []) == 0 }
+        assert ios_open([]) == 0
+        let h = open_touch(std.bytes.of_str("[\"$path\"]"), [2, 0, 1])
+        assert h != 0 && touch_result(h) == 1
+        let out: [u8; 3] = [9; 3]
+        assert ios_snapshot(h, mut out) == 3 && out[0] == 2 && out[1] == 0 && out[2] == 1
+        // A layout choice comes back to the host. No layout file is written.
+        assert ios_close(h) && !ios_close(h) && touch_result(h) == 0
+        assert !std.sys.Fs.exists("$path/layouts.json")?
+        let bad = open_touch(std.bytes.of_str("[\"$path\"]"), [7, 0, 1])
+        assert ios_snapshot(bad, mut out) == 3 && out[0] == 0 && out[1] == 1 && out[2] == 2
+        assert ios_close(bad)
+    }
+}
+
+priv fn in_list(t: Touch, row: str) -> bool {
+    let .Some(view) = spot(t, ["rows"]) else { return false }
+    let .Some(r) = spot(t, ["rows", row.clone()]) else { return false }
+    r.y >= view.y - 0.5 && r.y + r.h <= view.y + view.h + 0.5
+}
+
+test "the selected row is in sight after going back in a long list" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        let _ = draft(["tag${i + 10}" for i in 0..30])?
+        let t = open(["/db"])?
+        assert in_list(t, "row0") && !in_list(t, "row25")
+        // Stand in for a finger: scroll down, then tap a row that is in sight.
+        let _ = t.surface.window.eph.scroll_by(ui.key("picker").child("rows"), 1100.0, 5000.0, 1000)
+        t.surface.window.invalidate()
+        t.frame(0)
+        assert in_list(t, "row25")
+        let before = spot(t, ["rows", "row25"])
+        tap(mut t, ["rows", "row25"])
+        assert t.model.p.cursor == 25 && spot(t, ["rows", "row25"]) == before
+        tap(mut t, ["actions", "main"])
+        assert t.model.p.query == "#tag35"
+        tap(mut t, ["actions", "back"])
+        assert t.model.p.query.is_empty() && t.model.p.cursor == 25 && in_list(t, "row25")
+        // A new list starts from its own first row.
+        type_line(mut t, "")
+        type_line(mut t, "#")
+        type_line(mut t, "")
+        tap(mut t, ["actions", "main"])
+        assert t.model.p.cursor == 0 && in_list(t, "row0")
+    }
+}
+
+test "every button stays in sight above the keyboard on a sideways phone" {
+    for changes in 0..3 {
+        for size in [(874.0f32, 175.0f32), (568.0, 120.0), (874.0, 380.0), (320.0, 295.0)] {
+            provide { std.sys.MemFs, ui.WindowHost } {
+                let id = draft(["alpha", "beta"])?
+                let t = open(["/db"])?
+                for _ in 0..changes { tap(mut t, ["head", "looks", "layout"]) }
+                tap(mut t, ["actions", "main"])
+                tap(mut t, ["entry", "query"])
+                t.event(wire(ui.engine.EV_RESIZE, size.0, size.1), [])
+                t.frame(0)
+                let (back, main): (Vec<str>, Vec<str>) = if short(t.model) { (["entry", "actions", "back"], ["entry", "actions", "main"]) } else { (["actions", "back"], ["actions", "main"]) }
+                // The field keeps the keyboard when the screen turns.
+                assert typing(t) && short(t.model) == (size.1 < 290.0)
+                assert spot(t, ["entry", "query"]) is .Some(q) && q.w >= 160.0
+                if size.1 > 150.0 { assert in_list(t, "row0") }
+                tap(mut t, back)
+                assert t.model.p.query.is_empty() && t.result().is_empty()
+                let u = open(["/db", id.clone()])?
+                u.event(wire(ui.engine.EV_RESIZE, size.0, size.1), [])
+                type_line(mut u, "b")
+                assert spot(u, back).is_some() && spot(u, main).is_none()
+            }
+        }
+    }
+}
+
+priv fn point(mut t: Touch, kind: u32, x: f32, y: f32, t_ns: u64, mods: u32 = 0) needs { std.sys.Fs, ui.WindowHost } {
+    t.event(ui.engine.HostEvent { kind, mods, a: (x * 16.0).to_i32(), b: (y * 16.0).to_i32(), t_ns }, [])
+    t.frame(0)
+}
+
+// What the phone sends for a flick. The list is still gliding afterwards.
+priv fn flick(mut t: Touch) needs { std.sys.Fs, ui.WindowHost } {
+    let .Some(r) = spot(t, ["rows"]) else { assert false; return }
+    let (x, y) = (r.x + r.w * 0.5, r.y + r.h * 0.5)
+    point(mut t, ui.engine.EV_DOWN, x, y, 1000)
+    point(mut t, ui.engine.EV_BLUR, x, y, 2000)
+    for (finger, glide, by) in [(ui.ScrollPhase.Began, ui.ScrollPhase.None, -40.0f32), (.Ended, .None, 0.0), (.None, .Began, -90.0), (.None, .Changed, -90.0)] {
+        point(mut t, ui.engine.EV_SCROLL, 0.0, by, 3000, ui.engine.pack_wheel_mods(ui.Mods {}, finger, glide, true))
+    }
+}
+
+priv fn glide_ends(mut t: Touch, how: ui.ScrollPhase, t_ns: u64) needs { std.sys.Fs, ui.WindowHost } {
+    point(mut t, ui.engine.EV_SCROLL, 0.0, 0.0, t_ns, ui.engine.pack_wheel_mods(ui.Mods {}, .None, how, true))
+}
+
+// The touch that stops a gliding list chooses nothing. Open or Attach used to go
+// ahead with the row chosen before it.
+test "a tap that only stops a gliding list leaves nothing to open or attach" {
+    for attaching in [false, true] {
+        // On the row, on its lower edge, between two rows, and on a list at rest.
+        for (gliding, below) in [(true, -20.0f32), (true, 0.0), (true, 1.0), (false, -20.0)] {
+            provide { std.sys.MemFs, ui.WindowHost } {
+                let id = draft(["tag${i + 10}" for i in 0..30])?
+                let store = std.sys.Fs.read("/db/catalogue.fibril")?
+                let args: Vec<str> = ["/db"]
+                if attaching { args.push(id.clone()) }
+                let t = open(args)?
+                tap(mut t, ["rows", "row1"])
+                flick(mut t)
+                // Scrolling alone keeps the choice.
+                assert !in_list(t, "row1") && in_list(t, "row8") && spot(t, ["actions", "main"]).is_some()
+                let .Some(r) = spot(t, ["rows", "row8"]) else { assert false; return }
+                let .Some(main) = spot(t, ["actions", "main"]) else { assert false; return }
+                let (x, y) = (r.x + r.w * 0.5, r.y + r.h + below)
+                glide_ends(mut t, if gliding { .Cancelled } else { .Ended }, 9000)
+                // The phone stamps the stop and the touch with one time.
+                let at: u64 = if gliding { 9000 } else { 9000000 }
+                point(mut t, ui.engine.EV_DOWN, x, y, at)
+                point(mut t, ui.engine.EV_UP, x, y, at + 1000)
+                assert t.model.missed == gliding && spot(t, ["actions", "main"]).is_none() == gliding
+                if gliding {
+                    // Where the button was, and Return, do nothing either.
+                    point(mut t, ui.engine.EV_DOWN, main.x + 20.0, main.y + 20.0, 20000000)
+                    point(mut t, ui.engine.EV_UP, main.x + 20.0, main.y + 20.0, 21000000)
+                    tap(mut t, ["entry", "query"])
+                    t.event(wire(ui.engine.EV_KEY, 0.0, 0.0, ui.engine.HOST_KEY_ENTER), [])
+                    tap(mut t, ["head", "looks", "layout"])
+                    assert t.model.missed && t.model.p.query.is_empty() && t.result().is_empty()
+                    assert std.sys.Fs.read("/db/catalogue.fibril")? == store
+                    assert in_list(t, "row8")
+                    tap(mut t, ["rows", "row8"])
+                }
+                assert t.model.p.cursor == 8 && !t.model.missed
+                tap(mut t, ["actions", "main"])
+                if attaching {
+                    assert t.result() == "attached" && cli("--store", "get 0\nquit\n")?.contains("[tag18]")
+                } else {
+                    assert t.model.p.query == "#tag18" && std.sys.Fs.read("/db/catalogue.fibril")? == store
+                }
+            }
+        }
+    }
+}
+
+test "a tap beside the rows never hides the way to search" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        let _ = draft(["alpha"])?
+        let t = open(["/db"])?
+        type_line(mut t, "nothing")
+        for searched in [false, true] {
+            if searched { tap(mut t, ["actions", "main"]) }
+            let .Some(r) = spot(t, ["rows"]) else { assert false; return }
+            point(mut t, ui.engine.EV_DOWN, r.x + 20.0, r.y + r.h - 20.0, 9000000)
+            point(mut t, ui.engine.EV_UP, r.x + 20.0, r.y + r.h - 20.0, 9001000)
+            assert !t.model.missed && spot(t, ["actions", "main"]).is_some()
+        }
+    }
+}

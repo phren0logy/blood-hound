@@ -1,0 +1,66 @@
+namespace tags_workflow
+
+// Run the built CLI through pipes. A caller learns about a refusal from the
+// exit status alone, and accepted edits in the same session stay saved.
+priv fn refusal_drill() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let tmp = std.r#test.TempDir.with_prefix("fibril-refusal")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let dir = tmp.path().clone()
+    let notes = tmp.join("notes")?
+    std.sys.Fs.make_dir_all(notes)?
+    std.sys.write_text("$notes/one.md", "invented sink")?
+    if status("--init", dir)? != .Code(0) { return false }
+    // Empty results, repeated bindings and cancellation are answers, not refusals.
+    // Replaying the whole sequence is refused because its revisions are stale.
+    let accepted = "create 0 file local - one\ncreate 1 file local - one\ncreate-tag 1 0 home\nassign 3 0 home\nremove 3 0 missing\nfind none\ncancel\ncollection $notes\nsearch-all sink\nallow 0 one.md\nsearch-all sink\nshow 1\nmore\nsearch-all absent\nrevoke 0\nrevoke 0\n\nhelp\n"
+    if !session("${accepted}quit\n", dir)?.contains("invented sink") { return false }
+    if session(accepted, dir, 5)?.is_empty() { return false }
+    let path = std.path.join(dir, "catalogue.fibril")
+    let saved = std.sys.Fs.read(path)?
+    let grant = "collection $notes\nallow 0 one.md\nsearch-all sink\n"
+    for bad in ["bogus", "get 9", "find", "remove 1 0 home", "create-tag 3 0 home", "assign 3 0 missing",
+        "confirm", "preview remove 1 0 home", "show 9", "finish 0", "search", "search a//b sink",
+        "allow 0 one.md", "allow 9 one.md", "revoke 9", "collection relative", "Collection $notes"] {
+        for ending in ["", "\nquit\n", "\n${grant}revoke\n${grant}show 1\nquit\n"] {
+            if session("$grant$bad$ending", dir, 5)?.is_empty() { return false }
+            if std.sys.Fs.read(path)?.view_of() != saved.view_of() { return false }
+        }
+    }
+    let undecodable = std.bytes.Bytes.new()
+    undecodable.push_byte(255)
+    undecodable.push_str("\nfind home\nquit\n")
+    if !invoke(undecodable, ["--store", dir.clone()], 5)?.ends_with("#0 file [home]\nrev 3\n") { return false }
+    if std.sys.Fs.read(path)?.view_of() != saved.view_of() { return false }
+    // Exit 5 reports the refusal. It does not undo the accepted edit.
+    if !session("remove 1 0 home\nremove 3 0 home\nquit\n", dir, 5)?.ends_with("ok\nrev 4\n") { return false }
+    if !session("find home\nget 0\nquit\n", dir)?.ends_with("no matches\nrev 4\n#0 file local - one []\nrev 4\n") { return false }
+    // Edits before, staged across and after a refused switch all survive it.
+    let edits = "create-tag 4 0 before\npreview create-tag 6 0 staged\nCollection $notes\nconfirm\ncreate-tag 8 0 after\nquit\n"
+    if session(edits, dir, 5)?.is_empty() { return false }
+    if !session("get 0\nquit\n", dir)?.ends_with("#0 file local - one [before, staged, after]\nrev 10\n") { return false }
+    switch_drill(tmp.join("old")?, tmp.join("new")?)?
+}
+
+// Two roots hold a note with the same name. A refused switch must not let the
+// commands after it read the old one. A distant typo leaves the scope alone.
+priv fn switch_drill(old: str, new: str) -> bool needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(old)?
+    std.sys.Fs.make_dir_all(new)?
+    std.sys.write_text("$old/plan.md", "sink from OLD")?
+    std.sys.write_text("$new/plan.md", "sink from NEW")?
+    let setup = "create 0 file local - a\ncreate 1 file local - b\ncollection $old\n"
+    let read = "allow 1 plan.md\nsearch-all sink\nshow 1\n"
+    for granted in ["", "allow 0 plan.md\nsearch-all sink\n"] {
+        for verb in ["Collection", "COLLECTION", "collectioN"] {
+            let out = session("$setup$granted$verb $new\nshow 1\n${read}collection $new\nsearch-all sink\n${read}quit\n", "", 5)?
+            let parts = out.split("collection revoked · type collection in lowercase\n")
+            if parts.len() != 2 || parts[0].contains("from OLD") == granted.is_empty() { return false }
+            let after = parts[1].split("collection selected; allow each note separately\n")
+            if after.len() != 2 || after[0].contains("sink from") || !after[0].contains("select a collection first\n") ||
+                !after[0].contains("no grants\n") || !after[0].contains("preview unavailable\n") { return false }
+            if after[1].contains("from OLD") || !after[1].contains("from NEW") { return false }
+        }
+    }
+    let typo = session("${setup}colection $new\n${read}quit\n", "", 5)?
+    typo.contains("from OLD") && !typo.contains("revoked")
+}

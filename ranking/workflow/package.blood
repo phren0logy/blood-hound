@@ -1,0 +1,6 @@
+Package {
+    name: "ranking_workflow"
+    version: "0.1.0"
+    entry: "ranking_workflow.main"
+    caps: [.Process, .Env, .Stdio, .Fs]
+}

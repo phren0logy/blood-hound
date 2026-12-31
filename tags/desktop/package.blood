@@ -1,0 +1,12 @@
+Package {
+    name: "desktop"
+    version: "0.1.0"
+    entry: "desktop.main"
+    caps: [.Process, .Stdio, .Env, .Fs, .Random]
+    test_caps: [.Net, .Clock]
+    deps: [
+        Dep { name: "tags", caps: [.Env, .Fs, .Random, .Stdio] }
+        Dep { name: "picker", caps: [.Process, .Stdio, .Env, .Fs, .Random] }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+    ]
+}

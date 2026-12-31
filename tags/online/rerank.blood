@@ -1,0 +1,24 @@
+namespace online
+
+// The service reads the query with each passage and returns the scores.
+@derive(std.Json)
+priv struct Ask { model: str, query: str, documents: Vec<str> }
+@derive(std.Json, Copy)
+priv struct Hit { index: u64, relevance_score: f64 }
+@derive(std.Json)
+priv struct Reply { results: Vec<Hit> }
+
+priv fn rerank(to: Target, job: Job) -> Vec<ranking.MaxSimHit> needs { http.Client } fails { Refused } {
+    let ask = Ask { model: to.model.clone(), query: job.query.clone(), documents: job.texts.clone() }
+    let reply = std.json.decode<Reply>(post(to, std.json.encode(ask))?) ?? { fail .Reply }
+    if reply.results.len() != job.ids.len() { fail .Reply }
+    let seen: Vec<u64> = []
+    let hits: Vec<ranking.MaxSimHit> = []
+    for hit in reply.results {
+        if hit.index >= job.ids.len() || seen.contains(hit.index) || !hit.relevance_score.is_finite() { fail .Reply }
+        seen.push(hit.index)
+        hits.push(ranking.MaxSimHit { id: job.ids[hit.index].clone(), score: hit.relevance_score })
+    }
+    hits.sort_by({ x, y => if x.score > y.score { .Less } else if x.score < y.score { .Greater } else { x.id.cmp(y.id) } })
+    hits
+}

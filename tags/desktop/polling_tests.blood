@@ -1,0 +1,195 @@
+namespace desktop
+
+@derive(Copy)
+priv enum Poll { Finish, Edit, Escape, Close, Fail, Retry, Expire }
+
+priv fn children() -> str needs { std.sys.Fs } {
+    let listed: Option<str> = try std.sys.Fs.read_text("/proc/thread-self/children")
+    if listed is .Some(pids) { pids.trim().clone() } else { "unreadable" }
+}
+
+// Run the picker's own job path against the lab probe, which checks the exact
+// request and its environment, and marks its start.
+priv fn check_polling(case: Poll) needs { std.sys.Fs, std.sys.Env, std.sys.Process, ui.WindowHost }
+    fails { std.sys.IoError, std.os.Errno, tags.StoreFailure, std.Malformed, std.sys.Nonzero } {
+    let tmp = std.r#test.TempDir.new()?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    // The probe refuses any HOME outside a directory of this name.
+    let dir = tmp.join(".fibril-seat.test")?
+    std.sys.Fs.make_dir_all(dir)?
+    let build = worker_build_command()
+    // The failure case runs the real scorer in a HOME without its model.
+    // Cases run in parallel. A store each keeps their build locks apart.
+    build.args = ["--db", tmp.join("build-store")?, "build", "--dev", if case is .Fail { "worker.main" } else { "probe.main" }, "-o", "$dir/worker"]
+    // The test report names only `Nonzero`, so let the build explain itself.
+    build.stderr = .Inherit
+    let _ = std.sys.Process.run(build)?
+    let mode = match case { .Finish => "finish", .Edit => "revoke", .Escape | .Close | .Expire => "partial", .Fail | .Retry => "fail" }
+    std.sys.write_text("$dir/mode", mode)?
+    std.sys.write_text("$dir/a.md", if case is .Retry || mode == "partial" { "move sink\n\nblue door" } else { "move sink" })?
+    assert picker_cli("--init", "", dir)? == ""
+    let _ = picker_cli("--store", "create 0 file local - a\ncreate-tag 1 0 home\nquit\n", dir)?
+    let grants: Vec<str> = [dir.clone(), "0", "a.md"]
+    if case is .Fail {
+        // b matches both words. c is open but not tagged home. d is tagged but not open.
+        for (name, text) in [("a", "blue sink"), ("b", "move the sink"), ("c", "move sink SHED"), ("d", "move sink LOCKED")] { std.sys.write_text("$dir/$name.md", text)? }
+        let more = "create 3 file local - b\ncreate 4 file local - c\ncreate 5 file local - d\nassign 6 1 home\nassign 7 3 home\ncreate-tag 8 2 shed\nquit\n"
+        assert picker_cli("--store", more, dir)?.ends_with("rev 10\n")
+        for part in ["1", "b.md", "2", "c.md"] { grants.push(part.clone()) }
+    }
+    let browser = tags.browser(dir, grants)
+    let p = picker.State { active: true, worker: "$dir/worker", query: "#home sink" }
+    assert p.worker_ns == 180000000000
+    if case is .Expire {
+        // A new program can take a second to start for the first time on a Mac.
+        // Start it once, so the limit falls inside the probe's 900 ms sleep. This
+        // HOME makes it refuse at once.
+        let first: Option<std.sys.Output> = try std.sys.Process.run(std.sys.command("$dir/worker"))
+        assert first.is_none()
+        p.worker_ns = 450000000
+    }
+    let sh = ui.Window.headless(.Dark)
+    defer sh.close()
+    let scene = ui.Scene.new<picker.Act>(540.0, 520.0)
+    present_picker(p, mut sh, mut scene)
+    let before: Vec<tags.Row> = []
+    if case is .Fail {
+        p.query = "#home move sink"
+        // Start from an open passage. The failed search must not leave it.
+        let enter = key_event(ui.engine.EV_KEY, 13)
+        route_batch(mut p, mut sh, mut scene, [enter], mut browser)
+        route_batch(mut p, mut sh, mut scene, [enter], mut browser)
+        assert (p.preview ?? "").ends_with("move the sink")
+        if p.results is .Some(r) { before = r.rows.clone() }
+        // Two passages, best first, then the tagged item whose note is not open.
+        assert before.len() == 3
+        assert before[0].place == "b.md [0..13]" && before[1].place == "a.md [0..9]" && before[2].place == ""
+        assert before[0].rank == "2 words match" && before[1].rank == "1 word matches"
+        assert before[0].item == .Some(1) && before[1].item == .Some(0) && before[2].item == .Some(3)
+        scene.invalidate()
+        present_picker(p, mut sh, mut scene)
+    }
+    route_batch(mut p, mut sh, mut scene, [key_event(ui.engine.EV_KEY, 13, 1)], mut browser)
+    assert p.running && p.serial == 1
+    let turns: u64 = 0
+    let acted: u64 = 0
+    let edited = false
+    let child = ""
+    let patch = std.sys.EnvPatch.new().set("HOME", dir)?
+    provide { std.sys.Env.Overlay(move patch) } {
+        picker.run_model(mut p, mut browser) { mut p, mut browser =>
+            turns += 1
+            // Act once the child has the request and is still working.
+            if acted == 0 && (try std.sys.Fs.exists("$dir/$mode.started")) is .Ok(true) {
+                acted = turns
+                if std.os.linux() { child = children() }
+                if case is .Edit { edited = (try std.sys.write_text("$dir/a.md", "sink move")) is .Ok(_) }
+                if case is .Escape {
+                    present_picker(p, mut sh, mut scene)
+                    route_batch(mut p, mut sh, mut scene, [key_event(ui.engine.EV_KEY, 27)], mut browser)
+                }
+            }
+            !(case is .Close && acted > 0)
+        }
+    }
+    // The probe signals only after one whole score and part of the next.
+    if mode == "partial" {
+        assert acted > 0 && !std.sys.Fs.exists("$dir/partial.finished")?
+    }
+    // A live child is listed on Linux. A reaped one is gone.
+    if std.os.linux() && acted > 0 {
+        assert !child.is_empty() && children().is_empty()
+        assert (try std.sys.Fs.exists("/proc/$child")) is .Ok(false)
+    }
+    assert !p.running && !p.closed && p.preview.is_none()
+    let page = p.results ?? tags.Results { status: "none" }
+    let enter = key_event(ui.engine.EV_KEY, 13)
+    scene.invalidate()
+    present_picker(p, mut sh, mut scene)
+    match case {
+        .Finish => {
+            assert page.status == "Local MaxSim · check the source" && page.passages == 1
+            assert page.rows[0].rank == "MaxSim 1.25"
+            route_batch(mut p, mut sh, mut scene, [enter], mut browser)
+            assert (p.preview ?? "").ends_with("move sink")
+        },
+        .Edit => {
+            // The same-size edit landed between polls of a live worker.
+            assert edited && turns > acted
+            assert page.status == "Tags or notes changed" && page.passages == 0
+        },
+        .Escape => {
+            // Nothing polls again after the key that cancelled the job.
+            assert acted > 0 && turns == acted
+            assert p.results.is_none() && p.query == "#home sink"
+        },
+        .Close => {
+            // The worker still had a valid reply to send when the window closed.
+            assert acted > 0 && turns == acted
+            assert page.passages == 0 && page.rows.is_empty()
+            picker.complete_model(mut p, 1, .Some(tags.Results { status: "late" }))
+            assert !displays(p, "late") && !p.running
+        },
+        .Fail | .Retry | .Expire => {
+            let status = if case is .Expire { "The local model timed out" } else { "The local model failed" }
+            assert page.status == status && page.passages == 0 && page.rows.is_empty()
+            assert displays(p, status) && displays(p, "Press Enter to search by words.")
+            if case is .Retry {
+                std.sys.write_text("$dir/mode", "retry")?
+                assert std.sys.Fs.exists("$dir/fail.started")?
+                p.query = "#home door"
+                route_batch(mut p, mut sh, mut scene, [key_event(ui.engine.EV_KEY, 13, 1)], mut browser)
+                assert p.running && p.serial == 2 && p.results.is_none()
+                picker.complete_model(mut p, 1, .Some(tags.Results { status: "late" }))
+                assert p.running && p.results.is_none()
+                let retry = std.sys.EnvPatch.new().set("HOME", dir)?
+                provide { std.sys.Env.Overlay(move retry) } {
+                    picker.run_model(mut p, mut browser) { mut _p, mut _browser => true }
+                }
+                let next = p.results ?? tags.Results { status: "none" }
+                assert !p.running && next.passages == 2 && next.rows.len() == 2
+                assert next.rows[0].rank == "MaxSim 2.5" && next.rows[1].rank == "MaxSim 0.5"
+                scene.invalidate()
+                present_picker(p, mut sh, mut scene)
+                route_batch(mut p, mut sh, mut scene, [enter], mut browser)
+                assert (p.preview ?? "").ends_with("blue door")
+                return
+            }
+            route_batch(mut p, mut sh, mut scene, [enter], mut browser)
+            let found = p.results ?? tags.Results { status: "none" }
+            if case is .Fail {
+                assert found.passages == 2 && found.rows.len() == 3
+                for i in 0..3 {
+                    assert found.rows[i].place == before[i].place && found.rows[i].item == before[i].item
+                    assert found.rows[i].text == before[i].text && found.rows[i].rank == before[i].rank
+                }
+                let shown = std.text.join(texts(p), "\n")
+                assert !shown.contains("SHED") && !shown.contains("LOCKED")
+            } else { assert found.passages == 1 }
+            assert !found.status.contains("MaxSim")
+        },
+    }
+}
+
+test "model polling completes a real worker reply" { provide { std.sys.Host, ui.WindowHost } { check_polling(.Finish)? } }
+test "model polling refuses an edit made while the worker runs" { provide { std.sys.Host, ui.WindowHost } { check_polling(.Edit)? } }
+test "model polling stops at Escape" { provide { std.sys.Host, ui.WindowHost } { check_polling(.Escape)? } }
+test "model polling stops when the window closes" { provide { std.sys.Host, ui.WindowHost } { check_polling(.Close)? } }
+test "model retry ignores failed output and a late completion" { provide { std.sys.Host, ui.WindowHost } { check_polling(.Retry)? } }
+test "model polling failure returns to lexical search" { provide { std.sys.Host, ui.WindowHost } { check_polling(.Fail)? } }
+test "model polling stops a worker at its time limit" { provide { std.sys.Host, ui.WindowHost } { check_polling(.Expire)? } }
+
+// All worker targets share the root workspace. Let the child launcher find
+// that pin even when the parent test was started through another Blood build.
+priv fn worker_build_command() -> std.sys.Command needs { std.sys.Env } {
+    let cmd = std.sys.command("blood")
+    let env: Vec<str> = []
+    for entry in std.sys.Env.vars_bytes() {
+        let key = entry.key.to_str() ?? { continue }
+        if key == "BLOOD_TOOLCHAIN_ACTIVE" { continue }
+        let value = entry.value.to_str() ?? { continue }
+        env.push("$key=$value")
+    }
+    cmd.env = .Some(move env)
+    move cmd
+}

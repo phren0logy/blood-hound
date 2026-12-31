@@ -1,0 +1,60 @@
+namespace ranking
+
+// Independent labels in question order: K2, K3, K4, no answer.
+priv fn kitchen_notes() -> Vec<Passage> {
+    [
+        passage("K1", "Marlow Joinery cabinet quote, oak fronts, £4,200. Cancelled after the site visit. Do not order."),
+        passage("K2", "Penn Workshop cabinet quote, birch ply fronts, £3,650. Accepted; deposit paid."),
+        passage("K3", "Worktop will not be laminate. We chose honed slate, measured after the cabinets are fitted."),
+        passage("K4", "No new fuse box needed, but the oven must have its own 32 A breaker."),
+        passage("K5", "Sink stays under the window. Tap quote does not include a waste disposal unit.")
+    ]
+}
+
+priv const QUOTE_QUESTION: str = "Which cabinet quote did we accept?"
+
+test "kitchen relevance distinguishes a matching source from an answer" {
+    let notes = kitchen_notes()
+    // Accept and accepted are different terms. The cancelled quote wins the tie.
+    assert lexical(QUOTE_QUESTION, 5, notes)? == [hit("K1", 2), hit("K2", 2), hit("K3", 1), hit("K5", 1)]
+    assert lexical("What's the worktop made of?", 1, notes)? == [hit("K3", 2)]
+    assert lexical("Does the oven need a separate breaker?", 2, notes)? == [hit("K4", 4), hit("K5", 3)]
+    // No source supplies a colour. The first hit shares only are, the, cabinets.
+    assert lexical("What paint colour are the cabinets?", 1, notes)? == [hit("K3", 3)]
+    assert lexical("paint colour", 5, notes)?.is_empty()
+}
+
+test "kitchen punctuation and whole terms preserve the scope boundary" {
+    let notes = kitchen_notes()
+    assert lexical("cabinet", 5, notes)? == [hit("K1", 1), hit("K2", 1)]
+    assert lexical("cabinets", 5, notes)? == [hit("K3", 1)]
+    assert lexical("ACCEPTED; deposit-paid!", 1, notes)? == [hit("K2", 3)]
+    assert lexical("£3,650", 1, notes)? == [hit("K2", 2)]
+    let reversed = [notes[1].clone(), notes[0].clone()]
+    assert lexical(QUOTE_QUESTION, 1, reversed)? == [hit("K1", 2)]
+    assert lexical(QUOTE_QUESTION, 1, notes[1..5])? == [hit("K2", 2)]
+    assert lexical("accepted", 5, notes[0..1])?.is_empty()
+    assert lexical(QUOTE_QUESTION, 1, notes)? == [hit("K1", 2)]
+}
+
+test "kitchen labels fold case but preserve accents and composition across em dashes" {
+    let labels = [
+        passage("p2", "CAFÉ shelf"),
+        passage("p10", "café shelf"),
+        passage("p3", "café shelf"),
+        passage("p4", "café—shelf")
+    ]
+    assert lexical("CAFé", 4, labels)? == [hit("p10", 1), hit("p2", 1), hit("p4", 1)]
+    assert lexical("café—shelf", 4, labels)? == [hit("p10", 2), hit("p2", 2), hit("p4", 2), hit("p3", 1)]
+    assert lexical("café", 4, labels)? == [hit("p3", 1)]
+    assert lexical("cafe", 4, labels)?.is_empty()
+}
+
+test "a limit-one hit alone cannot reveal a tie at the cutoff" {
+    let notes = kitchen_notes()
+    let top = lexical(QUOTE_QUESTION, 1, notes)?
+    assert top == [hit("K1", 2)]
+    assert lexical(QUOTE_QUESTION, 1, notes[0..1])? == top
+    assert lexical(QUOTE_QUESTION, 2, notes)? == [hit("K1", 2), hit("K2", 2)]
+    assert lexical(QUOTE_QUESTION, 2, notes[0..1])? == top
+}

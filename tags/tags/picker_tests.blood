@@ -1,0 +1,262 @@
+namespace tags
+
+priv fn allow_two(mut s: Search, mut session: Session) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/notes")?
+    std.sys.write_text("/notes/first.md", "sink outside")?
+    std.sys.write_text("/notes/second.md", "sink inside")?
+    let _ = picker(mut s, mut session, "collection /notes")
+    let _ = picker(mut s, mut session, "allow 0 first.md")
+    let _ = picker(mut s, mut session, "allow 1 second.md")
+}
+
+test "literal dash cannot widen a search and the three empty states differ" {
+    provide { std.sys.MemFs } {
+        let s = Search {}
+        let session = Session { catalogue: notes_catalogue() }
+        assert picker(mut s, mut session, "search-all sink").ends_with("no grants")
+        allow_two(mut s, mut session)?
+        assert picker(mut s, mut session, "search - sink").ends_with("empty scope")
+        assert picker(mut s, mut session, "create-tag 4 1 -") == "ok"
+        let result = picker(mut s, mut session, "search - sink")
+        assert result.contains("sink inside") && !result.contains("outside")
+        assert !result.contains("second.md") && !result.contains("local")
+        assert picker(mut s, mut session, "search - missing").contains("no hits")
+        assert picker(mut s, mut session, "search-all sink").contains("Passages 2")
+    }
+}
+
+test "cancel and abort discard pending confirmations and delayed evidence" {
+    provide { std.sys.MemFs } {
+        let s = Search {}
+        let session = Session { catalogue: notes_catalogue() }
+        allow_two(mut s, mut session)?
+        let before = session.catalogue.clone()
+        let _ = picker(mut s, mut session, "start home sink")
+        let generation = s.generation
+        assert picker(mut s, mut session, "cancel") == "cancelled search"
+        assert picker(mut s, mut session, "finish $generation") == "discarded"
+        let _ = picker(mut s, mut session, "preview remove 4 1 home")
+        assert picker(mut s, mut session, "abort") == "cancelled edit"
+        assert picker(mut s, mut session, "confirm") == "error: no pending edit"
+        assert picker(mut s, mut session, "cancel") == "nothing pending"
+        assert session.catalogue == before
+    }
+}
+
+test "malformed search intent invalidates prior evidence before parsing" {
+    provide { std.sys.MemFs } {
+        let s = Search {}
+        let session = Session { catalogue: notes_catalogue() }
+        allow_two(mut s, mut session)?
+        for line in ["search", "search home", "start-all", "search a//b sink"] {
+            let _ = picker(mut s, mut session, "search home sink")
+            assert picker(mut s, mut session, "show 1").contains("inside")
+            let _ = picker(mut s, mut session, line)
+            assert picker(mut s, mut session, "show 1") == "preview unavailable"
+        }
+    }
+}
+
+test "one changed note clears pending evidence but preserves unrelated grants" {
+    provide { std.sys.MemFs } {
+        let s = Search {}
+        let session = Session { catalogue: notes_catalogue() }
+        allow_two(mut s, mut session)?
+        let _ = picker(mut s, mut session, "start-all sink")
+        std.sys.write_text("/notes/first.md", "sink replacement")?
+        assert picker(mut s, mut session, "finish ${s.generation}").starts_with("stale source")
+        assert s.pending.is_none() && s.previews.is_empty() && s.notes.len() == 1
+        let remaining = picker(mut s, mut session, "search-all sink")
+        assert remaining.contains("inside") && !remaining.contains("replacement")
+        assert picker(mut s, mut session, "allow 0 first.md").starts_with("allowed")
+        assert picker(mut s, mut session, "search-all sink").contains("replacement")
+    }
+}
+
+test "default passage row truncates at a UTF-8 boundary and omits the source binding" {
+    let s = selected_notes()
+    let c = notes_catalogue()
+    let text = "sink "
+    for _ in 0..77 { text.push("é") }
+    text.push("éhidden-tail")
+    s.notes[0] = markdown("7:1", "private.md", text)
+    let .Some(r) = begin(mut s, c, "sink", .All, 2) else { assert false; return }
+    let rows = complete(mut s, c, r, rank(r.input))
+    assert rows.ends_with("é…") && !rows.contains("hidden-tail") && !rows.contains("private.md")
+    assert preview_hit(s, c, 1).contains("hidden-tail")
+}
+
+test "cabinet quote cutoff exposes a tied alternative and more respects revocation" {
+    provide { std.sys.MemFs } {
+        let session = Session { catalogue: notes_catalogue() }
+        let s = Search {}
+        std.sys.Fs.make_dir_all("/notes")?
+        std.sys.write_text("/notes/k1.md", "Marlow Joinery cabinet quote, oak fronts, £4,200. Cancelled after the site visit. Do not order.")?
+        std.sys.write_text("/notes/k2.md", "Penn Workshop cabinet quote, birch ply fronts, £3,650. Accepted; deposit paid.")?
+        let _ = picker(mut s, mut session, "collection /notes")
+        let _ = picker(mut s, mut session, "allow 0 k1.md")
+        let _ = picker(mut s, mut session, "allow 1 k2.md")
+        for clear in [false, true] {
+            assert page(mut s, session.catalogue, "Which cabinet quote did we accept?", .All, 1)
+            let first = picker(mut s, mut session, "finish ${s.generation}")
+            assert first.contains("Equal lexical score beyond cutoff") && first.contains("Cancelled") && !first.contains("Accepted")
+            if clear { revoke(mut s) }
+            let expanded = picker(mut s, mut session, "more")
+            if clear { assert expanded == "no more matches" }
+            else {
+                assert expanded.contains("Shared highest") && !expanded.contains("Cancelled") && expanded.contains("Accepted")
+                assert picker(mut s, mut session, "show 1").contains("Cancelled")
+                assert picker(mut s, mut session, "show 2").contains("Accepted")
+            }
+        }
+    }
+}
+
+// Avidity 71e9a10 Q46. Retain the seven tied passages in their original
+// ID order so Hound's request-local p1..p7 preserve the same tie break.
+test "Q46 lockers are discoverable beyond five and unanswered helmet matches are evidence only" {
+    provide { std.sys.MemFs } {
+        let session = Session { catalogue: notes_catalogue() }
+        let s = Search {}
+        std.sys.Fs.make_dir_all("/notes")?
+        let lines: Vec<str> = [
+            "Tents may be pitched in Bracken Meadow from noon on Thursday, but the dune strip to the west is closed to campers to protect nesting terns.",
+            "Power for both main stages comes from a solar array on the boathouse roof, backed by two generators burning recycled cooking oil.",
+            "Lost belongings are logged at the post office counter during the festival and afterwards sent to the Caddow library, where they are held for six weeks.",
+            "Rubbish is sorted into three colours of sack and shipped off the island every Monday on the returning supply barge.",
+            "Mobile reception is patchy, so staff coordinate on handheld radios, with channel 4 reserved for emergencies.",
+            "Lockers with phone charging sockets are rented by the day from the lifeboat shed for four pounds.",
+            "Passes can be transferred to another person through the ticket portal until ten days before opening, after which the name on the booking is fixed."
+        ]
+        std.sys.write_text("/notes/festival.md", std.text.join(lines, "\n\n"))?
+        let _ = picker(mut s, mut session, "collection /notes")
+        let _ = picker(mut s, mut session, "allow 0 festival.md")
+        assert page(mut s, session.catalogue, "What is the daily charge for secure storage?", .All, 5)
+        let first = picker(mut s, mut session, "finish ${s.generation}")
+        assert first.contains("Equal lexical score beyond cutoff") && !first.contains("Lockers")
+        let all = picker(mut s, mut session, "more")
+        assert all.contains("Passages 7") && all.contains("Passage 6 · lexical 2 · Lockers")
+        std.sys.write_text("/notes/museum.md", "The brass diving helmet in the Harbor Room belonged to Ottilie Brannock, who used it to recover lost anchors from Wrenmouth Bay.")?
+        let _ = picker(mut s, mut session, "allow 1 museum.md")
+        let result = picker(mut s, mut session, "search home How much did the museum pay for the brass diving helmet?")
+        assert result.contains("Lexical matches only · check the source")
+        assert result.contains("Ottilie") && !result.contains("four pounds")
+    }
+}
+
+test "expansion rejects drift in earlier scores and the unseen next hit" {
+    provide { std.sys.MemFs } {
+        let session = Session { catalogue: notes_catalogue() }
+        let s = Search {}
+        allow_two(mut s, mut session)?
+        for change in ["score", "next", "revision"] {
+            assert page(mut s, session.catalogue, "sink", .All, 1)
+            let _ = picker(mut s, mut session, "finish ${s.generation}")
+            let .Some(next) = std.mem.take(mut s.more) else { assert false; return }
+            if change == "next" { next.next.id = "wrong" }
+            s.more = .Some(move next)
+            if change == "score" { s.previews[0].score += 1 }
+            if change == "revision" { let _ = command(mut session.catalogue, "rename 4 home house") }
+            let result = picker(mut s, mut session, "more")
+            assert result.ends_with("search again") && s.previews.is_empty() && s.more.is_none()
+        }
+    }
+}
+
+test "revoking one grant retires pending evidence and keeps the other grant usable" {
+    provide { std.sys.MemFs } {
+        let s = Search {}
+        let session = Session { catalogue: notes_catalogue() }
+        allow_two(mut s, mut session)?
+        let before = session.catalogue.clone()
+        let _ = picker(mut s, mut session, "start-all sink")
+        let g = s.generation
+        assert picker(mut s, mut session, "revoke 8") == "unknown object"
+        assert s.generation == g && s.notes.len() == 2
+        assert picker(mut s, mut session, "revoke 0") == "revoked #0"
+        assert s.pending.is_none() && s.previews.is_empty()
+        assert picker(mut s, mut session, "revoke 0") == "not granted"
+        let found = picker(mut s, mut session, "search-all sink")
+        assert found.contains("sink inside") && !found.contains("outside")
+        assert picker(mut s, mut session, "revoke 1") == "revoked #1"
+        assert picker(mut s, mut session, "show 1") == "preview unavailable"
+        assert s.root == "/notes" && session.catalogue == before
+    }
+}
+
+test "Weftbook refused collection switch cannot search the previous root" {
+    provide { std.sys.MemFs } {
+        let s = Search {}
+        let session = Session { catalogue: notes_catalogue() }
+        let before = session.catalogue.clone()
+        allow_two(mut s, mut session)?
+        for line in ["collection /missing", "collection relative", "collection", "collection\t/notes",
+            "collection/notes", "collection /notes\u{0}bad", "collection /notes/first.md", "collection /notes/.."] {
+            assert picker(mut s, mut session, "search-all sink").contains("sink outside")
+            assert picker(mut s, mut session, line) == "collection revoked · expected absolute directory without links"
+            assert picker(mut s, mut session, "show 1") == "preview unavailable"
+            assert picker(mut s, mut session, "search-all sink").ends_with("no grants")
+            assert picker(mut s, mut session, "allow 0 first.md") == "select a collection first"
+            let _ = picker(mut s, mut session, "collection /notes")
+            assert picker(mut s, mut session, "search-all sink").ends_with("no grants")
+            assert picker(mut s, mut session, "allow 0 first.md") == "allowed #0 · Current"
+        }
+        assert session.catalogue == before
+        assert std.sys.Fs.read("/notes/first.md")? == std.bytes.of_str("sink outside")
+    }
+}
+
+test "Weftbook undecodable collection command retires the old scope" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/notes")?
+        std.sys.write_text("/notes/one.md", "invented sink")?
+        std.sys.Stdio.Capture.feed_text("create 0 file local - one\ncollection /notes\nallow 0 one.md\nsearch-all sink\ncollection /")
+        std.sys.Stdio.Capture.feed([255])
+        std.sys.Stdio.Capture.feed_text("\nshow 1\nmore\nsearch-all sink\nallow 0 one.md\ncollection /notes\nsearch-all sink\nallow 0 one.md\nsearch-all sink\nquit\n")
+        assert run_cli()? == 5
+        let parts = std.sys.Stdio.Capture.stdout_text()?.split("error: invalid UTF-8 · collection revoked")
+        assert parts.len() == 2 && parts[0].contains("allowed #0 · Current") && parts[0].contains("invented sink")
+        let after = parts[1].split("collection selected; allow each note separately")
+        assert after.len() == 2 && !after[0].contains("invented sink")
+        assert after[0].contains("preview unavailable") && after[0].contains("no more matches")
+        assert after[0].contains("no grants") && after[0].contains("select a collection first")
+        let granted = after[1].split("allowed #0 · Current")
+        assert granted.len() == 2 && granted[0].contains("no grants") && !granted[0].contains("invented sink")
+        assert granted[1].contains("invented sink")
+    }
+}
+
+test "Weftbook collection in any other case revokes while unrelated typos keep scope" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/old")?
+        std.sys.Fs.make_dir_all("/new")?
+        std.sys.write_text("/old/plan.md", "sink old")?
+        std.sys.write_text("/new/plan.md", "sink new")?
+        for line in ["Collection /new", "COLLECTION /new", "collectioN /new", "Collection", "Collection\t/new"] {
+            let s = Search {}
+            let session = Session { catalogue: notes_catalogue() }
+            assert picker(mut s, mut session, "collection /old").starts_with("collection selected")
+            assert picker(mut s, mut session, "allow 0 plan.md").starts_with("allowed")
+            assert picker(mut s, mut session, "preview create-tag 4 0 kept").starts_with("pending")
+            for typo in ["colection /new", "collect /new", "Search-all sink", "Revoke"] {
+                assert picker(mut s, mut session, "search-all sink").contains("sink old")
+                assert picker(mut s, mut session, typo).starts_with("error: ")
+                assert picker(mut s, mut session, "show 1").contains("sink old")
+            }
+            assert picker(mut s, mut session, "start-all sink").starts_with("pending search")
+            let generation = s.generation
+            assert picker(mut s, mut session, line) == "collection revoked · type collection in lowercase"
+            assert picker(mut s, mut session, "finish $generation") == "discarded"
+            assert picker(mut s, mut session, "show 1") == "preview unavailable"
+            assert picker(mut s, mut session, "allow 1 plan.md") == "select a collection first"
+            assert picker(mut s, mut session, "search-all sink").ends_with("no grants")
+            assert picker(mut s, mut session, "confirm") == "ok"
+            assert picker(mut s, mut session, "find kept") == "#0 file [kept]"
+            assert picker(mut s, mut session, "collection /new").starts_with("collection selected")
+            assert picker(mut s, mut session, "search-all sink").ends_with("no grants")
+            assert picker(mut s, mut session, "allow 1 plan.md").starts_with("allowed")
+            let found = picker(mut s, mut session, "search-all sink")
+            assert found.contains("sink new") && !found.contains("sink old")
+        }
+    }
+}

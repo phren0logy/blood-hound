@@ -1,0 +1,151 @@
+namespace tags_workflow
+
+// Checks a new picker before it replaces an installed one.
+
+// The build sandbox mounts its library here. A picker that starts only because
+// of that cannot start once installed.
+priv const SUPPLIED: str = "/usr/local/lib/libwgpu_native.so"
+
+// Blood UI builds without this protocol when its headers are missing, and says
+// nothing. Such a picker cannot take text composed with an input method.
+priv fn composes(picker: [u8]) -> bool { std.bytes.rfind(picker, std.bytes.of_str("zwp_text_input_manager_v3")).is_some() }
+
+// Builds a disposable copy of the target's folder. The picker looks for its library
+// relative to itself, in `lib` beside it or beside its folder.
+priv fn stage(root: str, candidate: str, target: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bin = std.path.join(root, "bin")
+    std.sys.Fs.make_dir_all(bin)?
+    let folder = std.path.parent(target) ?? "/"
+    for (from, to) in [(std.path.join(folder, "lib"), std.path.join(bin, "lib")),
+        (std.path.join((std.path.parent(folder) ?? "/"), "lib"), std.path.join(root, "lib"))] {
+        if std.sys.Fs.exists(from)? { std.sys.Fs.symlink(from, to)? }
+    }
+    let staged = std.path.join(bin, "tags-picker")
+    let _ = std.sys.Fs.copy_file(candidate, staged)?
+    staged
+}
+
+// Without arguments the picker prints its usage and exits 2. The loader runs
+// first, so a missing library ends it with another code and message.
+priv fn starts(cmd: std.sys.Command) -> bool needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let probe = cmd.clone()
+    probe.stdout = .Capture
+    probe.stderr = .Capture
+    let result = std.sys.Process.run(probe) catch { std.sys.Nonzero { output } => output, _ => ? }
+    if result.status == .Code(2) && result.stdout.is_empty() && result.stderr.starts_with("usage: tags-picker ") { return true }
+    std.sys.Stdio.eprintln("the picker did not start: ${result.stderr.trim()}")
+    false
+}
+
+// On a Mac, programs that open Terminal or an app use the real home folder whatever
+// HOME says. Deny both to the command and to everything it starts.
+priv fn contained(cmd: std.sys.Command, home: str) -> std.sys.Command {
+    let rules = "(version 1)(allow default)(deny lsopen)(deny appleevent-send)(deny process-exec (literal \"/usr/bin/open\") (literal \"/usr/bin/osascript\") (subpath \"$home\"))(deny file-read* file-write* (subpath \"$home\"))"
+    let args: Vec<str> = ["-p", move rules, cmd.program.clone()]
+    for a in cmd.args { args.push(a.clone()) }
+    let wrapped = cmd.clone()
+    wrapped.program = "/usr/bin/sandbox-exec"
+    wrapped.args = move args
+    wrapped
+}
+
+// Shows that the denials work before anything relies on them. A sandbox that
+// cannot start at all fails the first step.
+priv fn containment_holds(dir: str, home: str) -> bool needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let ends: Vec<std.sys.Exit> = []
+    for (program, arg) in [("/usr/bin/true", ""), ("/usr/bin/open", ""), ("/bin/ls", home.clone())] {
+        let args: Vec<str> = if arg.is_empty() { [] } else { [arg.clone()] }
+        let cmd = contained(isolated(program, dir, "", move args), home)
+        cmd.stderr = .Capture
+        let result = std.sys.Process.run(cmd) catch { std.sys.Nonzero { output } => output, _ => ? }
+        ends.push(result.status)
+    }
+    // 71 means the sandbox refused to run the program.
+    if ends == [.Code(0), .Code(71), .Code(1)] { return true }
+    std.sys.Stdio.eprintln("the sandbox did not deny Terminal and the home folder; nothing was run")
+    false
+}
+
+// Runs one program on a Mac with a disposable home, for checking launchers.
+priv fn run_contained(dir: str, program: str, move args: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let home = std.sys.home_dir() ?? ""
+    if !std.os.macos() || home.len() < 2 || !dir.starts_with("/") || !program.starts_with("/") ||
+        !std.sys.Fs.exists(dir)? || !std.sys.Fs.exists(program)? ||
+        "${std.sys.Fs.resolve(dir)?}/".starts_with("$home/") || std.sys.Fs.resolve(program)?.starts_with("$home/") {
+        std.sys.Stdio.eprintln("contained runs on a Mac and needs a folder and a program outside the home folder")
+        return 2
+    }
+    if !containment_holds(dir, home)? { return 1 }
+    let cmd = contained(isolated(program, dir, "", move args), home)
+    // Launchers read their commands from standard input. Process.run would drop it.
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Inherit
+    options.stdout = .Inherit
+    options.stderr = .Inherit
+    let result = std.sys.IoChild.close(std.sys.spawn_io(cmd, options)?)?
+    if result.status is .Code(code) { code } else { 1 }
+}
+
+priv fn install_check(candidate: str, target: str) -> bool
+    needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.sys.Nonzero, std.Malformed } {
+    if !candidate.starts_with("/") || !target.starts_with("/") || !std.sys.Fs.exists(candidate)? {
+        std.sys.Stdio.eprintln("give absolute paths for the new picker and the one it replaces")
+        return false
+    }
+    if std.sys.Fs.exists(SUPPLIED)? {
+        std.sys.Stdio.eprintln("$SUPPLIED would hide a missing library. Run this outside the build sandbox.")
+        return false
+    }
+    if !std.os.macos() && !composes(std.sys.Fs.read(candidate)?) {
+        std.sys.Stdio.eprintln("the picker was built without text-input-v3 and cannot compose text. See docs/picker.md.")
+        return false
+    }
+    let temp = std.r#test.TempDir.with_prefix("fibril-stage")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let staged = stage(temp.path(), candidate, target)?
+    let cmd = isolated(staged, temp.path(), "", [])
+    if std.os.macos() {
+        let home = std.sys.home_dir() ?? { return false }
+        if !containment_holds(temp.path(), home)? { return false }
+        cmd = contained(cmd, home)
+    }
+    if !starts(cmd)? { return false }
+    std.sys.Stdio.eprintln("ok: the staged picker starts with the target's own libraries")
+    if std.os.macos() { std.sys.Stdio.eprintln("not checked: whether it can open a window"); return true }
+    desktop_trial(staged, .Existing)?
+}
+
+test "a staged picker needs the target's own library and its usage text" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Capture } {
+        let temp = std.r#test.TempDir.with_prefix("fibril-stage-test")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let candidate = temp.join("new")?
+        // Stands in for a picker that loads its library from lib beside its folder.
+        // It is started in its own folder.
+        std.sys.write_text(candidate, "#!/bin/sh\ntest -e ../lib/needed || exit 127\necho 'usage: tags-picker DIR' >&2\nexit 2\n")?
+        let _ = std.sys.Process.run(isolated("/bin/chmod", temp.path(), "", ["700", candidate.clone()]))?
+        let whole = temp.join("whole")?
+        let bare = temp.join("bare")?
+        std.sys.Fs.make_dir_all("$whole/lib")?
+        std.sys.Fs.make_dir_all("$whole/bin")?
+        std.sys.Fs.make_dir_all("$bare/bin")?
+        std.sys.write_text("$whole/lib/needed", "")?
+        std.sys.write_text("$whole/bin/tags-picker", "old")?
+        let good = stage(temp.join("a")?, candidate, "$whole/bin/tags-picker")?
+        let bad = stage(temp.join("b")?, candidate, "$bare/bin/tags-picker")?
+        assert starts(isolated(good, (std.path.parent(good) ?? "/"), "", []))?
+        assert !starts(isolated(bad, (std.path.parent(bad) ?? "/"), "", []))?
+        // Staging never touches the installed file.
+        assert std.sys.Fs.read_text("$whole/bin/tags-picker")? == "old"
+        // Exiting 2 for any other reason is not a start.
+        std.sys.write_text(candidate, "#!/bin/sh\nexit 2\n")?
+        assert !starts(isolated(candidate, temp.path(), "", []))?
+    }
+}
+
+test "a picker built without the input method protocol is refused" {
+    assert composes(std.bytes.of_str("..zwp_text_input_manager_v3.."))
+    assert !composes(std.bytes.of_str("..zwp_text_input_manager_v2..")) && !composes([])
+}

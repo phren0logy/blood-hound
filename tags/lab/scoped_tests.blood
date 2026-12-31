@@ -1,0 +1,140 @@
+namespace tags
+
+// Copy only into a disposable Hound checkout with test-only Process.
+@timeout(ms: 180000)
+test "optional CPU scope permits lexical progress and rejects revoked and superseded work" {
+    provide { std.sys.Host } {
+        let worker = std.sys.Env.var("FIBRIL_CPU") ?? ""
+        assert worker.starts_with("/")
+        let cmd = std.sys.command(worker)
+        cmd.args = ["fixture"]
+        let fixture = std.sys.Process.run(cmd)?.stdout
+        let lines = fixture.trim().split("\n")
+        assert lines.len() == 13
+        let dir = std.r#test.TempDir.with_prefix("fibril-cpu")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let s = Search {}
+        let session = Session { catalogue: offline(31) }
+        let _ = picker(mut s, mut session, "collection ${dir.path()}")
+        for i in 0..12 {
+            std.sys.write_text(dir.join("$i.md")?, lines[i+1])?
+            assert picker(mut s, mut session, "create $i file local - item-$i") == "created #$i"
+            if i != 11 { assert picker(mut s, mut session, "allow $i $i.md").ends_with("Current") }
+        }
+        for line in ["create-tag 12 2 travel", "assign 14 3 travel", "assign 15 11 travel"] {
+            assert picker(mut s, mut session, line) == "ok"
+        }
+        let c = session.catalogue.clone()
+        let .Some(r) = begin(mut s, c, lines[0], .Tagged("travel"), 2) else { assert false; return }
+        assert rank(r.input) == .Some([])
+        assert r.input.passages.len() == 2
+        let payload = "${lines[0]}\n"
+        for p in r.input.passages { payload.push("${p.id} ${p.text}\n") }
+        assert payload == "Where can I leave bags?\np3 Store luggage downstairs.\np4 Store hours vary.\n"
+        cmd.args = []
+        cmd.timeout_ns = 150000000000
+        for cancel in [true, false] {
+            let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+            defer std.sys.IoChild.abort(move child)
+            child.write_all(std.bytes.of_str(payload))?
+            child.close_stdin()
+            let ack = std.bytes.Bytes.new()
+            while ack.len() < 9 { assert child.read_stdout_within(mut ack, 60000000000)? > 0 }
+            assert ack.to_str()? == "encoding\n"
+            let revoked = s.clone()
+            revoke(mut revoked)
+            let newer = s.clone()
+            let result = picker(mut newer, mut session, "search travel luggage")
+            assert result.contains("Store luggage downstairs.") && !result.contains("Showers")
+            assert child.try_wait()?.is_none()
+            if cancel { continue }
+            let hits = cpu_hits(mut child)?
+            let .Some(pool) = validated_pool(r, [0, 1], move hits) else { assert false; return }
+            assert signed_page(mut revoked, c, mut pool, 1) == "discarded"
+            assert signed_page(mut newer, c, mut pool, 1) == "discarded"
+            assert preview_hit(newer, c, 1).contains("Store luggage downstairs.")
+            assert pool.cursor == 0
+            assert signed_page(mut s, c, mut pool, 1).ends_with("Store luggage downstairs.")
+        }
+    }
+}
+
+priv fn cpu_hits(mut child: std.sys.IoChild) -> Vec<ranking.MaxSimHit>
+    fails { std.sys.IoError, std.Malformed } {
+    let output = std.bytes.Bytes.new()
+    while child.read_stdout_within(mut output, 90000000000)? > 0 {}
+    assert child.wait_within(5000000000)? == .Some(.Code(0))
+    let hits: Vec<ranking.MaxSimHit> = []
+    for line in output.to_str()?.trim().split("\n") {
+        let pair = line.split(" ")
+        assert pair.len() == 2
+        hits.push(ranking.MaxSimHit { id: pair[0].clone(), score: std.num.parse_f64(pair[1])? })
+    }
+    hits
+}
+
+@timeout(ms: 180000)
+test "delivered pond needs explicit local approval and a live grant at display" {
+    provide { std.sys.Host } {
+        let path = std.sys.Env.var("FIBRIL_DELIVERY") ?? ""
+        assert path.starts_with("/")
+        let raw = std.sys.Fs.read_regular_bounded_nofollow(path, 145)?.to_str()?
+        assert raw == r#"{"destination":"lab-peer","account":"00000000000000000000000000000001","id":1,"revision":0,"note":{"text":"pond","tags":["lake"],"flagged":true}}"#
+        let body = std.json.Cursor.new(raw).field("note")?.field("text")?.as_str()?
+        let dir = std.r#test.TempDir.with_prefix("fibril-pond")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let s = Search {}
+        let session = Session { catalogue: offline(32) }
+        let _ = picker(mut s, mut session, "collection ${dir.path()}")
+        let sources = ["garage", body, "orchard", "withheld-marker"]
+        for i in 0..sources.len() {
+            std.sys.write_text(dir.join("$i.md")?, sources[i])?
+            assert picker(mut s, mut session, "create $i file local - item-$i") == "created #$i"
+        }
+        for line in ["create-tag 4 0 places", "assign 6 1 places", "assign 7 2 places", "assign 8 3 places"] {
+            assert picker(mut s, mut session, line) == "ok"
+        }
+        let c = session.catalogue.clone()
+        let question = "Where do the ducks swim?"
+        let .Some(denied) = begin(mut s, c, question, .Tagged("places"), 3) else { assert false; return }
+        assert denied.input.passages.is_empty()
+        assert std.sys.Env.var("FIBRIL_APPROVE") == .Some("garage,pond,orchard")
+        for i in 0..3 {
+            assert picker(mut s, mut session, "allow $i $i.md") == "allowed #$i · Current"
+        }
+        let .Some(r) = begin(mut s, c, question, .Tagged("places"), 3) else { assert false; return }
+        assert rank(r.input) == .Some([])
+        let payload = "$question\n"
+        for p in r.input.passages { payload.push("${p.id} ${p.text}\n") }
+        assert payload == "Where do the ducks swim?\np1 garage\np2 pond\np3 orchard\n"
+        let worker = std.sys.Env.var("FIBRIL_CPU") ?? ""
+        assert worker.starts_with("/")
+        let cmd = std.sys.command(worker)
+        let home = std.sys.Env.var("HOME") ?? ""
+        cmd.env = .Some(["HOME=$home"])
+        cmd.cwd = dir.path().clone()
+        cmd.timeout_ns = 150000000000
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        defer std.sys.IoChild.abort(move child)
+        child.write_all(std.bytes.of_str(payload))?
+        child.close_stdin()
+        let ack = std.bytes.Bytes.new()
+        while ack.len() < 9 { assert child.read_stdout_within(mut ack, 60000000000)? > 0 }
+        assert ack.to_str()? == "encoding\n"
+        let revoked = s.clone()
+        revoke(mut revoked)
+        assert child.try_wait()?.is_none()
+        let hits = cpu_hits(mut child)?
+        for hit in hits { std.sys.Stdio.eprintln("raw ${hit.id} ${hit.score}") }
+        let .Some(pool) = validated_pool(r, [0, 1, 2], move hits) else { assert false; return }
+        assert signed_page(mut revoked, c, mut pool, 3) == "discarded"
+        assert pool.cursor == 0 && revoked.notes.is_empty()
+        let page = signed_page(mut s, c, mut pool, 3)
+        std.sys.Stdio.eprintln("revision ${c.revision} · revoked discarded · authorized\n$page")
+        assert pool.cursor == 3 && !page.contains("withheld-marker")
+        for i in 0..3 {
+            assert page.split("\n")[i+1].starts_with("${i+1} · ${pool.hits[i].id} · ")
+        }
+        assert pool.hits[0].id == "p2" && page.split("\n")[1].ends_with(" · pond")
+    }
+}

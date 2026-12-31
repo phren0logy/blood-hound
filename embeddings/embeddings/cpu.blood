@@ -1,0 +1,59 @@
+namespace embeddings
+
+// 4096 × 6144 F32 outputs plus four F64 lanes for 1024 inputs and 6144 sums.
+priv const ENCODE_BYTES: u64 = 100892672
+
+/// Explicit local Late 0.6B model. Reuse one instance across both roles.
+pub struct LateCpu {
+    priv stack: Stack
+    priv tokenizer: Late
+}
+
+@derive(Copy)
+pub enum AssetError { WrongBase, WrongDense, WrongTokenizer }
+
+priv fn matches_asset(data: [u8], length: u64, digest: str) -> bool {
+    data.len() == length && std.text.to_hex(std.crypto.sha256(data).to_vec()) == digest
+}
+
+/// Verify the pinned files before parsing. The caller owns all file access.
+pub fn LateCpu.load(move base: Vec<u8>, move dense: Vec<u8>, tokenizer: [u8]) -> LateCpu fails { AssetError, TensorError, TokenError, MatrixError } {
+    if !matches_asset(dense,524376,"ea18dae8901decaf9533aaeda9123a52770c8b65680f17e37d15ff6fce085172") { fail .WrongDense }
+    if !matches_asset(tokenizer,19989705,"a171436d73b1d30b9ba99ff6b7f15efcf45cf428b6ff908842286a8057030b1c") { fail .WrongTokenizer }
+    if !matches_asset(base,2377321184,"107eaae48d026ea20458b30dd755a0f1475b34fcf5a1895123ad67a2385b9d6b") { fail .WrongBase }
+    LateCpu { stack: pinned_stack(move base,move dense)?, tokenizer: Late.load(tokenizer)? }
+}
+
+/// Complete input from the pinned tokenizer, including its role and retained positions.
+pub struct CompleteInput {
+    priv role: Role
+    priv tokens: TokenSequence
+}
+
+/// Prepare all inputs before inference when any truncation invalidates the request.
+/// None means the role's token limit was exceeded. Invalid text still fails.
+pub fn LateCpu.prepare_complete(model: LateCpu, role: Role, text: str) -> Option<CompleteInput> fails { TokenError } {
+    let tokens = model.tokenizer.encode(role,text)?
+    if tokens.truncated { return .None }
+    .Some(CompleteInput { role, tokens: move tokens })
+}
+
+/// Consume the complete input without tokenizing again.
+pub fn LateCpu.encode_prepared(model: LateCpu, move input: CompleteInput) -> Embedding needs { std.tasks.Tasks } fails { TensorError, MatrixError, GateError, EmbeddingError, ProjectionError } {
+    encode_tokens(model.stack,input.role,move input.tokens)?
+}
+
+/// Encode raw Unicode text. Preserve token positions before document punctuation filtering.
+pub fn LateCpu.encode(model: LateCpu, role: Role, text: str) -> Embedding needs { std.tasks.Tasks } fails { TokenError, TensorError, MatrixError, GateError, EmbeddingError, ProjectionError } {
+    let tokens = model.tokenizer.encode(role,text)?
+    encode_tokens(model.stack,role,move tokens)?
+}
+
+priv fn encode_tokens(stack: Stack, role: Role, move tokens: TokenSequence) -> Embedding needs { std.tasks.Tasks } fails { TensorError, MatrixError, GateError, EmbeddingError, ProjectionError } {
+    let info = Metadata {
+        role, positions: move tokens.positions, truncated: tokens.truncated,
+        model_revision: "7bba8e7cf2075dec747fa8557f41eb90e70361ed",
+        space_id: "pplx-embed-v2-late-0.6b:7bba8e7cf2075dec747fa8557f41eb90e70361ed:affinity-bidir-nfc9-v2"
+    }
+    run_stack(stack,tokens.ids,move info,ENCODE_BYTES)?
+}

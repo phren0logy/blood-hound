@@ -1,0 +1,25 @@
+namespace encode_demo
+
+priv fn show(name: str, e: embeddings.Embedding) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$name ${e.matrix().rows()} rows of ${e.matrix().width()}, truncated ${e.metadata().truncated}\n")?
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, embeddings.AssetError, embeddings.TensorError, embeddings.TokenError,
+            embeddings.MatrixError, embeddings.GateError, embeddings.EmbeddingError, embeddings.ProjectionError } {
+    let args = std.os.args()
+    if args.len() != 1 {
+        std.sys.Stdio.eprintln("usage: encode-demo MODEL_FOLDER")
+        return 2
+    }
+    let dir = args[0]
+    let tokenizer = std.sys.Fs.read("$dir/tokenizer.json")?
+    let dense = std.sys.Fs.read("$dir/1_Dense/model.safetensors")?
+    let base = std.sys.Fs.read("$dir/model.safetensors")?
+    let model = embeddings.LateCpu.load(move base, move dense, tokenizer)?
+    provide { std.tasks.PoolTasks } {
+        show("query", model.encode(.Query, "café")?)?
+        show("passage", model.encode(.Document, "A café nearby.")?)?
+    }
+    0
+}

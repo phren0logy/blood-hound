@@ -1,0 +1,9 @@
+namespace embeddings
+
+test "MiniLM checks the vocabulary before parsing weights" {
+    assert try { let _ = MiniLm.load([],[])?; false } catch { WordError.InvalidVocabulary => true, _ => ? }
+    let specs = mini_specs()
+    assert specs.len() == 106
+    let names: Set<str> = Set.new()
+    for spec in specs { assert names.insert(spec.name.clone()) }
+}

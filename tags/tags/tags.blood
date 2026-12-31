@@ -1,0 +1,40 @@
+namespace tags
+
+// Shared by local edits and deterministic replay. A concurrent spelling
+// collision leaves the winner intact. Only an explicit merge combines IDs.
+priv fn spell(mut c: Catalogue, slot: u64, name: str, rename: bool) {
+    if resolve(c, name) is .Some(other) {
+        if slot != other || !rename || c.tags[slot].name == name { return }
+    }
+    if !rename {
+        c.tags[slot].aliases.push(name.clone())
+        return
+    }
+    let aliases: Vec<str> = []
+    for old in c.tags[slot].aliases {
+        if old != name { aliases.push(old.clone()) }
+    }
+    aliases.push(c.tags[slot].name.clone())
+    c.tags[slot].name = name.clone()
+    c.tags[slot].aliases = move aliases
+}
+
+// Each effective merge eliminates one live slot. Retired IDs belong directly
+// to their final survivor, so even opposing merges cannot build a cycle.
+priv fn merge_tags(mut c: Catalogue, source: u64, target: u64) {
+    let old = c.tags[source].clone()
+    for id in old.ids { c.tags[target].retired.push(id.clone()) }
+    for id in old.retired { c.tags[target].retired.push(id.clone()) }
+    c.tags[target].aliases.push(old.name.clone())
+    for name in old.aliases { c.tags[target].aliases.push(name.clone()) }
+    let _ = c.tags.try_remove(source)
+    for obj in mut c.objects {
+        let slots: Vec<u64> = []
+        for t in obj.tags {
+            let survivor = if t == source { target } else { t }
+            let slot = if survivor > source { survivor - 1 } else { survivor }
+            if !slots.contains(slot) { slots.push(slot) }
+        }
+        obj.tags = move slots
+    }
+}

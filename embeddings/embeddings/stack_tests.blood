@@ -1,0 +1,222 @@
+namespace embeddings
+
+priv struct ToyFile {
+    priv specs: Vec<TensorSpec>
+    priv payload: std.bytes.Bytes
+}
+
+priv fn ToyFile.add_weight(mut file: ToyFile, move name: str, move shape: Vec<u64>, values: Vec<f32>) {
+    file.specs.push(tensor(move name, move shape))
+    for value in values { file.payload.push_u32_le(value.to_bits()) }
+}
+
+priv fn open_toy(move file: ToyFile) -> Tensors fails { TensorError } {
+    let fields: Vec<str> = []
+    let at: u64 = 0
+    for spec in file.specs {
+        let size: u64 = 4
+        for dim in spec.shape { size *= dim }
+        let end = at + size
+        fields.push("\"${spec.name}\":{\"dtype\":\"F32\",\"shape\":${std.json.encode(spec.shape)},\"data_offsets\":[$at,$end]}")
+        at = end
+    }
+    let header = "{${std.text.join(fields, ",")}}"
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u64_le(header.len())
+    bytes.push_str(header)
+    bytes.push_bytes(file.payload.view_of())
+    Tensors.open(bytes.into_vec(), file.specs, 32768)?
+}
+
+priv fn toy_source(pairs: u64, qk: f32, value: f32) -> Source fails { TensorError } {
+    let base = ToyFile { specs: [], payload: std.bytes.Bytes.new() }
+    base.add_weight("language_model.embed_tokens.weight",[3,2],[1.0,1.0,1.0,-1.0,2.0,1.0])
+    base.add_weight("language_model.norm.weight",[2],[1.0,0.0])
+    for i in 0..(2 * pairs) {
+        let p = "language_model.layers.$i"
+        base.add_weight("$p.input_layernorm.weight",[2],[0.0,0.0])
+        base.add_weight("$p.post_attention_layernorm.weight",[2],[0.0,0.0])
+        base.add_weight("$p.mlp.gate_proj.weight",[1,2],[0.0,0.0])
+        base.add_weight("$p.mlp.up_proj.weight",[1,2],[1.0,0.0])
+        base.add_weight("$p.mlp.down_proj.weight",[2,1],[1.0,0.0])
+    }
+    for pair in 0..pairs {
+        let a = "language_model.layers.${pair * 2}.linear_attn"
+        base.add_weight("$a.in_proj_qkv.weight",[3,2],[qk,0.0,qk,0.0,value,0.0])
+        base.add_weight("$a.conv1d.weight",[3,1,1],[1.0,1.0,1.0])
+        base.add_weight("$a.in_proj_a.weight",[1,2],[0.0,0.0])
+        base.add_weight("$a.in_proj_b.weight",[1,2],[0.0,0.0])
+        base.add_weight("$a.A_log",[1],[0.0])
+        base.add_weight("$a.dt_bias",[1],[0.0])
+        base.add_weight("$a.in_proj_z.weight",[1,2],[1.0,0.0])
+        base.add_weight("$a.norm.weight",[1],[1.0])
+        base.add_weight("$a.out_proj.weight",[2,1],[1.0,0.0])
+        let b = "language_model.layers.${pair * 2 + 1}.self_attn"
+        base.add_weight("$b.q_proj.weight",[4,2],Vec.filled(8,0.0))
+        base.add_weight("$b.k_proj.weight",[2,2],Vec.filled(4,0.0))
+        base.add_weight("$b.v_proj.weight",[2,2],[1.0,0.0,0.0,1.0])
+        base.add_weight("$b.q_norm.weight",[2],[0.0,0.0])
+        base.add_weight("$b.k_norm.weight",[2],[0.0,0.0])
+        base.add_weight("$b.o_proj.weight",[2,2],[0.0,1.0,1.0,0.0])
+    }
+    let projection = ToyFile { specs: [], payload: std.bytes.Bytes.new() }
+    projection.add_weight("linear.weight",[2,2],[1.0,0.0,0.0,-1.0])
+    Source { base: open_toy(move base)?, projection: open_toy(move projection)?, layers: 2 * pairs, rotary: 2 }
+}
+
+priv fn toy_stack(pairs: u64, qk: f32, value: f32) -> Stack fails { MatrixError, TensorError } {
+    prepare(toy_source(pairs,qk,value)?,48)?
+}
+
+test "two serialized layers preserve both residuals before the final reflected projection" {
+    provide { std.tasks.PoolTasks } {
+        let stack = toy_stack(1,1000.0,100.0)?
+        let ids: Vec<u64> = [0,0]
+        let result = run_stack(stack, ids, toy(.Document,[0,1]), 32)?
+        // Scalar positive states normalize to one within 1e-9. Both inputs
+        // become (a,1), so uniform attention adds half the swapped RMS row.
+        let a: f64 = 1.731058116
+        let d = ((a*a + 1.0) / 2.0 + 0.000001).sqrt()
+        let x = a + 0.5/d
+        let y = 1.0 + 0.5*a/d
+        let rows = token_rows(stack.base, ids, 32)?
+        let first = run_layer(stack, 0, rows, 32)?
+        let after_delta: Vec<f64> = [a,1.0,a,1.0]
+        assert close_rows(first,after_delta)
+        let after_full: Vec<f64> = [x,y,x,y]
+        assert close_rows(run_layer(stack, 1, first, 32)?,after_full)
+        // The last gain doubles x. The common RMS divisor cancels in L2.
+        let length = (4.0*x*x + y*y).sqrt()
+        let expected: Vec<f64> = [2.0*x/length,-y/length,2.0*x/length,-y/length]
+        assert close_rows(result.matrix(),expected)
+    }
+}
+
+test "stack rejects missing later layers and limits before returning an embedding" {
+    provide { std.tasks.PoolTasks } {
+        let stack = toy_stack(1,1000.0,100.0)?
+        let ids: Vec<u64> = [0,1]
+        assert try { let _ = run_stack(stack,ids,toy(.Query,[0]),23)?; false } catch { MatrixError.OverBudget => true, _ => ? }
+        let missing = toy_source(1,1000.0,100.0)?
+        missing.layers = 3
+        assert try { let _ = prepare(move missing,48)?; false } catch { TensorError.Missing => true, _ => ? }
+        assert run_stack(stack,ids,toy(.Query,[0]),32)?.matrix().rows() == 1
+    }
+}
+
+test "weight decoding rejects a non-depthwise convolution and nonfinite payload" {
+    let file = ToyFile { specs: [], payload: std.bytes.Bytes.new() }
+    file.add_weight("conv",[1,2,1],[1.0,0.0])
+    file.add_weight("nan",[1],[std.f32.NAN])
+    let data = open_toy(move file)?
+    assert try { let _ = weight(data,"conv",3,8)?; false } catch { TensorError.Shape => true, _ => ? }
+    assert try { let _ = weight(data,"nan",1,4)?; false } catch { MatrixError.Nonfinite => true, _ => ? }
+}
+
+test "pinned stack rejects incomplete inventory before trying projection" {
+    let base = fixture("{}",0)
+    assert try { let _ = pinned_stack(move base,[])?; false } catch { TensorError.Missing => true, _ => ? }
+}
+
+test "reject malformed retention before lookup or layer execution" {
+    provide { std.tasks.PoolTasks } {
+        let stack = toy_stack(1,1000.0,100.0)?
+        let ids: Vec<u64> = [0,1]
+        assert try { let _ = run_stack(stack,ids,toy(.Document,[0,2]),0)?; false } catch { MatrixError.RowOutOfBounds => true, _ => ? }
+        assert try { let _ = run_stack(stack,ids,toy(.Query,[1,0]),0)?; false } catch { EmbeddingError.PositionOrder => true, _ => ? }
+        assert try { let _ = run_stack(stack,ids,toy(.Query,[]),0)?; false } catch { MatrixError.InvalidShape => true, _ => ? }
+        assert run_stack(stack,ids,toy(.Query,[1]),32)?.metadata().positions == [1]
+    }
+}
+
+test "preparation requires the twelfth layer before any token selection" {
+    let source = toy_source(6,2.0,1.0)?
+    let _ = source.base.spans.remove("language_model.layers.11.self_attn.o_proj.weight")
+    assert try { let _ = prepare(move source,48)?; false } catch { TensorError.Missing => true, _ => ? }
+}
+
+test "twelve serialized layers agree with independent scalar residuals and retained embeddings" {
+    provide { std.tasks.PoolTasks } {
+        let stack = toy_stack(6,2.0,1.0)?
+        let ids: Vec<u64> = [0,1,2]
+        // Independent f64 recurrence and uniform mixing, computed on Strix.
+        let middle: Vec<f64> = [
+            3.8218855546498576,2.9329484572745375,
+            4.468119261492356,0.9329484572745373,
+            5.418349973190049,2.9329484572745375
+        ]
+        let last: Vec<f64> = [
+            7.244679017260613,4.864766990937595,
+            8.560063620567352,2.8647669909375946,
+            9.143028396951904,4.864766990937595
+        ]
+        let hidden = token_rows(stack.base, ids, 48)?
+        for i in 0..12 {
+            hidden = run_layer(stack, i, hidden, 48)?
+            if i == 5 {
+                for j in 0..6 { assert (hidden.values()[j].to_f64() - middle[j]).abs() < 0.00001 }
+            }
+        }
+        for j in 0..6 { assert (hidden.values()[j].to_f64() - last[j]).abs() < 0.00001 }
+        let expected: Vec<f64> = [
+            0.9479944522456196,-0.3182868494165721,
+            0.9862870998073231,-0.16503865230199785,
+            0.9663862758669263,-0.2570944686609435
+        ]
+        let query = run_stack(stack,ids,toy(.Query,[0,1,2]),48)?
+        assert close_rows(query.matrix(),expected)
+        let doc = run_stack(stack,ids,toy(.Document,[0,2]),48)?
+        assert doc.matrix().row(0)? == query.matrix().row(0)?
+        assert doc.matrix().row(1)? == query.matrix().row(2)?
+    }
+}
+
+test "CPU retry after a late zero projection keeps only the new document rows" {
+    provide { std.tasks.PoolTasks } {
+        // One scalar per token, including the two fixed role IDs. With no
+        // layers and a unit projection, normalization preserves just the sign.
+        let table: Vec<f32> = Vec.filled(248079, 0.0)
+        table[248077] = 1.0
+        table[248078] = -1.0
+        table[64] = 1.0  // a
+        table[65] = -1.0 // b
+        let file = ToyFile { specs: [], payload: std.bytes.Bytes.new() }
+        file.add_weight("language_model.embed_tokens.weight", [248079,1], table)
+        let stack = Stack {
+            base: open_toy(move file)?, layers: [],
+            gain: Matrix.from_vec(1,1,[0.0],4)?,
+            projection: Matrix.from_vec(1,1,[1.0],4)?
+        }
+        let model = LateCpu { stack: move stack, tokenizer: tiny_late()? }
+        let first = model.encode(.Query, "a")?
+        // The marker and a project successfully before c produces zero.
+        assert try { let _ = model.encode(.Document, "ac")?; false }
+            catch { ProjectionError.ZeroProjection => true, _ => ? }
+        let next = model.encode(.Document, "!ba")?
+        // Stored vectors keep their original space across package renames.
+        let revision = "7bba8e7cf2075dec747fa8557f41eb90e70361ed"
+        let space = "pplx-embed-v2-late-0.6b:$revision:affinity-bidir-nfc9-v2"
+        assert first.metadata().model_revision == revision && next.metadata().model_revision == revision
+        assert first.metadata().space_id == space && next.metadata().space_id == space
+        assert next.metadata().role is .Document && next.metadata().positions == [0,2,3]
+        let document: Vec<f32> = [-1.0,-1.0,1.0]
+        let query: Vec<f32> = [1.0,1.0]
+        assert next.matrix().values() == document.view_of()
+        assert first.matrix().values() == query.view_of()
+        let .Some(doc) = model.prepare_complete(.Document,"!ba")? else { assert false; return }
+        let prepared = model.encode_prepared(move doc)?
+        assert prepared.metadata().role is .Document && !prepared.metadata().truncated
+        assert prepared.metadata().positions == next.metadata().positions
+        assert prepared.matrix().values() == document.view_of()
+        let long = ""
+        for _ in 0..1024 { long.push("b") }
+        assert (try model.prepare_complete(.Query,"$long[D] ")) is .Err(.SpecialToken)
+        assert model.prepare_complete(.Query,long)? is .None
+        let prefix = model.encode(.Query,long)?
+        assert prefix.metadata().truncated && prefix.matrix().rows() == 1024
+        let .Some(q) = model.prepare_complete(.Query,long[..1023])? else { assert false; return }
+        let exact = model.encode_prepared(move q)?
+        assert exact.metadata().role is .Query && !exact.metadata().truncated
+        assert exact.matrix().values() == prefix.matrix().values()
+    }
+}

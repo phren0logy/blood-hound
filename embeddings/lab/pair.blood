@@ -1,0 +1,39 @@
+namespace embeddings
+
+// Invented pair-xy-v1. The only input tokens are x and y. The encoder sees
+// [CLS] query [SEP] passage [SEP] together, without padding or a causal mask.
+@derive(Copy)
+priv enum PairError { Empty, QueryTooLong, UnknownToken }
+@derive(Copy)
+priv struct PairScore { score: f64, clipped: bool }
+
+priv fn pair_sign(b: u8) -> f32 fails { PairError } {
+    match b { 120 => 1.0, 121 => -1.0, _ => { fail .UnknownToken } }
+}
+
+priv fn pair_score(query: str, passage: str) -> PairScore needs { std.tasks.Tasks } fails { PairError, MatrixError } {
+    if query.is_empty() || passage.is_empty() { fail .Empty }
+    // Eight rows, including three special tokens and at least one passage row.
+    if query.len() > 4 { fail .QueryTooLong }
+    let keep = std.num.min(5-query.len(),passage.len())
+    let rows = query.len()+keep+3
+    // Three embedding coordinates: query sign, passage sign, passage flag.
+    // All three special tokens have zero embeddings.
+    let values: Vec<f32> = Vec.filled(rows*3,0.0)
+    for i in 0..query.len() { values[(i+1)*3] = pair_sign(query.byte(i))? }
+    for i in 0..passage.len() {
+        let sign = pair_sign(passage.byte(i))?
+        if i >= keep { continue }
+        let at = (query.len()+2+i)*3
+        values[at+1] = sign
+        values[at+2] = 1.0
+    }
+    let input = Matrix.from_vec(rows,3,move values,96)?
+    let q = dense(input,Matrix.from_vec(1,3,[1.0,0.0,0.0],12)?,32)?
+    let k = dense(input,Matrix.from_vec(1,3,[0.0,1.0,0.0],12)?,32)?
+    let v = dense(input,Matrix.from_vec(1,3,[0.0,0.0,1.0],12)?,32)?
+    let hidden = full_attention(q,k,v,1,96)?
+    let sum: f64 = 0.0
+    for i in 1..=query.len() { sum += hidden.values()[i].to_f64() }
+    PairScore { score: 2.0 * sum / query.len().to_f64() - 1.0, clipped: keep < passage.len() }
+}

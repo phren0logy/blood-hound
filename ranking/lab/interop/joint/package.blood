@@ -1,0 +1,10 @@
+Package {
+    name: "joint"
+    version: "0.1.0"
+    entry: "joint.main"
+    caps: [.Fs, .Env, .Stdio, .Clock, .Scheduler]
+    deps: [
+        Dep { name: "ranking", caps: [] }
+        Dep { name: "embeddings", caps: [.Scheduler] }
+    ]
+}

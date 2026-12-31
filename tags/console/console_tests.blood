@@ -1,0 +1,441 @@
+namespace console
+
+priv fn cli(mode: str, input: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.os.Errno, tags.StoreFailure, std.Malformed } {
+    provide { std.sys.Env.Test, std.sys.Random.Fixed, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.push_arg(mode)
+        std.sys.Env.Test.push_arg("/db")
+        std.sys.Stdio.Capture.feed_text(input)
+        assert tags.run_cli()? == 0
+        std.sys.Stdio.Capture.stdout_text()?
+    }
+}
+
+// A catalogue with one registered draft and these tags on another item.
+priv fn drafts(names: [str]) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.os.Errno, tags.StoreFailure, std.Malformed, std.json.Bad } {
+    std.sys.Fs.make_dir_all("/db")?
+    assert cli("--init", "")? == ""
+    let reply = cli("--api", r#"{"version":1,"op":"register","revision":0,"app":"marrow","account":"test","key":"one"}"#)?
+    let lines = "create 1 file local - seed\n"
+    for i in 0..names.len() { lines.push("create-tag ${2 * i + 2} 1 ${names[i]}\n") }
+    assert cli("--store", "${lines}quit\n")?.ends_with("rev ${2 * names.len() + 2}\n")
+    std.json.Cursor.new(reply).field("objects")?.index(0)?.field("id")?.as_str()?.clone()
+}
+
+// Paint a frame, then feed one read of raw terminal bytes, as the real loop does.
+priv fn feed(mut p: picker.State, mut s: Screen, mut app: tui.TestApp<picker.Act>, bytes: str, mut browser: Option<tags.Browser>) needs { std.sys.Fs } {
+    feed_raw(mut p, mut s, mut app, std.bytes.of_str(bytes), 1000000000, mut browser)
+}
+
+// The same for bytes that need not be text, this long after the last read.
+priv fn feed_raw(mut p: picker.State, mut s: Screen, mut app: tui.TestApp<picker.Act>, bytes: [u8], after: u64, mut browser: Option<tags.Browser>) needs { std.sys.Fs } {
+    s.cols = app.rt.cols
+    s.rows = app.rt.rows
+    paint(p, mut s, mut app)
+    picker.painted(mut p, fits(s))
+    app.tick(after)
+    for ev in app.feed_bytes(bytes) {
+        if p.closed { break }
+        handle(mut p, mut s, ev, app.rt.rx.view_of(), app.now_ns, mut browser)
+    }
+    paint(p, mut s, mut app)
+}
+
+priv fn paint(p: picker.State, mut s: Screen, mut app: tui.TestApp<picker.Act>) {
+    app.rt.mark_dirty()
+    let _ = app.rt.render(app.now_ns) { mut v => draw(p, mut s, mut v) }
+}
+
+priv const DOWN: str = "\u{1b}[B"
+priv const ATTACH: str = "\u{13}"
+priv const ATTACH_KITTY: str = "\u{1b}[13;5u"
+priv const LAYOUT: str = "\u{c}"
+
+test "only a selected tag attaches, in every layout and with either key" {
+    for key in [ATTACH, ATTACH_KITTY] {
+        for changes in 0..3 {
+            provide { std.sys.MemFs } {
+                let id = drafts(["alpha", "beta", "betas"])?
+                let store = std.sys.Fs.read("/db/catalogue.fibril")?
+                let browser: Option<tags.Browser> = .None
+                let p = picker.State { active: true, source: tags.selection("/db", id) }
+                picker.filter_rows(mut p)
+                let s = screen(p)
+                let app = tui.TestApp.new<picker.Act>(80, 24)
+                feed(mut p, mut s, mut app, "bet", mut browser)
+                assert app.contains("1 of 2") && app.contains("○")
+                // Neither the action keys nor Enter accept a suggestion.
+                feed(mut p, mut s, mut app, "$ATTACH$ATTACH_KITTY\r\n", mut browser)
+                assert !p.closed && p.chosen.is_none()
+                feed(mut p, mut s, mut app, "$DOWN$DOWN", mut browser)
+                assert app.contains("Ctrl+S  Attach betas")
+                for _ in 0..changes { feed(mut p, mut s, mut app, LAYOUT, mut browser) }
+                assert app.contains("Ctrl+S  Attach betas") && app.contains("●") && p.query == "bet"
+                assert std.sys.Fs.read("/db/catalogue.fibril")? == store
+                feed(mut p, mut s, mut app, key, mut browser)
+                let .Some(i) = p.chosen else { assert false; return }
+                let .Some(source) = p.source else { assert false; return }
+                assert p.closed && source.choices[i].name == "betas" && tags.attach(source, i) == "ok"
+            }
+        }
+    }
+}
+
+test "long names stay distinct and the whole name shows before attaching" {
+    provide { std.sys.MemFs } {
+        let stem = ""
+        for i in 0..90 { stem.push(if i % 10 == 9 { "/" } else { "w" }) }
+        let id = drafts(["${stem}x1", "${stem}x2"])?
+        let browser: Option<tags.Browser> = .None
+        let p = picker.State { active: true, source: tags.selection("/db", id) }
+        picker.filter_rows(mut p)
+        let s = screen(p)
+        let app = tui.TestApp.new<picker.Act>(60, 24)
+        feed(mut p, mut s, mut app, "$DOWN$DOWN", mut browser)
+        let text = app.text()
+        assert text.contains("…") && text.contains("x1") && text.contains("x2")
+        // The status wraps instead of cutting. Join its lines to compare.
+        let whole = text.replace("\n", "").replace(" ", "")
+        assert whole.contains("Attach${stem}x2")
+    }
+}
+
+test "pasted text never triggers an action" {
+    provide { std.sys.MemFs } {
+        let id = drafts(["alpha", "beta"])?
+        let browser: Option<tags.Browser> = .None
+        let p = picker.State { active: true, source: tags.selection("/db", id) }
+        picker.filter_rows(mut p)
+        let s = screen(p)
+        let app = tui.TestApp.new<picker.Act>(80, 24)
+        feed(mut p, mut s, mut app, DOWN, mut browser)
+        assert p.selection == .Selected
+        feed(mut p, mut s, mut app, "\u{1b}[200~alpha\r\n$ATTACH$ATTACH_KITTY\u{1b}[201~", mut browser)
+        assert !p.closed && p.chosen.is_none() && p.selection == .Suggested
+        assert p.query.starts_with("alpha") && s.field.text() == p.query
+    }
+}
+
+test "losing focus asks for the choice again and hides search results" {
+    provide { std.sys.MemFs } {
+        let id = drafts(["alpha", "beta"])?
+        let browser: Option<tags.Browser> = .None
+        let p = picker.State { active: true, source: tags.selection("/db", id) }
+        picker.filter_rows(mut p)
+        let s = screen(p)
+        let app = tui.TestApp.new<picker.Act>(80, 24)
+        feed(mut p, mut s, mut app, "be$DOWN\u{1b}[O\u{1b}[I$ATTACH", mut browser)
+        assert !p.closed && p.query == "be" && p.selection == .Suggested
+        feed(mut p, mut s, mut app, "$DOWN$ATTACH", mut browser)
+        assert p.closed && p.chosen.is_some()
+        let found = tags.browser("/db", [])
+        let q = picker.State { active: true, query: "#beta" }
+        let t = screen(q)
+        feed(mut q, mut t, mut app, "\r", mut found)
+        assert app.contains("file · alpha, beta")
+        feed(mut q, mut t, mut app, "\u{1b}[O", mut found)
+        assert !app.contains("file · alpha, beta") && q.query == "#beta" && q.active
+    }
+}
+
+test "a held or repeated send key sends once, and only after a frame names the host" {
+    provide { std.sys.MemFs } {
+        let _ = drafts(["alpha"])?
+        let browser: Option<tags.Browser> = .None
+        let service = picker.Service { worker: "/o", format: "rerank", url: "https://rank.example/v2/rerank", model: "m1", host: "rank.example" }
+        let p = picker.State { active: true, query: "#alpha sink", worker: "/w", service: .Some(move service) }
+        let s = screen(p)
+        let app = tui.TestApp.new<picker.Act>(80, 24)
+        let send = "\u{7}"
+        feed(mut p, mut s, mut app, "\u{14}$send", mut browser)
+        assert p.method == .Online && !p.running && app.contains("Sends those words and passages to rank.example")
+        feed(mut p, mut s, mut app, send, mut browser)
+        assert p.running && p.serial == 1
+        // A quick reply ends the search while the key is still down.
+        p.running = false
+        for _ in 0..30 {
+            app.now_ns += 40000000
+            let at = app.now_ns
+            for ev in app.feed_bytes(std.bytes.of_str(send)) { handle(mut p, mut s, ev, app.rt.rx.view_of(), at, mut browser) }
+        }
+        feed(mut p, mut s, mut app, "\u{1b}[103;5:2u", mut browser)
+        assert !p.running && p.serial == 1
+        feed(mut p, mut s, mut app, send, mut browser)
+        assert p.running && p.serial == 2
+        // A layout change does not disturb the running search.
+        feed(mut p, mut s, mut app, "$LAYOUT\u{1b}OQ", mut browser)
+        assert p.running && p.serial == 2 && p.look.layouts == picker.Layouts { choose: .Press, browse: .Press, read: .Press }
+    }
+}
+
+test "a wide terminal follows a tag link and returns, and a small one refuses" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/db")?
+        std.sys.Fs.make_dir_all("/notes")?
+        let body = "# Sink\n"
+        for i in 0..80 { body.push("sink line$i word word word word word word ") }
+        std.sys.write_text("/notes/a.md", body)?
+        assert cli("--init", "")? == ""
+        assert cli("--store", "create 0 file local - one\ncreate-tag 1 0 home\ncreate-tag 3 0 urgent\nquit\n")?.ends_with("rev 5\n")
+        let store = std.sys.Fs.read("/db/catalogue.fibril")?
+        let browser = tags.browser("/db", ["/notes", "0", "a.md"])
+        let p = picker.State { active: true }
+        let s = screen(p)
+        let app = tui.TestApp.new<picker.Act>(110, 26)
+        feed(mut p, mut s, mut app, "#home\r", mut browser)
+        assert app.contains("└─ 1 #urgent")
+        // Alt+1 arrives as Escape and the digit in one read.
+        feed(mut p, mut s, mut app, "\u{1b}1", mut browser)
+        assert p.query == "#urgent" && s.field.text() == "#urgent" && app.contains("└─ 1 #home")
+        app.resize(39, 26)
+        feed(mut p, mut s, mut app, "\r$DOWN x", mut browser)
+        assert app.contains("Make this terminal") && p.query == "#urgent" && !p.closed
+        app.resize(110, 26)
+        feed(mut p, mut s, mut app, "\u{1b}[27u", mut browser)
+        assert p.query == "#home" && !p.closed
+        // Reading: scrolling stops at the end and Escape keeps the results.
+        feed(mut p, mut s, mut app, "\u{15}#home sink\r", mut browser)
+        feed(mut p, mut s, mut app, "\r", mut browser)
+        assert p.preview.is_some() && app.contains("line0")
+        for _ in 0..200 { feed(mut p, mut s, mut app, DOWN, mut browser) }
+        assert !app.contains("line0 ") && s.line < 60
+        let end = s.line
+        feed(mut p, mut s, mut app, "\u{1b}[A", mut browser)
+        assert s.line == end - 1 && p.cursor == 0
+        feed(mut p, mut s, mut app, "\u{1b}[27u", mut browser)
+        assert p.preview.is_none() && p.results.is_some()
+        assert std.sys.Fs.read("/db/catalogue.fibril")? == store
+    }
+}
+
+test "a tag file is written from the terminal only after its review shows" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home")?
+        let _ = drafts(["alpha", "beta"])?
+        let browser = tags.browser("/db", [])
+        let service = picker.Service { worker: "/o", format: "rerank", url: "https://rank.example/v2/rerank", model: "m1", host: "rank.example" }
+        let p = picker.State { active: true, folder: "/home", method: .Online, service: .Some(move service) }
+        let s = screen(p)
+        let app = tui.TestApp.new<picker.Act>(80, 24)
+        feed(mut p, mut s, mut app, "\r$DOWN", mut browser)
+        assert app.contains("Ctrl+S Carry tag")
+        // Both keys in one read: the review was not on screen yet.
+        feed(mut p, mut s, mut app, "\u{13}\u{7}", mut browser)
+        assert app.contains("tag beta") && app.contains("Ctrl+G Write this file") && !app.contains("rank.example") && !p.running
+        let .Some(o) = p.file.clone() else { assert false; return }
+        assert !std.sys.Fs.exists(o.path)?
+        app.now_ns += 1000000000
+        feed(mut p, mut s, mut app, "\u{7}", mut browser)
+        assert app.contains("Tag file written") && std.sys.Fs.read_text(o.path)?.contains("beta")
+        // The same key held down must not go on to start an online search.
+        feed(mut p, mut s, mut app, "\u{1b}[103;5:2u", mut browser)
+        assert !p.running && p.serial == 0
+    }
+}
+
+test "the terminal says nothing about further tags beside a tag file" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home")?
+        let _ = drafts(["alpha"])?
+        let browser = tags.browser("/db", [])
+        let p = picker.State { active: true, folder: "/home" }
+        let s = screen(p)
+        let app = tui.TestApp.new<picker.Act>(110, 26)
+        feed(mut p, mut s, mut app, "\r", mut browser)
+        assert app.contains("No further tags from here")
+        feed(mut p, mut s, mut app, "\u{13}", mut browser)
+        app.now_ns += 1000000000
+        feed(mut p, mut s, mut app, "\u{7}", mut browser)
+        app.now_ns += 1000000000
+        feed(mut p, mut s, mut app, "\u{f}", mut browser)
+        assert app.contains("fibril-tags-") && app.contains("From your other device") && !app.contains("No further tags")
+        feed(mut p, mut s, mut app, "\r", mut browser)
+        assert app.contains("Ctrl+G Accept these tags")
+        app.now_ns += 1000000000
+        feed(mut p, mut s, mut app, "\u{7}", mut browser)
+        assert app.contains("Tags saved") && app.contains("Nothing here had to change")
+    }
+}
+
+test "terminal escapes in catalogue names are shown, not sent" {
+    let p = picker.State { active: true, results: .Some(tags.Results { status: "", rows: [tags.Row { title: "#a\u{1b}]0;title\u{7}b" }] }) }
+    let s = screen(p)
+    let app = tui.TestApp.new<picker.Act>(80, 24)
+    paint(p, mut s, mut app)
+    assert app.contains(r"#a\u{001b}]0;title\u{0007}b") && !app.ansi_str().contains("]0;title\u{7}")
+}
+
+test "a job in the terminal has no search field and answers when it is done" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home")?
+        let _ = drafts(["alpha"])?
+        std.sys.write_text("/home/letter", "not tags")?
+        let browser = tags.browser("/db", [])
+        let p = picker.State { active: true, folder: "/home" }
+        assert picker.configure(mut p, ["/db", "--receive", "/home/letter"]) == .Some(3)
+        assert picker.start_job(mut p, mut browser)
+        let s = screen(p)
+        let app = tui.TestApp.new<picker.Act>(110, 26)
+        paint(p, mut s, mut app)
+        assert app.contains("Nothing was saved") && app.contains("Enter Review") && !app.contains("#tag, words")
+        assert !app.contains("No further tags") && !app.contains("Choose one tag")
+        feed(mut p, mut s, mut app, "alpha\u{f}\u{13}", mut browser)
+        assert app.contains("Nothing was saved") && p.query.is_empty() && !p.closed
+        feed(mut p, mut s, mut app, "\u{1b}[27u", mut browser)
+        assert p.closed && p.reply == "cancelled"
+    }
+}
+
+test "a draft with two tags offers only those in the terminal" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home")?
+        std.sys.Fs.make_dir_all("/db")?
+        assert cli("--init", "")? == ""
+        let _ = cli("--store", "create 0 draft marrow profile a\ncreate-tag 1 0 alpha\ncreate-tag 3 0 beta\nquit\n")?
+        let reply = cli("--api", r#"{"version":1,"op":"lookup","app":"marrow","account":"profile","keys":["a"]}"#)?
+        let draft = std.json.Cursor.new(reply).field("objects")?.index(0)?.field("id")?.as_str()?.clone()
+        let browser = tags.browser("/db", [])
+        let p = picker.State { active: true, folder: "/home" }
+        assert picker.configure(mut p, ["/db", "--carry", draft]) == .Some(3)
+        assert picker.start_job(mut p, mut browser)
+        let s = screen(p)
+        let app = tui.TestApp.new<picker.Act>(110, 26)
+        feed(mut p, mut s, mut app, "", mut browser)
+        assert app.contains("#alpha") && app.contains("#beta") && app.contains("Choose one tag to carry")
+    }
+}
+
+// Line feed is Ctrl+J, not Enter. Some terminals send it, or Alt, for Ctrl+Enter.
+priv const NOT_ENTER: [str; 6] = ["\n", "\u{1b}\n", "\u{1b}\r", "\u{1b}[106;5u", "\u{1b}[13;3u", "\u{1b}[13;7u"]
+
+test "line feed, Ctrl+J and Alt+Enter never attach, search or write a file" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home")?
+        let id = drafts(["alpha", "beta"])?
+        let store = std.sys.Fs.read("/db/catalogue.fibril")?
+        let app = tui.TestApp.new<picker.Act>(80, 24)
+        let none: Option<tags.Browser> = .None
+        let p = picker.State { active: true, source: tags.selection("/db", id) }
+        picker.filter_rows(mut p)
+        let s = screen(p)
+        feed(mut p, mut s, mut app, "be$DOWN", mut none)
+        let found = tags.browser("/db", [])
+        let q = picker.State { active: true, query: "#beta", folder: "/home" }
+        let t = screen(q)
+        let review = picker.State { active: true, folder: "/home" }
+        let u = screen(review)
+        feed(mut review, mut u, mut app, "\r$DOWN", mut found)
+        feed(mut review, mut u, mut app, "\u{13}", mut found)
+        let .Some(o) = review.file.clone() else { assert false; return }
+        for key in NOT_ENTER {
+            feed(mut p, mut s, mut app, key, mut none)
+            assert !p.closed && p.chosen.is_none() && p.selection == .Selected && p.query == "be"
+            feed(mut q, mut t, mut app, key, mut found)
+            assert !q.closed && !q.running && q.results.is_none() && q.query == "#beta"
+            app.now_ns += 1000000000
+            feed(mut review, mut u, mut app, key, mut found)
+            assert !review.closed && review.file.is_some() && !std.sys.Fs.exists(o.path)?
+        }
+        assert std.sys.Fs.read("/db/catalogue.fibril")? == store
+        // The keys meant for each step still work afterwards.
+        feed(mut q, mut t, mut app, "\r", mut found)
+        assert q.results.is_some()
+        app.now_ns += 1000000000
+        feed(mut review, mut u, mut app, "\u{7}", mut found)
+        assert std.sys.Fs.read_text(o.path)?.contains("beta")
+        feed(mut p, mut s, mut app, ATTACH, mut none)
+        assert p.closed && p.chosen.is_some()
+    }
+}
+
+test "a paste split between reads stays text until it ends" {
+    provide { std.sys.MemFs } {
+        let id = drafts(["alpha", "beta"])?
+        let none: Option<tags.Browser> = .None
+        let p = picker.State { active: true, source: tags.selection("/db", id) }
+        picker.filter_rows(mut p)
+        let s = screen(p)
+        let app = tui.TestApp.new<picker.Act>(80, 24)
+        feed(mut p, mut s, mut app, DOWN, mut none)
+        for part in ["\u{1b}[20", "0~al\n", ATTACH, "\u{1b}[13;", "5u\r\u{1b}[2", "01~"] {
+            feed(mut p, mut s, mut app, part, mut none)
+            assert !p.closed && p.chosen.is_none()
+        }
+        assert p.selection == .Suggested && p.query.starts_with("al") && s.field.text() == p.query
+        // Typing works again after the paste ends.
+        feed(mut p, mut s, mut app, "z", mut none)
+        assert p.query.ends_with("z") && !p.closed
+    }
+}
+
+// Line feed, Enter, Ctrl+S and Ctrl+G with Alt, as one byte from an old terminal.
+priv const HIGH_KEYS: [u8; 4] = [0x8a, 0x8d, 0x93, 0x87]
+
+test "single high bytes never attach, search or write, and typing still works" {
+    for alt in [false, true] {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/home")?
+            let id = drafts(["alpha", "beta"])?
+            let store = std.sys.Fs.read("/db/catalogue.fibril")?
+            let app = tui.TestApp.new<picker.Act>(80, 24)
+            // Off in Hound. On, the decoder reports each byte as a key with Alt.
+            app.rt.keys.cursor.options.eight_bit_meta = alt
+            let none: Option<tags.Browser> = .None
+            let found = tags.browser("/db", [])
+            let p = picker.State { active: true, source: tags.selection("/db", id) }
+            picker.filter_rows(mut p)
+            let s = screen(p)
+            feed(mut p, mut s, mut app, "be$DOWN", mut none)
+            let q = picker.State { active: true, query: "#bet" }
+            let t = screen(q)
+            let review = picker.State { active: true, folder: "/home" }
+            let u = screen(review)
+            feed(mut review, mut u, mut app, "\r$DOWN", mut found)
+            feed(mut review, mut u, mut app, "\u{13}", mut found)
+            let .Some(o) = review.file.clone() else { assert false; return }
+            for key in HIGH_KEYS {
+                feed_raw(mut p, mut s, mut app, [key], 1000000000, mut none)
+                assert !p.closed && p.chosen.is_none() && p.selection == .Selected && p.query == "be"
+                feed_raw(mut q, mut t, mut app, [key], 1000000000, mut found)
+                assert !q.closed && !q.running && q.results.is_none() && q.query == "#bet"
+                feed_raw(mut review, mut u, mut app, [key], 1000000000, mut found)
+                assert !review.closed && review.file.is_some() && !std.sys.Fs.exists(o.path)?
+            }
+            assert std.sys.Fs.read("/db/catalogue.fibril")? == store
+            feed(mut q, mut t, mut app, "a\r", mut found)
+            assert q.query == "#beta" && q.results.is_some()
+            feed(mut review, mut u, mut app, "\u{7}", mut found)
+            assert std.sys.Fs.read_text(o.path)?.contains("beta")
+            feed(mut p, mut s, mut app, ATTACH, mut none)
+            assert p.closed && p.chosen.is_some()
+        }
+    }
+}
+
+test "a letter whose last byte is 0x8A survives any split and starts nothing" {
+    provide { std.sys.MemFs } {
+        let id = drafts(["alpha", "beta"])?
+        let none: Option<tags.Browser> = .None
+        for letter in ["\u{10a}", "\u{4e0a}", "\u{1f60a}"] {
+            let bytes = std.bytes.of_str(letter)
+            assert bytes[bytes.len()-1] == 0x8a
+            for at in 1..bytes.len() {
+                for late in [false, true] {
+                    let p = picker.State { active: true, source: tags.selection("/db", id) }
+                    picker.filter_rows(mut p)
+                    let s = screen(p)
+                    let app = tui.TestApp.new<picker.Act>(80, 24)
+                    feed(mut p, mut s, mut app, DOWN, mut none)
+                    assert p.selection == .Selected
+                    feed_raw(mut p, mut s, mut app, bytes[..at], 1000000000, mut none)
+                    assert !p.closed && p.chosen.is_none()
+                    feed_raw(mut p, mut s, mut app, bytes[at..], if late { 1000000000 } else { 1000000 }, mut none)
+                    assert !p.closed && p.chosen.is_none()
+                    // Reads that arrive together keep the letter. A stalled one may lose it.
+                    if !late { assert p.query == letter && p.selection == .Suggested }
+                    feed(mut p, mut s, mut app, "z", mut none)
+                    assert !p.closed && p.query.ends_with("z") && s.field.text() == p.query
+                }
+            }
+        }
+    }
+}

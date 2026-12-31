@@ -1,0 +1,141 @@
+namespace picker
+
+@derive(Copy, Eq, std.Json)
+enum Layout { Relay, Sonar, Press }
+
+@derive(Copy, Eq)
+enum Task { Choose, Browse, Read }
+
+@derive(Copy, Eq)
+enum Relayout { Next, All }
+
+@derive(Copy, Eq, std.Json)
+struct Layouts {
+    choose: Layout = .Relay
+    browse: Layout = .Sonar
+    read: Layout = .Press
+}
+
+fn Layouts.for_task(l: Layouts, task: Task) -> Layout {
+    match task { .Choose => l.choose, .Browse => l.browse, .Read => l.read }
+}
+
+fn Layouts.change(l: Layouts, task: Task, change: Relayout) -> Layouts {
+    let now = l.for_task(task)
+    if change == .All { return Layouts { choose: now, browse: now, read: now } }
+    let next: Layout = match now { .Relay => .Sonar, .Sonar => .Press, .Press => .Relay }
+    match task {
+        .Choose => Layouts { choose: next, ..l },
+        .Browse => Layouts { browse: next, ..l },
+        .Read => Layouts { read: next, ..l },
+    }
+}
+
+fn layout_name(l: Layout) -> str {
+    match l { .Relay => "Relay", .Sonar => "Sonar", .Press => "Press" }
+}
+
+// Colors as 0xRRGGBB, so window and terminal screens can share them.
+@derive(Copy, Eq)
+struct Palette {
+    bg: u32 = 0x0b0c16
+    ink: u32 = 0xddf7ff
+    accent: u32 = 0x82fb9c
+    selection: u32 = 0x1f253a
+}
+
+// An empty `file` keeps choices in memory only. An empty `theme` keeps the
+// built-in colors.
+struct Look {
+    layouts: Layouts = Layouts {}
+    palette: Palette = Palette {}
+    file: str = ""
+    theme: str = ""
+    unsaved: bool = false
+    next_ns: u64 = 0
+}
+
+// Choices sit beside the catalogue, never in it.
+fn open_look(dir: str) -> Look needs { std.sys.Env, std.sys.Fs } {
+    let look = Look { file: std.path.join(dir, "layouts.json"), theme: theme_path() }
+    let _ = refresh_look(mut look, 0)
+    look
+}
+
+fn theme_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.os.macos() { return "" }
+    let home = std.sys.Env.var("HOME") ?? { return "" }
+    let state = std.sys.Env.var("XDG_STATE_HOME") ?? "$home/.local/state"
+    let config = std.sys.Env.var("XDG_CONFIG_HOME") ?? "$home/.config"
+    if !state.starts_with("/") || !config.starts_with("/") { return "" }
+    let root = if std.sys.Fs.exists("$state/omarchy/current") ?? false { state } else { config }
+    "$root/omarchy/current/theme/colors.toml"
+}
+
+// Omarchy's flat, quoted #RRGGBB entries. A file caught halfway through a
+// theme change is refused whole, so palettes never mix.
+fn read_palette(text: str) -> Option<Palette> {
+    let found = Palette {}
+    let seen = 0u8
+    for line in text.split("\n") {
+        let pair = line.split("=")
+        let slot = match pair[0].trim() {
+            "background" => 1u8, "foreground" => 2u8, "accent" => 4u8, "selection" => 8u8,
+            _ => { continue },
+        }
+        if pair.len() != 2 || seen & slot != 0 { return .None }
+        let value = pair[1].trim()
+        if value.len() != 9 || !value.starts_with("\"#") || !value.ends_with("\"") { return .None }
+        let rgb = std.text.from_hex(value[2..8]) ?? { return .None }
+        let color = rgb[0].to_u32() << 16 | rgb[1].to_u32() << 8 | rgb[2].to_u32()
+        match slot {
+            1 => found.bg = color, 2 => found.ink = color, 4 => found.accent = color, _ => found.selection = color,
+        }
+        seen = seen | slot
+    }
+    if seen != 15 || found.bg == found.ink { return .None }
+    .Some(found)
+}
+
+// None means the choices cannot be read, not that there are none.
+fn read_layouts(path: str) -> Option<Layouts> needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path) ?? { return .None }) { return .Some(Layouts {}) }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 1024) ?? { return .None }
+    .Some(std.json.decode<Layouts>(bytes.to_str() ?? { return .None }) ?? { return .None })
+}
+
+// Twice a second, follow the desktop theme and choices made in another
+// window. Keep the last good value of each when a file cannot be read.
+fn refresh_look(mut look: Look, now: u64) -> bool needs { std.sys.Fs } {
+    if now < look.next_ns { return false }
+    look.next_ns = now + 500000000
+    let before = (look.layouts, look.palette)
+    if !look.file.is_empty() && !look.unsaved && read_layouts(look.file) is .Some(l) { look.layouts = l }
+    if !look.theme.is_empty() && (try std.sys.Fs.read_regular_bounded(look.theme, 16384)) is .Ok(bytes) {
+        if (try bytes.to_str()) is .Ok(text) && read_palette(text) is .Some(colors) { look.palette = colors }
+    }
+    before != (look.layouts, look.palette)
+}
+
+// The new layout shows at once. A failed save says so and changes nothing else.
+fn relayout(mut look: Look, task: Task, change: Relayout) needs { std.sys.Fs } {
+    look.layouts = look.layouts.change(task, change)
+    look.unsaved = !look.file.is_empty() && !save_layouts(look.file, look.layouts, task, change)
+}
+
+// Another window may have changed other tasks. Merge only this change.
+fn save_layouts(path: str, wanted: Layouts, task: Task, change: Relayout) -> bool needs { std.sys.Fs } {
+    let .Ok(taken) = (try std.sys.Fs.try_lock_path(path)) else { return false }
+    let .Some(lock) = move taken else { return false }
+    defer std.sys.Fs.Lock.release(move lock)
+    let .Some(stored) = read_layouts(path) else { return false }
+    let next = if change == .All { wanted } else {
+        match task {
+            .Choose => Layouts { choose: wanted.choose, ..stored },
+            .Browse => Layouts { browse: wanted.browse, ..stored },
+            .Read => Layouts { read: wanted.read, ..stored },
+        }
+    }
+    if (try std.sys.write_text(path, std.json.encode(next))) is .Err(_) { return false }
+    read_layouts(path) == .Some(next)
+}

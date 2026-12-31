@@ -1,0 +1,20 @@
+namespace tags
+
+// Ranking receives only the scoped values. Local metadata stays in Hound.
+priv const ENGINE: str = "word search"
+
+priv fn rank(input: Input) -> Option<Vec<ranking.Hit>> {
+    let hits = ranking.lexical(input.query, input.limit, input.passages) ?? { return .None }
+    .Some(move hits)
+}
+
+test "joint lexical acceptance covers full scope reversed ties and filtered misses" {
+    let p1 = ranking.Passage { id: "p1", text: "sink" }
+    let p2 = ranking.Passage { id: "p2", text: "tile" }
+    let p3 = ranking.Passage { id: "p3", text: "sink" }
+    let one: Vec<ranking.Hit> = [ranking.Hit { id: "p1", score: 1, reason: .Lexical }]
+    assert rank(Input { query: "sink", limit: 2, passages: [p1.clone(), p2.clone()] }) == .Some(one.clone())
+    assert rank(Input { query: "sink", limit: 1, passages: [p3, p1.clone()] }) == .Some(one)
+    assert rank(Input { query: "sink", limit: 2, passages: [p2] }) == .Some([])
+    assert rank(Input { query: "sink", limit: 1, passages: [p1.clone(), p1] }).is_none()
+}

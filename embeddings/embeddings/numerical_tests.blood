@@ -1,0 +1,88 @@
+namespace embeddings
+
+test "all rotary pairs follow the geometric frequency schedule past position one" {
+    let values: Vec<f32> = Vec.filled(256,0.0)
+    for i in 0..4 {
+        for j in 0..32 { values[i * 64 + j] = 1.0 }
+    }
+    let x = Matrix.from_vec(4,64,move values,1024)?
+    rotate_text(mut x,64,64)?
+    // Adjacent frequencies differ by the 32nd root of 10^-7.
+    let ratio: f64 = 0.0000001
+    for _ in 0..5 { ratio = ratio.sqrt() }
+    let frequency: f64 = 1.0
+    for j in 0..32 {
+        // Advance a unit vector one step at a time by complex multiplication.
+        let c = frequency.cos()
+        let s = frequency.sin()
+        let a: f64 = 1.0
+        let b: f64 = 0.0
+        for i in 0..4 {
+            assert (x.row(i)?[j].to_f64() - a).abs() < 0.0000001
+            assert (x.row(i)?[j + 32].to_f64() - b).abs() < 0.0000001
+            let next = a*c - b*s
+            b = a*s + b*c
+            a = next
+        }
+        frequency *= ratio
+    }
+}
+
+test "query gain acts on the basis vector before rotation independently of key gain" {
+    provide { std.tasks.PoolTasks } {
+        let layer = mini_layer()?
+        layer.key = identity_pair()?
+        layer.query_gate = Matrix.from_vec(4,2,[1.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0],32)?
+        layer.query_norm = Matrix.from_vec(1,2,[-0.75,1.0],8)?
+        layer.rotary_width = 2
+        let result = mix(layer,identity_pair()?,32)?
+        // The second query lies on y before rotation and receives gain 2.
+        // Its dot products are proportional to -sin(1) and 1.
+        let eps: f64 = 0.000001
+        let two: f64 = 2.0
+        let gap = 2.0 * two.sqrt() * (1.0 + 0.8414709848078965) / (1.0 + eps * (1.0 + 2.0 * eps))
+        let cross = 0.5 / (0.5 + eps).sqrt() / (1.0 + gap.exp())
+        assert (result.row(1)?[0].to_f64() - cross).abs() < 0.000001
+    }
+}
+
+test "asymmetric attention output matrix acts by rows" {
+    provide { std.tasks.PoolTasks } {
+        let layer = mini_layer()?
+        layer.output = Matrix.from_vec(2,2,[1.0,2.0,0.0,1.0],16)?
+        let input = Matrix.from_vec(1,2,[1.0,1.0],8)?
+        let expected: Vec<f64> = [2.4999992500005625,1.4999997500001875]
+        assert close_rows(mix(layer,input,16)?,expected)
+    }
+}
+
+test "masked punctuation contextualizes even a distant retained row" {
+    provide { std.tasks.PoolTasks } {
+        let late = tiny_late()?
+        let tokens = late.encode(.Document,"a!b")?
+        assert tokens.positions == [0,1,3]
+        let zeros = Matrix.from_vec(4,1,Vec.filled(4,0.0),16)?
+        let v = Matrix.from_vec(4,2,[1.0,0.0,1.0,0.0,0.0,1.0,1.0,0.0],32)?
+        let mixed = full_attention(zeros,zeros,v,1,64)?
+        let info = Metadata {
+            role: .Document, positions: move tokens.positions, truncated: false,
+            model_revision: "context-1", space_id: "toy-context"
+        }
+        let result = project(mixed,identity_pair()?,move info,40)?
+        // Equal scores average three horizontal rows and one vertical punctuation row.
+        let x: f64 = 0.9486832980505138
+        let y: f64 = 0.31622776601683794
+        let expected: Vec<f64> = [x,y,x,y,x,y]
+        assert close_rows(result.matrix(),expected)
+    }
+}
+
+test "key routing alone selects opposite tokens with identical value heads" {
+    provide { std.tasks.PoolTasks } {
+        let q = Matrix.from_vec(2,4,Vec.filled(8,1.0),32)?
+        let k = Matrix.from_vec(2,2,[1000.0,0.0,0.0,1000.0],16)?
+        let v = Matrix.from_vec(2,2,[1.0,1.0,-1.0,-1.0],16)?
+        let expected: Vec<f32> = [1.0,1.0,-1.0,-1.0,1.0,1.0,-1.0,-1.0]
+        assert full_attention(q,k,v,1,48)?.values() == expected.view_of()
+    }
+}

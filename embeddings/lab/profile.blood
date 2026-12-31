@@ -1,0 +1,52 @@
+namespace embeddings
+
+// Disposable native entry. Match the published Avidity development prompts.
+pub fn main() fails { std.sys.IoError, AssetError, TokenError, TensorError, MatrixError, GateError, EmbeddingError, ProjectionError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let home = std.sys.Env.var("HOME") ?? ""
+        let root = "$home/.cache/blood-affinity/7bba8e7cf2075dec747fa8557f41eb90e70361ed"
+        let start = std.sys.Clock.now()
+        let tokenizer = std.sys.Fs.read("$root/tokenizer.json")?
+        let projection = std.sys.Fs.read("$root/1_Dense/model.safetensors")?
+        let base = std.sys.Fs.read("$root/model.safetensors")?
+        let read = std.sys.Clock.now()
+        let model = LateCpu.load(move base,move projection,tokenizer)?
+        let ready = std.sys.Clock.now()
+        let resident = std.perf.rss_bytes() ?? 0
+        std.sys.Stdio.eprintln("resident_after_load_bytes=$resident")
+        std.sys.Stdio.eprintln("read_ns=${read-start} load_ns=${ready-read}")
+        let prompt = "Where can I leave bags?"
+        let begin = std.sys.Clock.now()
+        let first = model.encode(.Query,prompt)?
+        let end = std.sys.Clock.now()
+        std.sys.Stdio.eprintln("first_C_ns=${end-begin}")
+        std.sys.Stdio.eprintln("read_to_first_C_ns=${end-start}")
+        for i in 0..3 {
+            let before = std.sys.Clock.now()
+            let again = model.encode(.Query,prompt)?
+            let elapsed = std.sys.Clock.now() - before
+            assert again.matrix().values() == first.matrix().values()
+            std.sys.Stdio.eprintln("warm_C_$i=$elapsed")
+        }
+        let docs = ["Bike parking is outside.", "Bike repairs cost ten dollars.", "Store luggage downstairs.", "Store hours vary.", "The cafe shuts at noon.", "The cafe sells tea.", "Dogs need leashes.", "Bus fare is free.", "Tickets expire Monday.", "Rent helmets upstairs.", "Water fountains near entrance.", "Showers require coins."]
+        let kept: Vec<Embedding> = []
+        let docs_start = std.sys.Clock.now()
+        for text in docs { kept.push(model.encode(.Document,text)?) }
+        let docs_end = std.sys.Clock.now()
+        std.sys.Stdio.eprintln("docs_ns=${docs_end-docs_start}")
+        for text in ["Bike maintenance price?",prompt.clone(),"Cafe closing time?"] {
+            let before = std.sys.Clock.now()
+            kept.push(model.encode(.Query,text)?)
+            let elapsed = std.sys.Clock.now() - before
+            std.sys.Stdio.eprintln("query_ns=$elapsed")
+        }
+        let payload = std.bytes.Bytes.new()
+        for item in kept {
+            for x in item.matrix().values() { payload.push_u32_le(x.to_bits()) }
+        }
+        // Frozen scalar d066906, all 15 matrices in caller order.
+        let digest = std.text.to_hex(std.crypto.sha256(payload.view_of()).to_vec())
+        assert digest == "e7e1a66a24169d485b429d5c9b23ba12bd10050f6149c17ae5ab6bb0aaa0b431"
+        std.sys.Stdio.write_out(digest)?
+    }
+}

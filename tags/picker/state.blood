@@ -1,0 +1,412 @@
+namespace picker
+
+const PAGE: u64 = 6
+const LINKS: u64 = 6
+
+// `Pick` selects a displayed row by touch. `Follow` opens a displayed tag link.
+enum Act {
+    Focus, Changed(str), Up, Down, Previous, Next, First, Last, Pick(u64), Accept, Apply, Dismiss, Revoke,
+    Semantic, Method, Layout, LayoutAll, Follow(u64), Carry, Files, Approve
+}
+
+// What the screen must do after an act.
+@derive(Copy, Eq)
+enum Effect { None, Focus, Quit }
+
+// An online search sends text to `host`, taken from `url`.
+struct Service { worker: str, format: str, url: str, model: str, host: str }
+
+struct State {
+    source: Option<tags.Selection> = .None
+    results: Option<tags.Results> = .None
+    preview: Option<str> = .None
+    worker: str = ""
+    worker_ns: u64 = 180000000000
+    service: Option<Service> = .None
+    service_ns: u64 = 60000000000
+    method: tags.Method = .Local
+    running: bool = false
+    serial: u64 = 0
+    pending: bool = false
+    revoke: bool = false
+    // Whether any note can still be searched.
+    notes: bool = false
+    query: str = ""
+    matches: Vec<u64> = []
+    cursor: u64 = 0
+    active: bool = false
+    selection: SelectionState = .Suggested
+    navigated: bool = false
+    chosen: Option<u64> = .None
+    closed: bool = false
+    // The method the last painted frame offered. An online search waits for a
+    // frame that names its host.
+    offered: Option<tags.Method> = .None
+    // Where tag files are written and found. Empty turns carrying off.
+    folder: str = ""
+    job: Option<Job> = .None
+    // What a job answers when its window closes.
+    reply: str = "cancelled"
+    errand: Errand = .None
+    file: Option<tags.TagFile> = .None
+    // The review the last painted frame showed. Only that one can be approved.
+    shown: str = ""
+    // The rows are tag files rather than tags and items.
+    listing: bool = false
+    look: Look = Look {}
+    relayout: Option<Relayout> = .None
+    trail: Vec<Step> = []
+    restore: Option<Step> = .None
+}
+
+// Where to return after opening a tag from the list or following a link.
+struct Step { query: str, row: tags.Row }
+
+priv fn begins(tag: tags.Choice, text: str) -> bool {
+    tag.name.starts_with(text) || tag.aliases.any { alias => alias.starts_with(text) }
+}
+
+priv fn holds(tag: tags.Choice, part: str) -> bool {
+    folded(tag.name).contains(part) || tag.aliases.any { alias => folded(alias).contains(part) }
+}
+
+fn filter_rows(mut p: State) {
+    let .Some(source) = p.source else { return }
+    // Choice indices identify immutable tag IDs for this window's lifetime.
+    let selected = if p.navigated && p.cursor < p.matches.len() { p.matches[p.cursor] } else { source.choices.len() }
+    p.matches.clear()
+    p.cursor = 0
+    p.navigated = false
+    let exact: Option<u64> = .None
+    // With no name that starts this way, offer names that contain it.
+    let prefix = source.choices.any { tag => begins(tag, p.query) }
+    let part = folded(p.query)
+    for i in 0..source.choices.len() {
+        let tag = source.choices[i]
+        if tag.name == p.query { exact = .Some(p.matches.len()) }
+        for alias in tag.aliases { if alias == p.query { exact = .Some(p.matches.len()) } }
+        if (if prefix { begins(tag, p.query) } else { holds(tag, part) }) {
+            if i == selected && !p.query.is_empty() {
+                p.cursor = p.matches.len()
+                p.navigated = true
+            }
+            p.matches.push(i)
+        }
+    }
+    if !p.navigated && exact is .Some(index) { p.cursor = index }
+    // A newly attached keyboard can drop the leading character before focus.
+    p.selection = .Suggested
+}
+
+fn navigate(mut p: State, msg: Act) {
+    let count = if p.results is .Some(r) { r.rows.len() } else { p.matches.len() }
+    if count == 0 { return }
+    let last = count - 1
+    p.cursor = match msg {
+        .Up => if p.cursor > 0 { p.cursor - 1 } else { 0 },
+        // A visible search row is already highlighted. Only attachment
+        // requires a first Down to arm the suggested tag.
+        .Down => if (p.source.is_none() || p.selection == .Selected) && p.cursor < last { p.cursor + 1 } else { p.cursor },
+        .Previous => if p.cursor >= PAGE { p.cursor - PAGE } else { 0 },
+        .Next => if last - p.cursor >= PAGE { p.cursor + PAGE } else { last },
+        .First => 0,
+        .Last => last,
+        .Pick(row) => if row <= last { row } else { return },
+        _ => return,
+    }
+    p.selection = .Selected
+    p.navigated = true
+}
+
+fn act(mut p: State, move msg: Act) -> Effect {
+    if p.closed { return .None }
+    let revoking = p.source.is_none() && msg is .Revoke
+    if p.selection == .Composing && !revoking { return .None }
+    // A layout changes only the presentation. Query, selection and any running
+    // search stay as they are.
+    if msg is .Layout { p.relayout = .Some(.Next); return .None }
+    if msg is .LayoutAll { p.relayout = .Some(.All); return .None }
+    if p.source.is_none() { return search_input(mut p, move msg) }
+    // The host can deliver more events before repainting the resume prompt.
+    if !p.active && !(msg is .Focus) && !(msg is .Dismiss) { return .None }
+    match move msg {
+        .Focus => { p.active = true; p.selection = .Suggested; return .Focus },
+        .Changed(text) => { p.query = move text; filter_rows(mut p) },
+        .Apply => {
+            if p.cursor < p.matches.len() && p.selection == .Selected {
+                p.chosen = .Some(p.matches[p.cursor])
+                p.closed = true
+                return .Quit
+            }
+        },
+        .Dismiss => { p.closed = true; return .Quit },
+        other => navigate(mut p, other),
+    }
+    .None
+}
+
+// The task on screen. Each keeps its own layout.
+fn task(p: State) -> Task {
+    if p.source.is_some() { .Choose } else if p.preview.is_some() { .Read } else { .Browse }
+}
+
+// Call after each painted frame with whether it showed the search itself.
+fn painted(mut p: State, visible: bool) {
+    p.offered = if visible { .Some(p.method) } else { .None }
+    p.shown = if visible && p.file is .Some(f) { f.code.clone() } else { "" }
+}
+
+// What Escape does now.
+fn escape(p: State) -> str {
+    if p.source.is_some() { "Cancel" } else if p.running { "Stop" }
+    else if p.job.is_some() { if goes_back(p) { "Back" } else { "Close" } }
+    else if p.preview.is_some() || p.listing || !p.trail.is_empty() || (p.results.is_some() && !p.query.is_empty()) { "Back" } else { "Close" }
+}
+
+// Why nothing is listed and what to do about it, in every picker.
+fn notice(p: State) -> Option<(str, str)> {
+    if p.source is .Some(source) {
+        if !p.matches.is_empty() { return .None }
+        return .Some(if !source.choices.is_empty() { ("No matching tags", "Check the spelling, or cancel. The draft stays saved.") }
+            else if source.tagged { ("The draft has every tag", "Cancel to leave it as it is.") }
+            else { ("No tags yet", "Create one in Hound, then open this picker again. The draft stays saved.") })
+    }
+    let .Some(r) = p.results else { return .None }
+    if r.rows.is_empty() { .Some((r.status.clone(), r.help.clone())) } else { .None }
+}
+
+fn layout(p: State) -> Layout { p.look.layouts.for_task(task(p)) }
+
+// Tag links for the highlighted row, without the tag already being browsed.
+fn links(p: State) -> Vec<str> {
+    let .Some(r) = p.results else { return [] }
+    if p.cursor >= r.rows.len() { return [] }
+    let query = p.query.trim()
+    let here = query[..query.find(" ") ?? query.len()]
+    let all = [name.clone() for name in r.rows[p.cursor].links if "#$name" != here]
+    all.truncate(LINKS)
+    all
+}
+
+// Read the search options and return where the note grants start. When both
+// kinds are set up, start with the one that sends nothing.
+fn configure(mut p: State, args: [str]) -> Option<u64> {
+    if args.len() == 1 { return .Some(1) }
+    if args.len() == 3 && args[1] == "--carry" { p.job = .Some(.Carry(args[2].clone())); return .Some(3) }
+    if args.len() >= 3 && args[1] == "--receive" {
+        let released = if args.len() > 3 { args[3].clone() } else { "" }
+        let whole = args.len() == 3 || args.len() == 4 && released.len() == 64 && std.enc.is_lower_hex(released)
+        if !whole || !args[2].starts_with("/") { return .None }
+        p.job = .Some(.Receive(args[2].clone(), move released))
+        return .Some(args.len())
+    }
+    let i: u64 = 1
+    while i < args.len() {
+        if args[i] == "--notes" {
+            return if args.len() >= i + 4 { .Some(i + 1) } else { .None }
+        }
+        if i + 1 >= args.len() || !args[i+1].starts_with("/") { return .None }
+        if args[i] == "--worker" && p.worker.is_empty() {
+            p.worker = args[i+1].clone()
+            i += 2
+        } else if args[i] == "--online" && p.service.is_none() && i + 4 < args.len() && !args[i+4].is_empty() {
+            if tags.online_format(args[i+2]).is_none() { return .None }
+            let .Some(host) = tags.destination(args[i+3]) else { return .None }
+            p.service = .Some(Service { worker: args[i+1].clone(), format: args[i+2].clone(), url: args[i+3].clone(), model: args[i+4].clone(), host: move host })
+            i += 5
+        } else { return .None }
+        p.method = if p.worker.is_empty() { .Online } else { .Local }
+    }
+    .None
+}
+
+@derive(Copy, Eq)
+enum SelectionState { Suggested, Selected, Composing, Suspended }
+
+fn blur(mut p: State) {
+    if p.source.is_none() {
+        clear_results(mut p)
+        p.selection = .Suggested
+        if p.job.is_some() { p.results = .Some(tags.Results { status: "The review was closed", help: "You left this window. Review it again to continue." }) }
+    }
+    else if p.active {
+        p.active = false
+        p.navigated = false
+        filter_rows(mut p)
+        p.selection = .Suspended
+    }
+}
+
+
+fn clear_results(mut p: State) {
+    p.running = false
+    p.results = .None
+    p.listing = false
+    close_preview(mut p)
+    p.cursor = 0
+    if p.selection != .Composing { p.selection = .Suggested }
+}
+
+priv fn close_preview(mut p: State) {
+    p.preview = .None
+    p.file = .None
+    p.errand = .None
+}
+
+fn search_input(mut p: State, move msg: Act) -> Effect {
+    if p.job.is_some() { return job_input(mut p, move msg) }
+    match move msg {
+        .Focus => { p.active = true; p.pending = true; return .Focus },
+        .Changed(text) => { p.query = move text; p.trail.clear(); p.restore = .None; clear_results(mut p) },
+        .Revoke => {
+            clear_results(mut p)
+            p.trail.clear()
+            p.restore = .None
+            p.revoke = true
+            p.pending = true
+        },
+        .Dismiss => {
+            if p.running { clear_results(mut p); return .None }
+            if p.preview.is_some() { close_preview(mut p) }
+            else if p.listing { clear_results(mut p); p.pending = true }
+            else if (try p.trail.pop()) is .Ok(step) {
+                clear_results(mut p)
+                p.query = step.query.clone()
+                p.restore = .Some(move step)
+                p.pending = true
+            }
+            else if p.results.is_some() && !p.query.is_empty() { clear_results(mut p) }
+            else { p.closed = true; return .Quit }
+        },
+        .Carry => {
+            if carriable(p) is .Some(tag) { p.errand = .Offer(tag); p.pending = true }
+        },
+        .Files => {
+            if p.folder.is_empty() || p.running || p.preview.is_some() { return .None }
+            p.query = ""
+            p.trail.clear()
+            p.restore = .None
+            clear_results(mut p)
+            p.errand = .List
+            p.pending = true
+        },
+        .Approve => approve_shown(mut p),
+        .Follow(i) => {
+            let names = links(p)
+            let .Some(r) = p.results else { return .None }
+            if p.running || i >= names.len() { return .None }
+            p.trail.push(Step { query: p.query.clone(), row: r.rows[p.cursor].clone() })
+            p.query = "#${names[i]}"
+            clear_results(mut p)
+            p.pending = true
+        },
+        .Method => {
+            if !p.worker.is_empty() && p.service.is_some() {
+                clear_results(mut p)
+                p.method = match p.method { .Local => .Online, .Online => .Hybrid, .Hybrid => .Local }
+            }
+        },
+        .Semantic => {
+            // The key can arrive before the frame that gives it to the tag file.
+            if !p.running && p.file.is_none() && (if p.method == .Local { !p.worker.is_empty() } else { p.service.is_some() && p.offered == .Some(p.method) }) { clear_results(mut p); p.serial += 1; p.running = true }
+        },
+        .Accept => {
+            if p.running || (p.results is .Some(empty) && empty.rows.is_empty()) { clear_results(mut p) }
+            if p.preview.is_some() { return .None }
+            if p.results is .Some(r) {
+                if p.listing {
+                    if p.cursor < r.rows.len() { p.errand = .Open(std.path.join(p.folder, r.rows[p.cursor].title)); p.pending = true }
+                    return .None
+                }
+                if p.query.trim().is_empty() && p.cursor < r.rows.len() {
+                    p.trail.push(Step { query: p.query.clone(), row: r.rows[p.cursor].clone() })
+                    p.query = r.rows[p.cursor].title.clone()
+                    clear_results(mut p)
+                } else if p.cursor >= r.passages { return .None }
+            }
+            p.pending = true
+        },
+        other => { if p.preview.is_none() { navigate(mut p, other) } },
+    }
+    .None
+}
+
+// Attach the chosen tag once the window has closed. Only the result goes to
+// standard output. A search session has nothing to report.
+fn finish(p: State) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if p.job.is_some() {
+        std.sys.Stdio.write_out("${p.reply}\n")?
+        return if p.reply == "cancelled" { 2 } else if p.reply == "unknown" { 1 } else { 0 }
+    }
+    let .Some(source) = p.source else { return 0 }
+    let .Some(i) = p.chosen else { std.sys.Stdio.write_out("cancelled\n")?; return 2 }
+    let code = tags.attach(source, i)
+    std.sys.Stdio.write_out("$code\n")?
+    if code == "ok" { 0 } else { 1 }
+}
+
+// Finish what the last act asked for. False means the session cannot go on.
+fn settle(mut p: State, mut browser: Option<tags.Browser>) -> bool needs { std.sys.Fs } {
+    if p.relayout is .Some(change) {
+        p.relayout = .None
+        relayout(mut p.look, task(p), change)
+    }
+    if !p.pending { return true }
+    let .Some(b) = std.mem.take(mut browser) else { return false }
+    search_now(mut p, mut b)
+    browser = .Some(move b)
+    true
+}
+
+// Whether note text is on screen, as an open passage or a list of them.
+fn reading(p: State) -> bool { p.preview.is_some() || (p.results is .Some(r) && r.passages > 0) }
+
+// Note text can expire even when no input arrives.
+fn expire(mut p: State, mut browser: Option<tags.Browser>) -> bool needs { std.sys.Fs } {
+    if !reading(p) { return true }
+    let .Some(b) = std.mem.take(mut browser) else { return false }
+    if !tags.current(mut b) { refuse(mut p, b) }
+    browser = .Some(move b)
+    true
+}
+
+// Drop everything shown from tags or notes that have changed.
+priv fn refuse(mut p: State, b: tags.Browser) {
+    clear_results(mut p)
+    p.notes = tags.has_notes(b)
+    tell(mut p, b, tags.changed(b))
+}
+
+fn search_now(mut p: State, mut b: tags.Browser) needs { std.sys.Fs } {
+    p.pending = false
+    if p.revoke {
+        tags.revoke_notes(mut b)
+        p.revoke = false
+        p.notes = false
+        p.results = .Some(tags.Results { status: "Notes are closed", help: "You can still browse tags. Reopen to search notes." })
+        return
+    }
+    if run_errand(mut p, mut b) { return }
+    if p.results.is_some() {
+        p.preview = tags.read_passage(mut b, p.cursor + 1)
+        if p.preview.is_none() { refuse(mut p, b) }
+        return
+    }
+    let found = tags.lookup(mut b, p.query)
+    p.notes = tags.has_notes(b)
+    // A refusal shows nothing to return to. The next search still can.
+    let back: Option<Step> = if found.refused { .None } else { std.mem.take(mut p.restore) }
+    if back is .Some(step) {
+        let at: Option<u64> = .None
+        for i in 0..found.rows.len() {
+            let row = found.rows[i]
+            if row.item != step.row.item { continue }
+            // The rank and the note's name depend on the other results.
+            if row.place == step.row.place && (row.title == step.row.title || !row.place.is_empty()) { at = .Some(i); break }
+            if at.is_none() && row.item.is_some() { at = .Some(i) }
+        }
+        if at is .Some(i) { p.cursor = i } else { found.status.push(" · The earlier row is no longer listed") }
+    }
+    p.results = .Some(move found)
+    p.selection = .Selected
+}

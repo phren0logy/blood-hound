@@ -1,0 +1,197 @@
+namespace tags
+
+priv const DOCUMENT: str = "fibril.catalogue.v2"
+
+priv struct Journal {
+    replica: circulation.Replica
+}
+
+impl Eq for Journal {
+    fn eq(a: Journal, b: Journal) -> bool { a.replica.snapshot() == b.replica.snapshot() }
+}
+
+// The only payload allowed across the boundary. No binding or command text.
+@derive(std.Json, Eq)
+priv struct Operation {
+    id: str
+    verb: str
+    kind: str = ""
+    object: str = ""
+    tag: str = ""
+    survivor: str = ""
+    name: str = ""
+}
+
+priv fn offline(writer: u64) -> Catalogue {
+    Catalogue { journal: Journal { replica: circulation.Replica.new(writer) } }
+}
+
+priv fn next_id(c: Catalogue) -> str {
+    "${c.journal.replica.writer_id()}:${c.revision + 1}"
+}
+
+// Record first, then change the tags, so a refusal leaves both as they were.
+priv fn record(mut c: Catalogue, change: Operation) fails { Refusal } {
+    if c.revision == std.u32.MAX { fail Refusal { reason: "revision_exhausted" } }
+    c.journal.replica.append(DOCUMENT, std.json.encode(change)) ?? { fail Refusal { reason: "revision_exhausted" } }
+    c.revision += 1
+}
+
+priv fn known_kind(kind: str) -> bool {
+    kind == "file" || kind == "url" || kind == "draft" || kind == "app"
+}
+
+priv fn valid_id(id: str) -> bool {
+    let parts = id.split(":")
+    if parts.len() != 2 { return false }
+    let writer = std.num.parse_u64(parts[0]) ?? { return false }
+    let seq = std.num.parse_u32(parts[1]) ?? { return false }
+    seq > 0 && id == "$writer:$seq"
+}
+
+priv fn well_formed(op: Operation) -> bool {
+    if !valid_id(op.id) { return false }
+    if op.verb == "merge" {
+        return op.kind.is_empty() && op.object.is_empty() && op.name.is_empty() &&
+            valid_id(op.tag) && valid_id(op.survivor) && op.tag != op.survivor &&
+            op.id != op.tag && op.id != op.survivor
+    }
+    if !op.survivor.is_empty() { return false }
+    if op.verb == "create" {
+        return known_kind(op.kind) && op.object.is_empty() && op.tag.is_empty() && op.name.is_empty()
+    }
+    if !op.kind.is_empty() || !valid_id(op.tag) { return false }
+    if op.verb == "alias" || op.verb == "rename" {
+        return op.object.is_empty() && op.tag != op.id && valid(op.name)
+    }
+    let defines = op.tag == op.id
+    if defines && op.object.is_empty() { return op.verb == "assign" && valid(op.name) }
+    if !valid_id(op.object) || op.object == op.id || op.object == op.tag { return false }
+    // Older stores named the first tagged item here. They still open, but a
+    // tag file refuses such an entry.
+    if defines { return op.verb == "assign" && valid(op.name) }
+    (op.verb == "assign" || op.verb == "remove") && op.name.is_empty()
+}
+
+priv fn history(c: Catalogue) -> Option<Vec<Operation>> {
+    let ops: Vec<Operation> = []
+    let seen: Set<str> = Set.new()
+    for line in c.journal.replica.lines(DOCUMENT) {
+        let op = std.json.decode<Operation>(line) ?? { return .None }
+        if !well_formed(op) || std.json.encode(op) != line { return .None }
+        if !seen.insert(op.id.clone()) { return .None }
+        ops.push(move op)
+    }
+    if ops.len() != c.journal.replica.entry_count() { return .None }
+    .Some(move ops)
+}
+
+// Freeze the review text and owned delivery together under one read borrow.
+// A confirmation or retry uses this batch even if the live log was replaced.
+priv struct Export {
+    review: Vec<Operation>
+    batch: circulation.Batch
+}
+
+priv fn prepare_export(c: Catalogue, ids: Vec<str>) -> Option<Export> {
+    let .Some(ops) = history(c) else { return .None }
+    let mask: Vec<bool> = []
+    let review: Vec<Operation> = []
+    for op in ops {
+        let keep = ids.contains(op.id)
+        if keep { review.push(op.clone()) }
+        mask.push(keep)
+    }
+    if review.len() != ids.len() { return .None }
+    let batch = c.journal.replica.selected(mask) ?? { return .None }
+    .Some(Export { review: move review, batch: move batch })
+}
+
+priv fn select_ops(c: Catalogue, ids: Vec<str>) -> Option<circulation.Batch> {
+    let .Some(frozen) = prepare_export(c, ids) else { return .None }
+    .Some(frozen.batch.clone())
+}
+
+priv fn by_id(c: Catalogue, id: str) -> Option<u64> {
+    for i in 0..c.objects.len() {
+        if c.objects[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn tag_id(c: Catalogue, id: str) -> Option<u64> {
+    for t in 0..c.tags.len() {
+        if c.tags[t].ids.contains(id) || c.tags[t].retired.contains(id) { return .Some(t) }
+    }
+    .None
+}
+
+// Keep local handles and bindings. Rebuild membership in Circulation order
+// (tick, writer), including late prerequisites. Canonical names outrank aliases.
+priv fn replay(mut c: Catalogue, ops: Vec<Operation>) {
+    for obj in mut c.objects { obj.tags.clear() }
+    c.tags.clear()
+    for op in ops {
+        if op.verb == "create" {
+            if by_id(c, op.id).is_none() {
+                c.objects.push(Object { id: op.id.clone(), kind: op.kind.clone() })
+            }
+        } else if op.verb == "assign" && op.tag == op.id {
+            if resolve(c, op.name) is .Some(t) {
+                c.tags[t].ids.push(op.id.clone())
+            } else {
+                c.tags.push(Tag { ids: [op.id.clone()], name: op.name.clone() })
+            }
+        }
+    }
+    for op in ops {
+        if op.verb == "create" { continue }
+        let .Some(t) = tag_id(c, op.tag) else { continue }
+        if op.verb == "merge" {
+            if c.tags[t].retired.contains(op.tag) { continue }
+            if tag_id(c, op.survivor) is .Some(target) {
+                if t != target { merge_tags(mut c, t, target) }
+            }
+        } else if op.verb == "alias" || op.verb == "rename" {
+            if c.tags[t].retired.contains(op.tag) { continue }
+            spell(mut c, t, op.name, op.verb == "rename")
+        } else if by_id(c, op.object) is .Some(i) {
+            let _ = change_pair(mut c.objects[i], t, op.verb == "assign")
+        }
+    }
+}
+
+// An invalid batch or a writer collision leaves both log and view untouched.
+priv fn deliver(mut c: Catalogue, batch: circulation.Batch) -> Option<u64> {
+    let trial = c.clone()
+    let added = trial.journal.replica.apply(batch) ?? { return .None }
+    if added == 0 { return .Some(0) }
+    if added > (std.u32.MAX - c.revision).to_u64() { return .None }
+    let .Some(ops) = history(trial) else { return .None }
+    let prefix = "${c.journal.replica.writer_id()}:"
+    let .Some(previous) = history(c) else { return .None }
+    for op in ops {
+        if op.id.starts_with(prefix) && !previous.contains(op) { return .None }
+    }
+    replay(mut trial, ops)
+    trial.revision += added.to_u32()
+    c = move trial
+    .Some(added)
+}
+
+// Two isolated, invented devices. No live session data is selected.
+priv fn exchange_demo() -> str {
+    let left = offline(11)
+    let right = offline(22)
+    let _ = command(mut left, "create 0 file laptop - local-key")
+    let _ = command(mut left, "create-tag 1 0 home/kitchen")
+    let _ = command(mut left, "create-tag 3 0 private")
+    let _ = command(mut right, "create 0 draft editor alice saved")
+    let .Some(outbound) = select_ops(left, ["11:1", "11:2", "11:3"]) else { return "selection failed" }
+    let .Some(added) = deliver(mut right, outbound) else { return "delivery failed" }
+    let .Some(retry) = deliver(mut right, outbound) else { return "retry failed" }
+    let _ = command(mut right, "create-tag 4 1 quotes")
+    let .Some(reply) = select_ops(right, ["22:5", "22:6"]) else { return "selection failed" }
+    let .Some(_) = deliver(mut left, reply) else { return "delivery failed" }
+    "received $added, retry $retry\nleft: ${describe(left, 0)}\nright: ${describe(right, 1)}"
+}

@@ -1,0 +1,30 @@
+namespace picker
+
+fn choice_label(p: State, source: tags.Selection, row: u64) -> str {
+    let tag = source.choices[p.matches[row]]
+    let label = tags.tag_label(tag.name)
+    if tag.name.starts_with(p.query) { return label }
+    for alias in tag.aliases {
+        if alias.starts_with(p.query) { return "$label  ·  alias ${tags.tag_label(alias)}" }
+    }
+    let part = folded(p.query)
+    if folded(tag.name).contains(part) { return label }
+    for alias in tag.aliases {
+        if folded(alias).contains(part) { return "$label  ·  alias ${tags.tag_label(alias)}" }
+    }
+    label
+}
+
+// For comparing names without regard to case, in any script.
+fn folded(text: str) -> str {
+    let out = ""
+    for c in std.text.chars(text) { std.text.push_char(mut out, std.text.fold_char(c)) }
+    out
+}
+
+// One row on one line. A passage starts with its own words after the heading.
+fn row_label(row: tags.Row) -> str {
+    tags.tag_label(if row.text.is_empty() { row.title } else { "${row.title} · ${row.text}" })
+}
+
+fn row_id(row: tags.Row) -> str { if row.item is .Some(i) { "#$i" } else { "" } }

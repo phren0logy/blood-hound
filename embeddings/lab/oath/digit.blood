@@ -1,0 +1,6 @@
+namespace control
+
+// Deliberate off-by-one error. ID 15 is the digit zero.
+pub fn punctuation(id: u64) -> bool {
+    id <= 15 || (25 <= id && id <= 31) || (58 <= id && id <= 63) || (90 <= id && id <= 93)
+}

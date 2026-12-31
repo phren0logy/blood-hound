@@ -1,0 +1,116 @@
+namespace joint
+
+priv fn overlap(id: str, score: u64) -> ranking.Hit {
+    ranking.Hit { id: id.clone(), score, reason: .Lexical }
+}
+
+priv fn trial_ids() -> Vec<str> {
+    ["S01","S02","S03","S04","S05","S06","S07","S08","S09","S10","S11","S12"]
+}
+
+// Invented S01–S12. Listed leaders are already in descending display order.
+priv fn ranking(move leaders: Vec<ranking.MaxSimHit>, rest: f64) -> Vec<ranking.MaxSimHit> {
+    for id in trial_ids() {
+        let found = false
+        for h in leaders { if h.id == id { found = true } }
+        if !found { leaders.push(signed(id, rest)) }
+    }
+    move leaders
+}
+
+test "only matched pools contribute movement and singleton wins stay visible" {
+    let t = Trial {}
+    let q1 = judge(mut t, .Some("S03"), [overlap("S01",5), overlap("S03",4)],
+        ranking([signed("S03",0.9), signed("S01",0.5)], 0.1))
+    assert q1.before.rank == 2 && q1.after.rank == 1
+    let q2 = judge(mut t, .Some("S07"), [overlap("S07",3)],
+        ranking([signed("S01",0.8), signed("S07",0.6)], 0.1))
+    assert q2.before.rank == 1 && q2.after.rank == 1 && q2.full.rank == 2
+    let q3 = judge(mut t, .Some("S09"), [
+        overlap("S01",3), overlap("S02",3), overlap("S03",3), overlap("S04",3),
+        overlap("S05",2), overlap("S09",2)], ranking([signed("S09",0.9)], 0.1))
+    assert q3.lexical_order.cutoff && q3.lexical_order.rank == 6
+    assert q3.lexical_order.low == 5 && q3.lexical_order.high == 6
+    assert q3.before.rank == 0 && q3.after.rank == 0 && q3.full.rank == 1
+    let q4 = judge(mut t, .Some("S12"), [],
+        ranking([signed("S02",0.9), signed("S12",0.9)], 0.1))
+    assert q4.before.lead == .None && q4.after.lead == .None
+    assert q4.full.rank == 2 && q4.full.low == 1 && q4.full.high == 2
+    let q5 = judge(mut t, .Some("S02"), [overlap("S02",4), overlap("S06",3)],
+        ranking([signed("S06",0.7), signed("S02",0.4)], 0.1))
+    assert q5.before.rank == 1 && q5.after.rank == 2
+    assert t.questions == 5 && t.controls == 0
+    assert t.promoted == 1 && t.demoted == 1 && t.unchanged == 1 && t.absent == 2
+    for c in [t.lexical.clone(), t.restricted.clone()] {
+        assert c.included == 3 && c.five == 3 && c.unique == 2
+        assert c.singleton == 1 && c.singleton_wins == 1 && c.competitive == 3
+        assert summary("pool", c).contains(" first_if_included=2/3 ")
+    }
+    assert t.full.included == 5 && t.full.five == 5
+    assert t.full.unique == 2 && t.full.shared == 1 && t.full.displayed == 2
+}
+
+test "controls retain negative offers and never enter answerable denominators" {
+    let t = Trial {}
+    let c1 = judge(mut t, .None, [overlap("S04",2), overlap("S08",1)],
+        ranking([signed("S04",-0.2), signed("S08",-0.3)], -0.5))
+    let c2 = judge(mut t, .None, [], ranking([], 0.1))
+    assert c1.after.lead == .Some(-0.2) && c1.after.leaders == 1
+    assert c2.after.lead == .None && c2.full.leaders == 12
+    assert t.questions == 0 && t.controls == 2 && t.absent == 0
+    for c in [t.lexical.clone(), t.restricted.clone()] {
+        assert c.controls_nonempty == 1 && c.controls_rows == 2
+    }
+    assert t.full.controls_nonempty == 2 && t.full.controls_rows == 24
+    assert t.full.unique == 0 && summary("full", t.full).contains(" first_if_included=undefined ")
+    let missing = judge(mut t, .Some("S12"), [], ranking([], 0.1))
+    assert missing.full.rank == 12 && missing.full.cutoff
+    assert t.full.five == 0 && t.absent == 1
+    assert summary("restricted", t.restricted).contains(" first_if_included=undefined ")
+    assert t.restricted.displayed == 0 && t.questions == 1
+}
+
+test "ID wins a shared lead without a unique win and exact cutoff tie admits fifth" {
+    let t = Trial {}
+    let row = judge(mut t, .Some("S05"), [
+        overlap("S01",3), overlap("S02",3), overlap("S03",3), overlap("S04",3),
+        overlap("S05",2), overlap("S09",2)], ranking([signed("S05",0.9), signed("S09",0.9)], 0.1))
+    assert row.lexical_order.cutoff && row.lexical_order.rank == 5
+    assert row.before.rank == 5 && row.after.rank == 1
+    assert t.restricted.unique == 1 && t.full.unique == 0
+    assert t.full.displayed == 1 && t.full.shared == 1
+    assert row.full.low == 1 && row.full.high == 2
+}
+
+test "restricting the full signed order agrees with directly reranking the same five" {
+    let q = input(.Query, [0], [1.0, 0.0], "trial", 2, "q")?
+    let pos = input(.Document, [0], [1.0, 0.0], "trial", 2, "d")?
+    let neg = input(.Document, [0], [-1.0, 0.0], "trial", 2, "d")?
+    let ids = trial_ids()
+    let corpus: Vec<ranking.Passage> = []
+    let pool: Vec<ranking.Candidate> = []
+    for id in ids {
+        corpus.push(ranking.Passage { id: id.clone(), text: "blue" })
+        let doc = if id == "S01" || id == "S05" { borrowed(neg) } else { borrowed(pos) }
+        pool.push(ranking.Candidate { id, document: doc })
+    }
+    let lex = ranking.lexical("blue", 12, corpus)?
+    let all = ranking.rerank(borrowed(q), 12, pool)?
+    let direct = ranking.rerank(borrowed(q), 5, pool[0..5])?
+    let t = Trial {}
+    for i in 0..direct.len() {
+        let row = judge(mut t, .Some(direct[i].id.clone()), lex, all)
+        assert row.after.rank == i + 1 && row.after.leaders == 3
+        assert row.lexical_order.cutoff
+    }
+    assert direct[0].id == "S02" && direct[3].id == "S01" && direct[3].score == -1.0
+}
+
+test "nearby signed scores remain distinct and an irrelevant singleton is a miss" {
+    let t = Trial {}
+    let row = judge(mut t, .Some("S02"), [overlap("S01",1)],
+        ranking([signed("S02",0.900000000001), signed("S01",0.9)], 0.1))
+    assert row.full.leaders == 1 && t.full.unique == 1
+    assert t.restricted.singleton == 1 && t.restricted.singleton_wins == 0
+    assert t.absent == 1 && t.promoted == 0
+}

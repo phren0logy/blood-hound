@@ -1,0 +1,160 @@
+namespace tags
+
+priv layer StopRename: std.sys.Fs needs { std.sys.Fs } {
+    fn rename_os(_source: std.path.OsPath, _dest: std.path.OsPath) fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .TimedOut, path: "before" }
+    }
+    ..
+}
+
+priv layer StopDirectoryFlush: std.sys.Fs needs { std.sys.Fs } {
+    fn sync_dir_os(_dir: std.path.OsPath) fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .TimedOut, path: "after" }
+    }
+    ..
+}
+
+test "rename failure preserves old image and directory flush failure retains published edit" {
+    provide { std.sys.MemFs } {
+        let c = offline(20)
+        assert publish("state", c) == .Saved
+        let old = c.clone()
+        let _ = command(mut c, "create 0 file fs - mine")
+        provide { StopRename } { assert publish("state", c) == .Refused }
+        assert open_store("state") == .Some(old)
+        provide { StopDirectoryFlush } { assert publish("state", c) == .Uncertain }
+        assert open_store("state") == .Some(c)
+    }
+}
+
+test "restart keeps local handle order through late prerequisites and writer collisions" {
+    let a = offline(10)
+    let _ = command(mut a, "create 0 file fs - first")
+    let _ = command(mut a, "create 1 file fs - second")
+    let _ = command(mut a, "create-tag 2 0 home")
+    let original = Session { catalogue: offline(20) }
+    let _ = submit(mut original, "create 0 file fs - mine")
+    for id in ["10:2", "10:3", "10:4", "10:1"] {
+        let .Some(batch) = select_ops(a, [id.clone()]) else { assert false; return }
+        assert deliver(mut original.catalogue, batch) == .Some(1)
+    }
+    assert submit(mut original, "preview create-tag 5 0 private").starts_with("pending:")
+    let raw = encode_store(original.catalogue)
+    let .Some(c) = decode_store(raw) else { assert false; return }
+    let s = Session { catalogue: move c }
+    assert s.catalogue == original.catalogue
+    assert submit(mut s, "get 0") == "#0 file fs - mine []"
+    assert submit(mut s, "get 1") == "#1 file (unbound) []"
+    assert submit(mut s, "find home") == "#2 file (unbound) [home]"
+    assert submit(mut s, "confirm") == "error: no pending edit"
+    assert submit(mut s, "create 5 file fs - mine") == "existing #0"
+    assert submit(mut s, "assign 3 0 stale") == "error: stale revision"
+    let .Some(retry) = select_ops(a, ["10:1", "10:2", "10:3", "10:4"]) else { assert false; return }
+    assert deliver(mut s.catalogue, retry) == .Some(0)
+    let conflict = offline(20)
+    let _ = command(mut conflict, "create 0 url web - other")
+    let _ = command(mut conflict, "create-tag 1 0 bad")
+    for id in ["20:1", "20:2", "20:3"] {
+        let .Some(batch) = select_ops(conflict, [id.clone()]) else { assert false; return }
+        assert deliver(mut s.catalogue, batch).is_none()
+    }
+    assert encode_store(s.catalogue) == raw
+    assert submit(mut s, "create-tag 5 0 local") == "ok"
+    assert s.catalogue.revision == 7
+    let .Some(ops) = history(s.catalogue) else { assert false; return }
+    assert ops[5] == Operation { id: "20:6", verb: "assign", tag: "20:6", name: "local" }
+    assert ops[6] == Operation { id: "20:7", verb: "assign", object: "20:1", tag: "20:6" }
+}
+
+test "invalid images fail closed and plaintext evidence stays outside the store" {
+    provide { std.sys.MemFs } {
+        let session = Session { catalogue: notes_catalogue() }
+        let s = Search {}
+        std.sys.Fs.make_dir_all("/notes")?
+        std.sys.write_text("/notes/secret.md", "cedar")?
+        let _ = picker(mut s, mut session, "collection /notes")
+        let _ = picker(mut s, mut session, "allow 0 secret.md")
+        let _ = picker(mut s, mut session, "start-all cedar")
+        assert s.pending.is_some()
+        let raw = encode_store(session.catalogue)
+        assert !raw.contains("cedar") && !raw.contains("secret.md") && !raw.contains("/notes")
+        assert decode_store(raw.replace("home", "work")).is_none()
+        assert decode_store(raw[..raw.len()-1]).is_none()
+        assert decode_store("other").is_none()
+        let .Some(c) = decode_store(raw) else { assert false; return }
+        let next = Session { catalogue: move c }
+        let fresh_search = Search {}
+        assert picker(mut fresh_search, mut next, "search-all cedar") == "Tagged 0 · Passages 0\nno grants"
+    }
+}
+
+@derive(Copy)
+priv struct Restarts {}
+
+impl verify.Model<str, str> for Restarts {
+    fn init(_m: Self, mut out: Vec<str>) { out.push("") }
+    fn actions(_m: Self, path: str, mut out: Vec<str>) {
+        if path.len() < 4 {
+            for event in ["+", "-", "r"] { out.push(event.clone()) }
+        }
+    }
+    fn step(_m: Self, path: str, event: str) -> Option<str> { .Some("$path$event") }
+    fn check(_m: Self, path: str, mut broken: Vec<verify.FailureId>) {
+        if !restart_matches(path) {
+            broken.push(verify.FailureId.invariant("restart", .Custom("membership or identity")))
+        }
+    }
+}
+
+priv fn restart_matches(path: str) -> bool {
+    let c = offline(20)
+    let _ = command(mut c, "create 0 app tasks - item")
+    let member = false
+    let rev: u32 = 1
+    for event in path.chars() {
+        if event == 'r' {
+            let .Some(restored) = decode_store(encode_store(c)) else { return false }
+            c = move restored
+        } else {
+            let add = event == '+'
+            let verb = if add && rev == 1 { "create-tag" } else if add { "assign" } else { "remove" }
+            let _ = command(mut c, "$verb $rev 0 home")
+            if add != member { rev += if verb == "create-tag" { 2 } else { 1 } }
+            member = add
+        }
+        if c.revision != rev || c.objects.len() != 1 || c.objects[0].id != "20:1" { return false }
+        if c.journal.replica.writer_id() != 20 || find_objects(c, "home").is_empty() == member { return false }
+    }
+    true
+}
+
+test "verify restart schedules preserve revisions writer identity and membership" {
+    let result = verify.spec<Restarts, str, str>(Restarts {}).try_explore(.{})
+    result.verdict.assert_proved()
+    assert result.space.is_exhausted()
+    assert result.space.states_len() == 121
+    assert result.space.generated_edges() == 120
+}
+
+test "selected recovery reopens a separate writer and leaves the original private draft intact" {
+    provide { std.sys.MemFs } {
+        let original = offline(7)
+        let _ = command(mut original, "create 0 draft marrow profile-a 11")
+        let _ = command(mut original, "create-tag 1 0 garden")
+        let _ = command(mut original, "create-tag 3 0 private")
+        assert publish("original", original) == .Saved
+        let .Some(batch) = select_ops(original, ["7:1", "7:2", "7:3"]) else { assert false; return }
+        let fresh = offline(8)
+        assert deliver(mut fresh, batch) == .Some(3)
+        assert publish("fresh", fresh) == .Saved
+        let .Some(reopened) = open_store("fresh") else { assert false; return }
+        assert reopened.objects[0].binding.is_none()
+        assert command(mut reopened, "find garden") == "#0 draft (unbound) [garden]"
+        assert command(mut reopened, "find private") == "no matches"
+        assert command(mut reopened, "create 3 draft marrow profile-b 11") == "created #1"
+        assert reopened.objects[1].id == "8:4"
+        assert publish("fresh", reopened) == .Saved
+        assert open_store("original") == .Some(original)
+        assert open_store("fresh") == .Some(reopened)
+    }
+}

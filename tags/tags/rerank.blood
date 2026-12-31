@@ -1,0 +1,114 @@
+namespace tags
+
+// Supplied rows for an isolated consumer trial. No model or local scoring.
+priv struct Rows {
+    values: Vec<f32>
+    positions: Vec<u64>
+    space: str = "rerank-toy-v1"
+}
+
+priv fn tokens(rows: Rows, role: ranking.Role) -> ranking.TokenView from { rows } {
+    ranking.TokenView {
+        role, rows: rows.positions.len(), width: 2, values: rows.values.view_of(),
+        positions: rows.positions.view_of(), truncated: false,
+        model_revision: if role is .Query { "q-1" } else { "d-1" }, space_id: rows.space
+    }
+}
+
+priv fn candidate(id: str, rows: Rows) -> ranking.Candidate from { id, rows } {
+    ranking.Candidate { id, document: tokens(rows, .Document) }
+}
+
+priv struct RankedPool {
+    generation: u64
+    grant: u64
+    revision: u32
+    hits: Vec<ranking.MaxSimHit>
+    locations: Vec<Location>
+    cursor: u64 = 0
+}
+
+// Documents align with the authorized request, before lexical truncation.
+// Ranking chooses both orders. The page size never changes the candidate set.
+priv fn reranked(r: Request, query: Rows, docs: [Rows]) -> Option<RankedPool> {
+    if docs.len() != r.input.passages.len() { return .None }
+    let .Some(lexical) = rank(r.input) else { return .None }
+    let .Some(indices) = checked(r, lexical) else { return .None }
+    let pool: Vec<ranking.Candidate> = []
+    for i in indices { pool.push(candidate(r.input.passages[i].id, docs[i])) }
+    let hits = ranking.rerank(tokens(query, .Query), r.input.limit, pool) ?? { return .None }
+    validated_pool(r, indices, move hits)
+}
+
+priv fn validated_pool(r: Request, indices: [u64], move hits: Vec<ranking.MaxSimHit>) -> Option<RankedPool> {
+    if hits.len() != indices.len() { return .None }
+    let locations: Vec<Location> = []
+    let seen: Set<str> = Set.new()
+    for j in 0..hits.len() {
+        let h = hits[j]
+        if !h.score.is_finite() || !seen.insert(h.id.clone()) { return .None }
+        if j > 0 {
+            let prev = hits[j-1]
+            if prev.score < h.score || (prev.score == h.score && prev.id >= h.id) { return .None }
+        }
+        for i in indices {
+            if r.input.passages[i].id == h.id { locations.push(r.locations[i].clone()); break }
+        }
+        if locations.len() != j + 1 { return .None }
+    }
+    .Some(RankedPool { generation: r.generation, grant: r.grant, revision: r.revision, hits: move hits, locations: move locations })
+}
+
+priv fn signed_page(mut s: Search, c: Catalogue, mut pool: RankedPool, size: u64) -> str needs { std.sys.Fs } {
+    if pool.generation != s.generation || pool.grant != s.grant || pool.revision != c.revision { return "discarded" }
+    if !refresh(mut s) { return "discarded" }
+    let remaining = pool.hits.len() - pool.cursor
+    if size == 0 || remaining == 0 { return "no more matches" }
+    let end = pool.cursor + (if size < remaining { size } else { remaining })
+    let rows: Vec<str> = ["Signed MaxSim · supplied vectors"]
+    for i in pool.cursor..end {
+        let loc = pool.locations[i]
+        if !authorized(s, loc) { return "discarded" }
+        let hit = pool.hits[i]
+        rows.push("${i+1} · ${hit.id} · ${hit.score} · ${loc.section.text}")
+    }
+    if end < pool.hits.len() && pool.hits[end-1].score == pool.hits[end].score {
+        rows.push("Equal MaxSim score on next page")
+    }
+    pool.cursor = end
+    std.text.join(rows, "\n")
+}
+
+priv fn toy_query() -> Rows { Rows { positions: [0,1], values: [1.0,0.0,0.0,1.0] } }
+
+priv fn toy_docs() -> Vec<Rows> {
+    [
+        Rows { positions: [0,1,3], values: [-1.0,0.0,-1.0,0.0,-1.0,0.0] },
+        Rows { positions: [0,1], values: [1.0,0.0,1.0,0.0] },
+        Rows { positions: [0,1,2], values: [1.0,0.0,0.0,1.0,1.0,0.0] },
+        Rows { positions: [0], values: [-0.70710677,0.70710677] }
+    ]
+}
+
+priv fn toy_request(mut s: Search, mut session: Session, limit: u64) -> Option<Request> needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all("/demo") ?? { return .None }
+    std.sys.write_text("/demo/quotes.md", "cabinet quote cancelled\n\ncabinet quote pending\n\ncabinet quote accepted\n\ncabinet quote archived") ?? { return .None }
+    std.sys.write_text("/demo/other.md", "cabinet quote unrelated") ?? { return .None }
+    for line in ["create 0 file local - quotes", "create 1 file local - other", "create-tag 2 0 kitchen",
+        "collection /demo", "allow 0 quotes.md", "allow 1 other.md"] {
+        let _ = picker(mut s, mut session, line)
+    }
+    begin(mut s, session.catalogue, "cabinet quote", .Tagged("kitchen"), limit)
+}
+
+priv fn rerank_demo() -> str {
+    provide { std.sys.MemFs } {
+        let s = Search {}
+        let session = Session {}
+        let .Some(r) = toy_request(mut s, mut session, 4) else { return "fixture unavailable" }
+        let .Some(pool) = reranked(r, toy_query(), toy_docs()) else { return "reranking unavailable" }
+        let first = signed_page(mut s, session.catalogue, mut pool, 2)
+        let second = signed_page(mut s, session.catalogue, mut pool, 2)
+        "$first\n$second"
+    }
+}

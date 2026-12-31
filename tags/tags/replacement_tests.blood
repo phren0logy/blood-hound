@@ -1,0 +1,126 @@
+namespace tags
+
+// A draft and an unrelated approved note are both granted. Other programs then
+// change the draft while the user searches or grants it again. The oracle keeps
+// its own record of the file and of the exact version last granted.
+priv const DRAFT: str = "---\nstatus: draft\n---\nUse saffron"
+priv const APPROVED: str = "---\nstatus: approved\n---\nUse saffron"
+priv const DECISION: str = "---\nstatus: approved\n---\nKeep amber"
+priv const STALE: str = "stale source; review collection and allow changed notes again"
+
+@derive(Eq, Copy)
+priv struct Version { inode: u64, approved: bool }
+
+// Keeps the file and its inode, as some editors do. `write_text` swaps in a new one.
+priv fn edit_in_place(raw: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open("/notes/Pond.md", .ReadWriteCreateTrunc)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(raw))?
+}
+
+priv fn replacement_holds(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.make_dir_all("/notes")?
+    std.sys.write_text("/notes/Decision.md", DECISION)?
+    std.sys.write_text("/notes/Pond.md", DRAFT)?
+    let session = Session { catalogue: notes_catalogue() }
+    let s = Search {}
+    let _ = picker(mut s, mut session, "collection /notes")
+    if picker(mut s, mut session, "allow 0 Decision.md") != "allowed #0 · Current" { return false }
+    if picker(mut s, mut session, "allow 1 Pond.md") != "allowed #1 · Review" { return false }
+    let inode: u64 = 1
+    let disk: Option<Version> = .Some(Version { inode, approved: false })
+    let granted = disk
+    let linked = false
+    // Two final searches: the first may report the change, the second must not.
+    for event in "${path}ss".chars() {
+        if event == 'e' || event == 'd' {
+            let approved = event == 'e'
+            if disk is .Some(v) { disk = .Some(Version { inode: v.inode, approved }) }
+            else { inode += 1; disk = .Some(Version { inode, approved }); linked = false }
+            edit_in_place(if approved { APPROVED } else { DRAFT })?
+        } else if event == 'w' {
+            std.sys.write_text("/notes/Pond.md", APPROVED)?
+            inode += 1
+            disk = .Some(Version { inode, approved: true })
+            linked = false
+            if std.sys.Fs.exists("/notes/.stage")? { std.sys.Fs.remove("/notes/.stage")? }
+        } else if event == 'x' {
+            if disk.is_some() { std.sys.Fs.remove("/notes/Pond.md")? }
+            if linked { std.sys.Fs.remove("/notes/.stage")? }
+            disk = .None
+            linked = false
+        } else if event == 'l' {
+            // A publisher has linked its staged file but not yet removed it.
+            if disk.is_none() || linked { continue }
+            std.sys.Fs.link_os(std.path.OsPath.from_str("/notes/Pond.md"), std.path.OsPath.from_str("/notes/.stage"))?
+            linked = true
+        } else if event == 'u' {
+            if !linked { continue }
+            std.sys.Fs.remove("/notes/.stage")?
+            linked = false
+        } else if event == 'g' {
+            let reply = picker(mut s, mut session, "allow 1 Pond.md")
+            if granted.is_some() {
+                if reply != "already bound; revoke before rebinding" { return false }
+                continue
+            }
+            let .Some(v) = disk else { if reply != "source refused" { return false }; continue }
+            if linked { if reply != "source refused" { return false }; continue }
+            if reply != if v.approved { "allowed #1 · Current" } else { "allowed #1 · Review" } { return false }
+            granted = disk
+        } else {
+            let reply = picker(mut s, mut session, "search-all saffron amber")
+            if granted.is_some() && (granted != disk || linked) {
+                if reply != STALE || !s.previews.is_empty() { return false }
+                granted = .None
+                continue
+            }
+            let visible = if granted is .Some(v) { v.approved } else { false }
+            if !reply.starts_with("Tagged 0 · Passages ${if visible { "2" } else { "1" }}\n") { return false }
+            if reply.contains("saffron") != visible || !reply.contains("Keep amber") { return false }
+        }
+    }
+    std.sys.Fs.read_text("/notes/Decision.md")? == DECISION && session.catalogue == notes_catalogue()
+}
+
+@derive(Copy)
+priv struct Replacement {}
+
+impl verify.Model<str, str> for Replacement {
+    fn init(_m: Self, mut out: Vec<str>) { out.push("") }
+    fn actions(_m: Self, path: str, mut out: Vec<str>) {
+        if path.len() < 4 {
+            for event in ["e", "d", "w", "x", "l", "u", "g", "s"] { out.push(event.clone()) }
+        }
+    }
+    fn step(_m: Self, path: str, event: str) -> Option<str> { .Some("$path$event") }
+    fn check(_m: Self, path: str, mut broken: Vec<verify.FailureId>) {
+        let ok = provide { std.sys.MemFs } { replacement_holds(path) ?? false }
+        if !ok { broken.push(verify.FailureId.invariant("replacement", .Custom("wrong grant or result after \"$path\""))) }
+    }
+}
+
+test "verify a replaced draft never becomes searchable without a new grant" {
+    let proof = verify.spec<Replacement, str, str>(Replacement {}).try_explore(.{})
+    proof.verdict.assert_proved()
+    assert proof.space.is_exhausted()
+    assert proof.space.states_len() == 4681
+    assert proof.space.generated_edges() == 4680
+}
+
+test "desktop keeps an approved note after a granted draft is replaced" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/db")?
+        std.sys.Fs.make_dir_all("/notes")?
+        assert publish("/db/catalogue.fibril", notes_catalogue()) == .Saved
+        std.sys.write_text("/notes/Decision.md", DECISION)?
+        std.sys.write_text("/notes/Pond.md", DRAFT)?
+        let .Some(b) = browser("/db", ["/notes", "0", "Decision.md", "1", "Pond.md"]) else { assert false; return }
+        assert lookup(mut b, "saffron amber").passages == 1
+        std.sys.write_text("/notes/Pond.md", APPROVED)?
+        assert read_passage(mut b, 1).is_none()
+        let after = lookup(mut b, "saffron amber")
+        assert after.passages == 1 && [row.item for row in after.rows] == [.Some(0)]
+        assert (read_passage(mut b, 1) ?? "").contains("Keep amber")
+    }
+}
