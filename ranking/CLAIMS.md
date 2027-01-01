@@ -11,6 +11,24 @@ On Linux at `fcda72a` with the upgraded pin and lock, Blood 0.0.29
 43 in its isolated replay. All seven festival reports matched. The
 Oath evidence below remains specific to the earlier compiler.
 
+## Skipped passages within a search cutoff · observed
+
+On Blood 0.0.29 (`60aab0c7`), the [Context examples](context/lib_tests.blood)
+passed on native and VM with [selector](context/lib.blood) blob `c475fdbf`
+and test blob `953ebff7`. At `f33c3ffd`, both “gate hours” cutoffs returned
+only `b` and a true flag after withdrawal of `x`. With the same nine bytes,
+the selector now also reports `["a"]` for three hits and `["a", "c"]` for
+four. Repeating `a` leaves the result unchanged. Keeping only the first
+skipped ID made the four-hit assertion fail on both engines.
+
+The café example covers a full fit, a later exact fit, no fit, withdrawal
+of all hits and rejection of empty or duplicate allowed IDs. These cases
+assume the caller supplies current permissions and unique occurrence IDs.
+They establish no coverage beyond the supplied hits. The caller still
+owns source mapping and access and revision checks before reopening.
+These are runtime observations. Oath 0.7.4 embeds Blood 0.0.26 and cannot
+certify this build.
+
 ## Compiler selection during replay · observed
 
 With host default 0.0.28 (`de7e0ab5`) and workspace 0.0.27 (`b574eb11`),

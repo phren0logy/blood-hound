@@ -16,6 +16,7 @@ test "link café search results to the occurrences still available" {
     // that use the same words. The allowed slice itself is not in rank order.
     let all = select(hits, notes[..3], 32)?
     assert !all.omitted_for_budget && all.passages.len() == 3
+    assert all.omitted_ids.is_empty()
     assert all.passages[0].id == "board" && all.passages[0].text == "Café closed"
     assert all.passages[1].id == "desk" && all.passages[1].text == "Café open"
     assert all.passages[2].id == "gate" && all.passages[2].text == "Café open"
@@ -23,12 +24,43 @@ test "link café search results to the occurrences still available" {
     // The first note needs 12 bytes. The second fits exactly in 10.
     let small = select(hits, notes[..3], 10)?
     assert small.omitted_for_budget && small.passages.len() == 1
+    assert small.omitted_ids == ["board", "gate"]
     assert small.passages[0].id == "desk" && small.passages[0].text == "Café open"
     let short = select(hits, notes[..3], 9)?
     assert short.omitted_for_budget && short.passages.is_empty()
+    assert short.omitted_ids == ["board", "desk", "gate"]
     let revoked = select(hits, [], 0)?
     assert !revoked.omitted_for_budget && revoked.passages.is_empty()
+    assert revoked.omitted_ids.is_empty()
     let ambiguous = [notes[0].clone(), notes[0].clone()]
     assert (try select(hits, ambiguous, 32)) is .Err(.DuplicateId)
     assert (try select(hits, [ranking.Passage { id: "", text: "Café" }], 32)) is .Err(.EmptyId)
+}
+
+test "report only permitted gate notices skipped within the original cutoff" {
+    let notes = [
+        ranking.Passage { id: "d", text: "Gate locked" },
+        ranking.Passage { id: "c", text: "Gate open" },
+        ranking.Passage { id: "b", text: "Gate open" },
+        ranking.Passage { id: "a", text: "Gate closed" },
+        ranking.Passage { id: "x", text: "Gate hours" }
+    ]
+    let three = ranking.lexical("gate hours", 3, notes)?
+    let four = ranking.lexical("gate hours", 4, notes)?
+    assert three.len() == 3 && three[0].id == "x" && three[1].id == "a" && three[2].id == "b"
+    assert four.len() == 4 && four[..3] == three && four[3].id == "c"
+
+    // Access to x expires. The allowed d was outside both cutoffs.
+    let first = select(three, notes[..4], 9)?
+    let second = select(four, notes[..4], 9)?
+    assert first.passages.len() == 1 && first.passages[0].id == "b" && first.omitted_for_budget
+    assert second.passages.len() == 1 && second.passages[0].id == "b" && second.omitted_for_budget
+    assert first.omitted_ids == ["a"]
+    assert second.omitted_ids == ["a", "c"]
+
+    let repeat = four[1].clone()
+    four.push(move repeat)
+    let repeated = select(four, notes[..4], 9)?
+    assert repeated.passages.len() == 1 && repeated.passages[0].id == "b"
+    assert repeated.omitted_for_budget && repeated.omitted_ids == ["a", "c"]
 }

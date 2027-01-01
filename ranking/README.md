@@ -87,17 +87,31 @@ same thing. Your app keeps the link from each ID to its source, revision
 and range. Recheck access and freshness before sharing the result. Never
 reuse an ID for a changed passage.
 
-The result’s `passages` keep hit order and include each available ID once.
-Missing IDs disappear silently. Empty or duplicate IDs in the allowed
-list fail the request. If a passage is too large, the selector skips it,
-sets `omitted_for_budget` and continues. The limit counts text only.
-Allow extra space for IDs, separators and formatting.
+The selector considers each hit ID once, in first-hit order. It ignores
+hits missing from the allowed list and never adds passages beyond the
+original search cutoff. Empty or duplicate IDs in the allowed list fail
+the request.
+
+- `passages` contains whole passages that fit, in hit order. The selector
+  keeps looking after a skip. Allow extra space for IDs, separators and
+  formatting because the byte limit counts only text.
+- `omitted_ids` lists the request-local IDs of allowed hits skipped for
+  space, in hit order. It carries no skipped text, source details or scores.
+  `omitted_for_budget` is true exactly when this list has entries.
 
 In the [runnable example](context/lib_tests.blood), a search for “café hours”
 ranks a draft first. Access to the draft expires. With 32 bytes left, the
 app gets “Café closed” from the board and “Café open” from both the desk
-and the gate. With 10 bytes, only the desk note fits. A partial result
-cannot settle the disagreement.
+and the gate. With 10 bytes, only the desk note fits. The app can ask
+the caller to recheck `board` and `gate` by ID. A partial result cannot
+settle the disagreement.
+
+The “gate hours” example shows why the original cutoff matters. After
+access to `x` expires, nine bytes fit only `b` (“Gate open”). A three-hit
+search leaves out `a` (“Gate closed”) for space. A four-hit search also
+leaves out `c`, a separate copy of “Gate open”. The reader gets `["a"]`
+or `["a", "c"]` respectively. Neither list includes `x` or the allowed
+passage `d` that fell below both cutoffs.
 
 ```sh
 blood test context/lib_tests.blood --engine native
