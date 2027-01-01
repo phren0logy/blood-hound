@@ -74,7 +74,7 @@ From the root of the `blood-hound` checkout, use the commands below.
 You need Blood and the Clang C compiler, version 16 or later, to build Hound,
 but not to run the finished program. Follow Blood's
 [setup steps](https://github.com/anomalyco/blood#get-started). The repository pins
-Blood 0.0.29. On POSIX, install it with `blood toolchain install 0.0.29`
+Blood 0.0.30. On POSIX, install it with `blood toolchain install 0.0.30`
 and check `blood --version` inside the checkout. The first
 `blood` command downloads the packages Hound uses. Each step runs only if the
 one before it worked, so a change reported by `git diff` stops the build.
@@ -214,7 +214,7 @@ For tools such as Oath that check the compiler on your path, put the
 pinned release first in the shell running the check.
 
 ```sh
-export PATH="$HOME/.blood/toolchains/v0.0.29:$PATH"
+export PATH="$HOME/.blood/toolchains/v0.0.30:$PATH"
 ```
 
 | Command | Scope |

@@ -39,7 +39,7 @@ Start in the `ranking/` directory of the Hound checkout. This directory
 shares the [root workspace](../workspace.blood). The library lives in the
 [ranking subdirectory](ranking/package.blood) beside the optional context
 package and the verification workflow.
-Use Blood 0.0.29 and Clang 16 or later. See the [Blood setup guide](https://github.com/anomalyco/blood#get-started).
+Use Blood 0.0.30 and Clang 16 or later. See the [Blood setup guide](https://github.com/anomalyco/blood#get-started).
 
 Fetch the [test dependency](../package.lock) and check the [word search tests](ranking/lexical_tests.blood).
 If the lock changes, review the diff before continuing.
@@ -130,7 +130,7 @@ mkdir "$demo/ranking" &&
 cp ranking/package.blood ranking/lib.blood ranking/maxsim.blood "$demo/ranking/" &&
 cp ../package.lock "$demo/" &&
 cd "$demo" &&
-printf 'Workspace { members: ["ranking", "search_demo"], toolchain: "0.0.29" }\n' > workspace.blood &&
+printf 'Workspace { members: ["ranking", "search_demo"], toolchain: "0.0.30" }\n' > workspace.blood &&
 blood new search_demo &&
 cd search_demo &&
 blood pkg add ../ranking --offline

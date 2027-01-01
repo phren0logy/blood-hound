@@ -5,7 +5,7 @@ Use only these invented notes in a trusted, disposable checkout. The
 producer's exit status and unedited stdout. It runs Hound's word search
 without a model, network access or a Circulation dependency.
 
-From the Hound root with Blood 0.0.29 and the pinned packages cached,
+From the Hound root with Blood 0.0.30 and the pinned packages cached,
 run the offline check or build the separate demo. Stop on a failed step.
 
 ```sh

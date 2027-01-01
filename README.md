@@ -33,7 +33,7 @@ with Marrow and Circulation and where the earlier libraries now live.
 
 ## Build and try word search
 
-One [workspace](workspace.blood) pins Blood 0.0.29 and one [lock](package.lock)
+One [workspace](workspace.blood) pins Blood 0.0.30 and one [lock](package.lock)
 records external dependencies. From the repository root, with Blood and
 Clang installed, run these commands. The first fetch needs a populated
 package cache or access to the pinned sources. It downloads no model.
@@ -70,7 +70,7 @@ Use `blood test .` from a component directory for just its tests. An unscoped
 `blood test` selects the whole workspace.
 
 ```sh
-export PATH="$HOME/.blood/toolchains/v0.0.29:$PATH"
+export PATH="$HOME/.blood/toolchains/v0.0.30:$PATH"
 blood test retrieval/lib_tests.blood --engine native
 (cd ranking && blood run ranking_workflow.main -- verify)
 (cd embeddings && blood run embeddings_workflow.main -- verify)

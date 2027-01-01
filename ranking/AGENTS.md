@@ -2,7 +2,7 @@ At task start, after handoff and when switching workspaces, run
 `blood --version` in the target workspace. The repository root’s `workspace.blood`
 pin is authoritative. Stop on a mismatch. Never override the compiler
 or change the host default. On a trusted POSIX checkout, if the pinned
-release is missing, run `blood toolchain install 0.0.29` or use
+release is missing, run `blood toolchain install 0.0.30` or use
 `BLOOD_TOOLCHAIN_AUTO=1 blood --version` once before offline checks.
 Confirm the version again without overrides.
 Read the matching release’s `share/skill/SKILL.md` first.

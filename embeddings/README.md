@@ -82,8 +82,8 @@ To build the library or a program that uses it, follow Blood's
 Linux needs Clang 16 or later. On macOS, install the Xcode Command Line
 Tools. Start in the `embeddings/` directory of your `blood-hound` checkout.
 Run the commands here. The shared [workspace file](../workspace.blood)
-pins Blood 0.0.29. On a trusted POSIX checkout you can install that version
-with `blood toolchain install 0.0.29` if it is missing.
+pins Blood 0.0.30. On a trusted POSIX checkout you can install that version
+with `blood toolchain install 0.0.30` if it is missing.
 
 ```sh
 blood --version &&

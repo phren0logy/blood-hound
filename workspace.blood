@@ -1,5 +1,5 @@
 Workspace {
-    toolchain: "0.0.29"
+    toolchain: "0.0.30"
     members: [
         "retrieval", "ranking/ranking", "ranking/context", "ranking/workflow", "ranking/lab/interop/joint",
         "embeddings/embeddings", "embeddings/examples/encode_demo", "embeddings/workflow",
