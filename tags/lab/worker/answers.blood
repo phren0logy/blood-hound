@@ -51,6 +51,40 @@ priv fn gather(args: [str]) -> Option<str> needs { std.sys.Stdio, std.sys.Fs } {
 @derive(Copy)
 priv enum Citations { Off, Omitted, All }
 
+@derive(Copy)
+priv struct Search {
+    store: u64
+    words: bool
+    depth: u64
+    citations: Citations
+}
+
+priv fn search_args(raw: [str]) -> Option<Search> {
+    if raw.len() < 6 { return .None }
+    let citations: Citations = match raw[0] { "--citations" => .Omitted, "--all-citations" => .All, _ => .Off }
+    let mode: u64 = if citations is .Off { 0 } else { 1 }
+    let words = raw[mode] == "words"
+    if !words && raw[mode] != "answers" { return .None }
+    let store = mode + 1
+    let depth: u64 = 1
+    if !words && raw[store] == "--depth" {
+        let value = raw[store + 1]
+        if value.starts_with("+") { return .None }
+        depth = std.num.parse_u64(value) ?? { return .None }
+        if depth == 0 { return .None }
+        store += 2
+    }
+    let args = raw[store..]
+    if args.len() < 5 || args.len() % 2 != 1 { return .None }
+    for i in 0..args.len() {
+        // STORE TEXT_BYTES NOTES (ID FILE)+. A granted filename may look like an option.
+        if i >= 4 && i % 2 == 0 { continue }
+        let arg = args[i]
+        if arg == "--depth" || arg.starts_with("--depth=") { return .None }
+    }
+    .Some(Search { store, words, depth, citations })
+}
+
 priv fn answers(raw: [str]) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks }
     fails { std.sys.IoError, std.Malformed } {
     if raw.len() >= 5 && raw.len() % 2 == 1 && raw[0] == "gather" {
@@ -71,15 +105,13 @@ priv fn answers(raw: [str]) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs
         std.sys.Stdio.write_out(output)?
         return 0
     }
-    let citations: Citations = if raw.is_empty() { .Off } else {
-        match raw[0] { "--citations" => .Omitted, "--all-citations" => .All, _ => .Off }
-    }
-    let args = if citations is .Off { raw } else { raw[1..] }
-    if args.len() < 6 || (args[0] != "answers" && args[0] != "words") || args.len() % 2 != 0 {
-        std.sys.Stdio.eprintln("usage: local-search [--citations|--all-citations] (words|answers) STORE TEXT_BYTES NOTES ID FILE [ID FILE ...] < query")
+    let .Some(search) = search_args(raw) else {
+        std.sys.Stdio.eprintln("usage: local-search [--citations|--all-citations] (words|answers [--depth N]) STORE TEXT_BYTES NOTES ID FILE [ID FILE ...] < query")
         std.sys.Stdio.eprintln("Read one #tag question from stdin (up to 4,096 bytes). Grant each file by ID and relative path (up to 1 MiB per note).")
         std.sys.Stdio.eprintln("words searches every current paragraph in the granted files matching the tag. It needs no model.")
         std.sys.Stdio.eprintln("answers adds a cached local model. Its complete request must fit 8 passages and 4,096 bytes. For larger sets use words.")
+        std.sys.Stdio.eprintln("Use --depth once immediately after answers with a positive decimal rank (default 1). Keep all word matches and semantic ranks through N, including ties, before budgeting.")
+        std.sys.Stdio.eprintln("  local-search --all-citations answers --depth 2 /demo/store 64 /demo/notes 0 fern.md < query")
         std.sys.Stdio.eprintln("TEXT_BYTES limits whole passage text. Omitted matches still show source details.")
         std.sys.Stdio.eprintln("By default there is no Citation JSON. Use --citations for omitted matches only or --all-citations for shown and omitted matches.")
         std.sys.Stdio.eprintln("To read one omission separately, use its Citation with open and a current grant. Keep the first results.")
@@ -101,13 +133,14 @@ priv fn answers(raw: [str]) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs
         std.sys.Stdio.eprintln("  local-search gather /demo/store /demo/notes 0 visit.md < plan.json")
         return if raw.len() == 1 && raw[0] == "--help" { 0 } else { 2 }
     }
-    let budget = std.num.parse_u64(args[2]) ?? { return refused() }
+    let args = raw[search.store..]
+    let budget = std.num.parse_u64(args[1]) ?? { return refused() }
     let query = std.sys.Stdio.read_all_bytes(4096)?.to_str()?
-    let b = tags.browser(args[1], args[3..]) ?? { return refused() }
-    if args[0] == "words" {
+    let b = tags.browser(args[0], args[2..]) ?? { return refused() }
+    if search.words {
         let output = ""
         tags.with_words(mut b, query, budget) { rows, omitted =>
-            output = format_answers(rows, omitted, citations)
+            output = format_answers(rows, omitted, search.citations)
         } ?? { return refused() }
         std.sys.Stdio.write_out(output)?
         return 0
@@ -115,7 +148,7 @@ priv fn answers(raw: [str]) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs
     let job = tags.prepare(mut b, query) ?? { return refused() }
     let model = load() ?? .None
     let .Some(cpu) = model else {
-        std.sys.Stdio.eprintln("Cannot load the local model. Check the cache or run local-search words with the same arguments for word matches only.")
+        std.sys.Stdio.eprintln("Cannot load the local model. Check the cache or run local-search words without --depth for word matches only.")
         return 3
     }
     let (text, passages) = tags.encoding_inputs(mut b, job) ?? { return refused() }
@@ -123,9 +156,7 @@ priv fn answers(raw: [str]) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs
         std.sys.Stdio.eprintln("Cannot encode the complete search. Check the model and shorten the input.")
         return 4
     }
-    let pool = candidates(passages, e.docs, e.vectors)
-    let semantic = retrieval.Semantic { query: borrowed(e.query), documents: pool.view_of(), depth: 1 }
-    deliver(mut b, move job, .Some(move semantic), budget, citations)?
+    deliver(mut b, move job, passages, e, budget, search)?
 }
 
 priv fn source<T>(mut output: str, row: tags.Cited<T>, id: str, word: Option<u64>, meaning: Option<u64>) {
@@ -173,9 +204,11 @@ priv fn format_answers(rows: [tags.Cited<retrieval.Match>], omitted: [tags.Cited
     move output
 }
 
-priv fn deliver(mut b: tags.Browser, move job: tags.Job, semantic: Option<retrieval.Semantic>, budget: u64, citations: Citations)
+priv fn deliver(mut b: tags.Browser, move job: tags.Job, passages: [ranking.Passage], e: Encoded, budget: u64, search: Search)
     -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
-    let output = render(mut b, move job, semantic, budget, citations) catch {
+    let pool = candidates(passages, e.docs, e.vectors)
+    let semantic = retrieval.Semantic { query: borrowed(e.query), documents: pool.view_of(), depth: search.depth }
+    let output = render(mut b, move job, .Some(move semantic), budget, search.citations) catch {
         tags.ModelError.Changed | tags.ModelError.Superseded => {
             std.sys.Stdio.eprintln("The catalogue or notes changed. Reopen the permitted notes and try again.")
             return 5

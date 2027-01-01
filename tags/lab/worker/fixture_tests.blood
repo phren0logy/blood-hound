@@ -85,9 +85,21 @@ test "only explicit words delivers source text without a model" {
         assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
         assert std.sys.Stdio.Capture.stderr_text()?.contains("local-search words")
         std.sys.Stdio.Capture.feed_text("#trip pool\n")
+        assert answers(["answers", "--depth", "2", "/db", "22", "/notes", "0", "visit.md"])? == 3
+        assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+        std.sys.Stdio.Capture.feed_text("#trip pool\n")
         assert answers(["words", "/db", "22", "/notes", "0", "visit.md"])? == 0
         let out = std.sys.Stdio.Capture.stdout_text()?
         assert out.starts_with("p1 \"visit.md\" [8..30] \"Hours\"\nWord rank 1\n\"The pool opens at six.\"\nSHA-256 ")
+        std.sys.write_text("/notes/--depth=fern.md", "Pool open.")?
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.feed_text("#trip pool\n")
+        assert answers(["words", "/db", "22", "/notes", "0", "--depth=fern.md"])? == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.starts_with("p1 \"--depth=fern.md\" [0..10]")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.feed_text("#trip pool\n")
+        assert answers(["answers", "--depth", "2", "/db", "22", "/notes", "0", "--depth=fern.md"])? == 3
+        assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
     }
 }
 
@@ -261,5 +273,75 @@ test "observatory withholds a revoked trace and rechecks the first batch before 
             .WithTrace
         }
         assert revised && changed.is_none()
+    }
+}
+
+test "answer depth keeps tied alternatives and word matches within the grant" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/db")?
+        std.sys.Fs.make_dir_all("/notes")?
+        assert tags.create_store("/db") is .Created
+        std.sys.Env.Test.push_arg("--store")
+        std.sys.Env.Test.push_arg("/db")
+        std.sys.Stdio.Capture.feed_text("create 0 file local - fern\ncreate-tag 1 0 garden\ncreate 3 file local - pond\nassign 4 1 garden\nquit\n")
+        assert tags.run_cli()? == 0
+        std.sys.write_text("/notes/pond.md", "Watering outside.")?
+        std.sys.write_text("/notes/fern.md", "Use mist.\n\nTry a hose.\n\nKeep soil damp.")?
+        let raw = ["--all-citations", "answers", "--depth", "2", "/db", "64", "/notes", "0", "fern.md"]
+        let plain = ["answers", "/db", "64", "/notes", "0", "fern.md"]
+        let limited = ["--citations", "answers", "--depth", "2", "/db", "9", "/notes", "0", "fern.md"]
+        for (args, query) in [
+            (plain[..], "#garden watering"),
+            (raw[..], "#garden watering"),
+            (limited[..], "#garden watering"),
+            (plain[..], "#garden hose")
+        ] {
+            let .Some(search) = search_args(args) else { assert false; return }
+            let inputs = args[search.store..]
+            let .Some(b) = tags.browser(inputs[0], inputs[2..]) else { assert false; return }
+            let job = tags.prepare(mut b, query)?
+            let (_, passages) = tags.encoding_inputs(mut b, job)?
+            assert passages.len() == 3
+            let e = Encoded {
+                query: axis(.Query, 1.0)?, docs: documents(passages),
+                vectors: [axis(.Document, 1.0)?, axis(.Document, -1.0)?, axis(.Document, -1.0)?]
+            }
+            std.sys.Stdio.Capture.clear_stdout()
+            assert deliver(mut b, move job, passages, e, std.num.parse_u64(inputs[1])?, search)? == 0
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert out.contains("p1 \"fern.md\" [0..9] \"(unheaded)\"\nMeaning rank 1\n\"Use mist.\"")
+            assert !out.contains("pond.md")
+            if args[0] == "--citations" {
+                assert out.split("\nCitation ").len() == 3
+                assert out.contains("Omitted for budget (11 bytes needed, 0 left)\np2 \"fern.md\" [11..22]")
+                assert out.contains("Omitted for budget (15 bytes needed, 0 left)\np3 \"fern.md\" [24..39]")
+                assert !out.contains("Try a hose.") && !out.contains("Keep soil damp.")
+            } else if args[0] == "--all-citations" {
+                assert out.contains("p2 \"fern.md\" [11..22] \"(unheaded)\"\nMeaning rank 2\n\"Try a hose.\"")
+                assert out.contains("p3 \"fern.md\" [24..39] \"(unheaded)\"\nMeaning rank 2\n\"Keep soil damp.\"")
+                assert out.split("\nCitation ").len() == 4
+            } else {
+                assert !out.contains("p3 \"fern.md\"")
+                if query == "#garden hose" {
+                    assert out.contains("p2 \"fern.md\" [11..22] \"(unheaded)\"\nWord rank 1\n\"Try a hose.\"")
+                } else { assert !out.contains("p2 \"fern.md\"") }
+            }
+        }
+    }
+}
+
+test "invalid answer depth gives usage before reading a question" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        for value in ["", "0", "-1", "+1", " 2", "1.5", "2x", "18446744073709551616"] {
+            assert answers(["answers", "--depth", value.clone(), "/db", "64", "/notes", "0", "fern.md"])? == 2
+        }
+        assert answers(["answers", "--depth"])? == 2
+        assert answers(["answers", "--depth=2", "64", "/notes", "0", "fern.md"])? == 2
+        assert answers(["answers", "--depth", "2", "--depth", "3", "/db", "64", "/notes", "0", "fern.md"])? == 2
+        assert answers(["answers", "/db", "64", "/notes", "0", "fern.md", "--depth", "2"])? == 2
+        assert answers(["words", "--depth", "2", "/db", "64", "/notes", "0", "fern.md"])? == 2
+        assert answers(["--help"])? == 0
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("answers [--depth N]")
+        assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
     }
 }
