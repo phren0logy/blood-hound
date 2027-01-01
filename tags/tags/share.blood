@@ -146,8 +146,12 @@ priv fn accept(path: str, text: str, approved: str) -> Publication needs { std.s
     let .Some(c) = open_store(path) else { fail Refusal { reason: "missing or damaged catalogue" } }
     let r = received(c, text)?
     if r.code != approved { fail Refusal { reason: "the file or your tags changed; review it again" } }
-    if r.after.revision == c.revision { return .Saved }
-    publish(path, r.after)
+    if r.after.revision != c.revision { return publish(path, r.after) }
+    // A previous rename can be visible even if its directory flush failed.
+    // Confirm the reviewed image under the same lock without replacing it.
+    let dir = std.path.parent(path) ?? { return .Uncertain }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir)) ?? { return .Uncertain }
+    .Saved
 }
 
 // The complete file appears under its name or not at all, readable only by its

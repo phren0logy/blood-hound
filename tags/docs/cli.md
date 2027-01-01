@@ -217,8 +217,12 @@ saved
   twice does no harm. The second review says `nothing new`.
 - If the file was made by a different version of Hound, the refusal often says so and what to do.
   Use the same version on both devices and make the file again. Hound does not convert old files.
-- A refusal exits 5, says why on stderr and prints nothing else. If a save may not
-  have finished, run `--receive` again. It says `nothing new` if it did.
+- A refusal exits 5, says why on stderr and leaves stdout empty. If a save may
+  not have finished, run `--receive` again with the same file. `nothing new`
+  means Hound can read the changes, even if the directory flush failed.
+  Review the result and, if you approve, run `--accept` with the code from
+  that review. For a duplicate, this retries the flush without rewriting
+  the catalogue. Only `saved` confirms the save.
 
 The file is plain text, and tag names can be private. The code catches changes,
 not impostors: accept files only from your own devices. There is no undo.

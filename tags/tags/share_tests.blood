@@ -91,6 +91,75 @@ test "tags made separately with one name join, and a received merge is shown bef
     }
 }
 
+test "a duplicate acceptance stays uncertain until the catalogue directory flush succeeds" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        device("/pier", 41, ["create 0 file local - tide", "create-tag 1 0 reed"])?
+        device("/pond", 42, [])?
+        let file = sent("/pier", "reed")?
+        let first = run("--receive /pond", file)?
+        assert first.starts_with("new tag reed\ncode ")
+        let warning = "the save may not have finished; run --receive again to check\n"
+        provide { StopDirectoryFlush } {
+            assert run("--accept /pond ${code_of(first)}", file, 5)? == warning
+        }
+        let visible = std.sys.Fs.read("/pond/catalogue.fibril")?
+        assert store("/pond").revision == 1
+
+        // A review sees the rename. Neither retry should replace the file.
+        provide { StopRename } {
+            let review = run("--receive /pond", file)?
+            assert review.starts_with("nothing new\ncode ") && code_of(review) != code_of(first)
+            provide { StopDirectoryFlush } {
+                assert run("--accept /pond ${code_of(review)}", file, 5)? == warning
+            }
+            assert std.sys.Fs.read("/pond/catalogue.fibril")? == visible && store("/pond").revision == 1
+            let retry = run("--receive /pond", file)?
+            assert retry == review
+            assert run("--accept /pond ${code_of(retry)}", file)? == "saved\n"
+            assert std.sys.Fs.read("/pond/catalogue.fibril")? == visible && store("/pond").revision == 1
+        }
+
+        // The file is still a duplicate, but the approval predates a local edit.
+        let stale = code_of(run("--receive /pond", file)?)
+        let pond = store("/pond")
+        assert command(mut pond, "create 1 file local - lily") == "created #0"
+        assert publish("/pond/catalogue.fibril", pond) == .Saved
+        let edited = std.sys.Fs.read("/pond/catalogue.fibril")?
+        provide { StopDirectoryFlush } {
+            assert run("--accept /pond $stale", file, 5)?.contains("review it again")
+        }
+        assert std.sys.Fs.read("/pond/catalogue.fibril")? == edited
+    }
+}
+
+test "picker approval of a visible receipt stays unknown while the directory flush fails" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        device("/pier", 51, ["create 0 file local - tide", "create-tag 1 0 reed"])?
+        device("/pond", 52, [])?
+        std.sys.write_text("/reed.txt", sent("/pier", "reed")?)?
+        let .Some(b) = browser("/pond", []) else { assert false; return }
+        let .Ok(first) = incoming(mut b, "/reed.txt") else { assert false; return }
+        provide { StopDirectoryFlush } {
+            let (outcome, _) = approve(mut b, first)
+            assert outcome == .Unknown
+        }
+        let visible = std.sys.Fs.read("/pond/catalogue.fibril")?
+        let .Some(reopened) = browser("/pond", []) else { assert false; return }
+        let .Ok(review) = incoming(mut reopened, "/reed.txt") else { assert false; return }
+        assert review.review == "nothing new"
+        provide { StopDirectoryFlush } {
+            let (outcome, said) = approve(mut reopened, review)
+            assert outcome == .Unknown && said.status == "The save may not have finished"
+            assert said.help == "Open the file again to check."
+        }
+        assert std.sys.Fs.read("/pond/catalogue.fibril")? == visible && store("/pond").revision == 1
+        let .Ok(retry) = incoming(mut reopened, "/reed.txt") else { assert false; return }
+        let (outcome, said) = approve(mut reopened, retry)
+        assert outcome == .Done && said.status == "Tags saved"
+        assert std.sys.Fs.read("/pond/catalogue.fibril")? == visible && store("/pond").revision == 1
+    }
+}
+
 test "a changed file, tag or catalogue needs a new review and changes nothing" {
     provide { std.sys.MemFs, std.sys.Random.Fixed } {
         device("/a", 11, ["create 0 file local - one", "create-tag 1 0 home"])?
