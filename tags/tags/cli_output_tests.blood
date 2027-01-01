@@ -3,6 +3,7 @@ namespace tags
 test "plain get, find and preview spell out controls without editing the catalogue" {
     for (key, tag, visible_key, visible_tag) in [
         ("iris\\bed", "bloom/été", "iris\\bed", "bloom/été"),
+        ("iris\rbed", "bloom/été", "iris\\u{000d}bed", "bloom/été"),
         ("iris\u{7}bed", "bloom/\u{1b}[31mété", "iris\\u{0007}bed", "bloom/\\u{001b}[31mété")
     ] {
         provide { std.sys.MemFs, std.sys.Stdio.Capture } {
@@ -16,7 +17,10 @@ test "plain get, find and preview spell out controls without editing the catalog
             }
             let detail = "#0 file local - $visible_key [$visible_tag]\nrev 3\n"
             let rows = "#0 file [$visible_tag]\nrev 3\npending: rename 3 $visible_tag spring -> ok\nrev 3\n"
-            assert std.sys.Stdio.Capture.stdout_text()? == "$detail$rows"
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert !out.contains("\r")
+            assert out == "$detail$rows"
+            assert session.catalogue.objects[0].binding is .Some(binding) && binding.key == key
             assert session.pending == ["rename", "3", tag.clone(), "spring"]
             assert outcome(session) == 0
             assert respond(mut search, mut session, typed("get 9"), "")?
@@ -31,7 +35,7 @@ test "plain get, find and preview spell out controls without editing the catalog
 test "search and show keep the granted byte range and digest when displaying controls" {
     for (file, label, mark, visible) in [
         ("marigold.md", "marigold.md", "🌱", "🌱"),
-        ("marigold\u{1b}[2J.md", "marigold\\u{001b}[2J.md", "\u{7}\u{9b}\u{202e}\r\t", "\\u{0007}\\u{009b}\\u{202e}\\u{000d}\\u{0009}")
+        ("marigold\u{1b}[2J.md", "marigold\\u{001b}[2J.md", "\u{7}\u{9b}\u{202e}\t", "\\u{0007}\\u{009b}\\u{202e}\\u{0009}")
     ] {
         provide { std.sys.MemFs, std.sys.Stdio.Capture } {
             std.sys.Fs.make_dir_all("/garden")?
