@@ -42,6 +42,35 @@ test "desktop lookup separates tags from grants and rechecks each preview" {
     }
 }
 
+test "pasted tag markers stop before ranking and preserve spaces inside exact names" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/db")?
+        std.sys.write_text("/db/rope.md", "pier rope")?
+        std.sys.write_text("/db/bell.md", "pier bell")?
+        let c = notes_catalogue()
+        let wide = std.text.from_scalar(0x3000)
+        assert command(mut c, "create-tag 4 0 sea") == "ok"
+        assert command(mut c, "create-tag 6 1 sea${wide}pier") == "ok"
+        assert publish("/db/catalogue.fibril", c) == .Saved
+        let .Some(b) = browser("/db", ["/db", "0", "rope.md", "1", "bell.md"]) else { assert false; return }
+        assert shown(lookup(mut b, " #sea pier ")) == ["rope.md: pier rope"]
+        assert shown(lookup(mut b, "#sea${wide}pier")) == ["file: home, sea${wide}pier"]
+        assert shown(lookup(mut b, "#sea${wide}pier pier")) == ["bell.md: pier bell"]
+        for marker in ["${wide}#", "＃", "﹟", " ${wide}\t＃", "${std.text.from_scalar(0xa0)}#", "${std.text.from_scalar(0x200b)}#"] {
+            assert lookup(mut b, "pier #sea").passages == 2
+            let before = b.search.generation
+            let pasted = "${marker}sea pier"
+            let result = lookup(mut b, pasted)
+            // Invalidate the earlier previews once. Starting a ranking request would advance again.
+            assert b.search.generation == before + 1
+            assert result.rows.is_empty() && result.passages == 0 && !result.suggestions
+            assert read_passage(mut b, 1).is_none() && read_passage(mut b, 2).is_none()
+            assert (try prepare(mut b, pasted)) is .Err(.Unsupported)
+        }
+        assert open_store("/db/catalogue.fibril") == .Some(c)
+    }
+}
+
 test "reviewed removal invalidates a desktop passage before opening it" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/db")?

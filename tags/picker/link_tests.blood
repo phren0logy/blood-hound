@@ -31,6 +31,41 @@ priv fn row(p: State) -> str {
     if p.cursor < r.rows.len() { "${row_id(r.rows[p.cursor])} ${row_label(r.rows[p.cursor])}".trim() } else { "" }
 }
 
+test "pasted tag markers cannot expose other notes or leave a passage open" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/db")?
+        std.sys.write_text("/db/basin.md", "sink here")?
+        std.sys.write_text("/db/cove.md", "sink elsewhere")?
+        seed("create 0 file local - basin\ncreate 1 file local - cove\ncreate-tag 2 0 home\ncreate-tag 4 1 away")?
+        let store = std.sys.Fs.read("/db/catalogue.fibril")?
+        let b = tags.browser("/db", ["/db", "0", "basin.md", "1", "cove.md"])
+        let p = State { active: true, notes: true }
+        for pasted in ["${std.text.from_scalar(0x3000)}#home sink", "＃home sink"] {
+            let _ = act(mut p, .Changed("sink"))
+            let _ = act(mut p, .Accept)
+            assert settle(mut p, mut b)
+            assert p.results is .Some(all) && all.passages == 2 && all.rows[1].links == ["away"]
+            let _ = act(mut p, .Pick(1))
+            let _ = act(mut p, .Accept)
+            assert settle(mut p, mut b) && (p.preview ?? "").ends_with("sink elsewhere")
+            let _ = act(mut p, .Changed(pasted.clone()))
+            let _ = act(mut p, .Accept)
+            assert settle(mut p, mut b)
+            assert p.results is .Some(blocked) && blocked.rows.is_empty() && blocked.passages == 0
+            assert notice(p) is .Some((title, help)) && title == "Check the tag marker" && help.contains("#tag") && help.contains("words")
+            assert p.preview.is_none() && !can_preview(p) && links(p).is_empty()
+            let .Some(checked) = std.mem.take(mut b) else { assert false; return }
+            assert tags.read_passage(mut checked, 1).is_none() && tags.read_passage(mut checked, 2).is_none()
+            b = .Some(move checked)
+            let _ = act(mut p, .Changed("#home sink"))
+            let _ = act(mut p, .Accept)
+            assert settle(mut p, mut b)
+            assert p.results is .Some(home) && home.passages == 1 && home.rows.len() == 1 && home.rows[0].text == "sink here"
+        }
+        assert std.sys.Fs.read("/db/catalogue.fibril")? == store
+    }
+}
+
 test "a tag link opens the tag and Escape returns to the same row" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/db")?
@@ -382,6 +417,16 @@ test "opening an imported tag with a space from a suggestion preserves exact sco
         let _ = act(mut q, .Follow(0))
         assert settle(mut q, mut b2)
         assert q.query == "#sea pier" && q.results is .Some(linked_pier) && linked_pier.passages == 0 && linked_pier.rows.len() == 1
+        assert row(q) == "#2 draft · sea, sea pier"
+        let _ = act(mut q, .Changed(""))
+        let _ = act(mut q, .Accept)
+        assert settle(mut q, mut b2)
+        let _ = act(mut q, .Pick(1))
+        assert row(q) == "#sea pier"
+        let _ = act(mut q, .Accept)
+        assert settle(mut q, mut b2)
+        assert q.results is .Some(listed) && listed.passages == 0 && row(q) == "#2 draft · sea, sea pier" && listed.rows.len() == 1
+        assert act(mut q, .Dismiss) == .None && settle(mut q, mut b2) && row(q) == "#sea pier"
         assert std.sys.Fs.read("/db/catalogue.fibril")? == assigned_store
     }
 }

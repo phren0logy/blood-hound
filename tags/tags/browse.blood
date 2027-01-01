@@ -188,6 +188,17 @@ priv fn suggested_tags(c: Catalogue, prefix: str) -> Vec<Row> {
     rows
 }
 
+// After the ASCII # syntax has been ruled out, check only the first visible
+// character. Never trim or fold characters inside a tag name.
+priv fn ambiguous_tag_marker(query: str) -> bool {
+    for c in query.chars() {
+        if std.text.is_whitespace(c) || std.text.is_term_hazard(c) || hidden_control(c, true) ||
+            c == 0x200c || c == 0x200d { continue }
+        return c == '#' || c == '＃' || c == '﹟'
+    }
+    false
+}
+
 pub fn lookup(mut b: Browser, text: str) -> Results needs { std.sys.Fs } {
     invalidate(mut b.search)
     if !current(mut b) { return changed(b) }
@@ -199,6 +210,8 @@ pub fn lookup(mut b: Browser, text: str) -> Results needs { std.sys.Fs } {
         if !valid(path) { return Results { status: "Type a tag after #", help: "For example, #home or #home sink." } }
         scope = .Tagged(move path)
         query = query[end..].trim()
+    } else if ambiguous_tag_marker(query) {
+        return Results { status: "Check the tag marker", help: "Retype the exact #tag, then a space and your words." }
     }
     if query.is_empty() && scope is .All {
         let result = Results { status: "" }
