@@ -43,23 +43,43 @@ priv fn markdown(object: str, relative: str, raw: str, proposal_root: bool = fal
         if raw.contains(label) || relative.contains(label) { return note }
     }
     let lines = raw.split("\n")
-    if fenced(lines) { return note }
+    if needs_review(lines) { return note }
     let .Some((lifecycle, first)) = front_matter(lines) else { return note }
     note.lifecycle = move lifecycle
     if note.lifecycle == "Current" { collect(mut note, raw, lines, first) }
     note
 }
 
-// Check before collecting any headings, including ones before a fence.
-// Front matter must open on the first line.
-priv fn fenced(lines: Vec<str>) -> bool {
+// Inspect only the margin for hidden markers. Leave the original bytes
+// and spaces inside a thematic rule like "- - -" alone.
+priv fn skip_blank_prefix(text: str) -> view str from { text } {
+    for (at, c) in text.char_indices() {
+        if std.text.is_whitespace(c) || std.text.is_term_hazard(c) || hidden_control(c, true) { continue }
+        if c != 0x200c && c != 0x200d { return text[at..] }
+    }
+    text[text.len()..]
+}
+
+// Check the whole note before collecting even the first heading.
+priv fn needs_review(lines: Vec<str>) -> bool {
     let leading = true
     for i in 0..lines.len() {
-        let text = lines[i].trim()
+        let line = lines[i]
+        // Splitting on LF leaves the CR of CRLF only at the end of a nonfinal part.
+        if (try line.find("\r")) is .Ok(at) {
+            if i + 1 == lines.len() || at + 1 != line.len() { return true }
+        }
+        let trimmed = line.trim_view()
+        let text = skip_blank_prefix(trimmed)
         if text.is_empty() { continue }
-        if leading && i > 0 && text == "---" { return true }
-        leading = false
         if text.starts_with("```") || text.starts_with("~~~") { return true }
+        // A separator alone can be a heading underline. Either edge is enough.
+        if text == "<<<<<<<" || text.starts_with("<<<<<<< ") ||
+            text == ">>>>>>>" || text.starts_with(">>>>>>> ") { return true }
+        if !leading { continue }
+        leading = false
+        if i == 0 && trimmed == "---" { continue }
+        if text.starts_with("---") && skip_blank_prefix(text[3..]).is_empty() { return true }
     }
     false
 }
