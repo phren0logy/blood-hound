@@ -1,5 +1,18 @@
 # Hound tags verification ledger
 
+## Retry a search with omissions
+
+**Observed** on the change based on `61b9e97` with Blood 0.0.29
+(`60aab0c7`). The [three-passage worker test](lab/worker/fixture_tests.blood)
+shows the 18-byte passage at a budget of 20. Retrying with 31 shows
+only the 28-byte passage. At 58 bytes the 13-byte passage is still
+omitted. All three fit at 59 with the same inputs, permissions, ranks
+and cutoff. Passing one extra byte to word search made the new test fail.
+The [open checks](lab/worker/open_tests.blood) still cover reading one
+omission with a fresh grant and refusing a stale citation before output.
+This fixture uses word search and evidence from the shared byte selection
+rule. It covers the ranked occurrences within that search.
+
 ## Word matches beyond a model request
 
 **Observed** on the change based on `7f5c150` with Blood 0.0.29

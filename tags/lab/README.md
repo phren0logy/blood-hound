@@ -190,6 +190,25 @@ towel sentence invalidates the reference to the hours.
 
 ### Check other matches
 
+For one omission, use `--citations` at the original budget to get its
+`Citation` JSON, then use [`open` with a current grant](#search-a-tag-and-read-a-passage).
+This reads the passage separately and keeps your first results in place.
+
+For every ranked occurrence in one result, repeat the same search with
+the same inputs, permissions, ranks and cutoff. Set `TEXT_BYTES` to
+the sum of whole UTF-8 passage lengths for every shown and omitted
+occurrence, once each. Subtract the start from the end of each checked
+byte range or use the original passage length. Leave out JSON encoding,
+labels and other output.
+
+In the [bell example](worker/fixture_tests.blood), the ranked passages
+for “bell gong peal” are “Bell gong peal by the café.” (28 bytes), “Bell gong at dusk.”
+(18 bytes) and “Bell at noon.” (13 bytes). With 20 bytes, the dusk match
+fits and the noon line reports 13 needed, 2 left. Adding that 11-byte
+shortfall gives 31 bytes. The first passage now fits and leaves 3 bytes,
+so dusk disappears and noon is still omitted. At 58 bytes, noon still
+falls one byte short. At 59 bytes (28 + 18 + 13), all three fit.
+
 In the [ferry example](worker/fixture_tests.blood), two notices tie for
 first place. A 12-byte search shows “Ferry runs.” and points to the Dock
 section in `radio.md` at bytes 7 through 33. Open that revision or repeat

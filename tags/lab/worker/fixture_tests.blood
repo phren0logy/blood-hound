@@ -169,6 +169,42 @@ test "a ferry cancellation outside the budget still has a source to open" {
     }
 }
 
+test "full retry needs the sum of all ranked passage bytes" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/db")?
+        std.sys.Fs.make_dir_all("/notes")?
+        std.sys.write_text("/notes/chimes.md", "Bell gong peal by the café.\n\nBell gong at dusk.\n\nBell at noon.\n")?
+        assert tags.create_store("/db") is .Created
+        std.sys.Env.Test.push_arg("--store")
+        std.sys.Env.Test.push_arg("/db")
+        std.sys.Stdio.Capture.feed_text("create 0 file local - chimes\ncreate-tag 1 0 recital\nquit\n")
+        assert tags.run_cli()? == 0
+
+        let args = ["words", "/db", "20", "/notes", "0", "chimes.md"]
+        for (budget, first, second, third) in [
+            ("20", false, true, false),
+            ("31", true, false, false),
+            ("58", true, true, false),
+            ("59", true, true, true)
+        ] {
+            args[2] = budget.clone()
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.feed_text("#recital bell gong peal\n")
+            assert answers(args)? == 0
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert out.contains("p1 \"chimes.md\" [0..28] \"(unheaded)\"\nWord rank 1\n")
+            assert out.contains("p2 \"chimes.md\" [30..48] \"(unheaded)\"\nWord rank 2\n")
+            assert out.contains("p3 \"chimes.md\" [50..63] \"(unheaded)\"\nWord rank 3\n")
+            assert out.contains("\"Bell gong peal by the café.\"") == first
+            assert out.contains("\"Bell gong at dusk.\"") == second
+            assert out.contains("\"Bell at noon.\"") == third
+            if budget == "20" { assert out.contains("Omitted for budget (13 bytes needed, 2 left)\np3 ") }
+            if budget == "58" { assert out.contains("Omitted for budget (13 bytes needed, 12 left)\np3 ") }
+            if budget == "59" { assert !out.contains("Omitted for budget") }
+        }
+    }
+}
+
 priv const REUNITED: str = "question-base\nquestion-laptop\nquestion-office\nreport\ncommand\nlamp\nmanual\ncamera\nmaintenance\nconsensus\n"
 
 test "observatory requires producer success and the exact complete delivery before seeking access" {

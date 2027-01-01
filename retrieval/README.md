@@ -38,6 +38,20 @@ ID, both optional ranks, the passage length in `text_bytes` and the
 `remaining_bytes` when it was skipped. It contains no passage text.
 Use the same request-local source map and access checks for both lists.
 
+To inspect one omission separately, use its checked citation with a
+current source grant, as in [Hound’s open command](../tags/lab/README.md#search-a-tag-and-read-a-passage).
+Keep the first results while reading that passage.
+
+To fit every ranked occurrence in one retry, keep the inputs, permissions,
+ranks and cutoff the same. Set `text_bytes` to the sum of whole UTF-8
+passage lengths across both lists, counting each occurrence once. Use
+original passage lengths or subtract the start from the end of each
+checked byte range. JSON-encoded text and output formatting take separate
+space. A larger budget can let an earlier passage take the space used by
+a previously shown match. The shortfall shown for one omission measures
+only the point where that passage was skipped and can be too small for
+a retry. See the [three-passage example](../tags/lab/README.md#check-other-matches).
+
 For example, a [ferry search](../tags/lab/worker/fixture_tests.blood)
 with 12 bytes returns “Ferry runs.” A second notice needs 27 bytes and
 only one remains. Open its source or rerun with 38 bytes to read the
