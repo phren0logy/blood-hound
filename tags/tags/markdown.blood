@@ -50,14 +50,14 @@ priv fn markdown(object: str, relative: str, raw: str, proposal_root: bool = fal
     note
 }
 
-// Only check the margins of a possible delimiter. Spaces inside a
-// thematic rule like "- - -" must keep the dashes separate.
-priv fn looks_blank(text: str) -> bool {
-    for c in text.chars() {
+// Inspect only the margin for hidden markers. Leave the original bytes
+// and spaces inside a thematic rule like "- - -" alone.
+priv fn skip_blank_prefix(text: str) -> view str from { text } {
+    for (at, c) in text.char_indices() {
         if std.text.is_whitespace(c) || std.text.is_term_hazard(c) || hidden_control(c, true) { continue }
-        if c != 0x200c && c != 0x200d { return false }
+        if c != 0x200c && c != 0x200d { return text[at..] }
     }
-    true
+    text[text.len()..]
 }
 
 // Check the whole note before collecting even the first heading.
@@ -69,18 +69,17 @@ priv fn needs_review(lines: Vec<str>) -> bool {
         if (try line.find("\r")) is .Ok(at) {
             if i + 1 == lines.len() || at + 1 != line.len() { return true }
         }
-        let text = line.trim()
+        let trimmed = line.trim_view()
+        let text = skip_blank_prefix(trimmed)
         if text.is_empty() { continue }
         if text.starts_with("```") || text.starts_with("~~~") { return true }
         // A separator alone can be a heading underline. Either edge is enough.
         if text == "<<<<<<<" || text.starts_with("<<<<<<< ") ||
             text == ">>>>>>>" || text.starts_with(">>>>>>> ") { return true }
-        if !leading || looks_blank(text) { continue }
+        if !leading { continue }
         leading = false
-        if i == 0 && text == "---" { continue }
-        if (try text.find("---")) is .Ok(at) {
-            if looks_blank(text[..at]) && looks_blank(text[at+3..]) { return true }
-        }
+        if i == 0 && trimmed == "---" { continue }
+        if text.starts_with("---") && skip_blank_prefix(text[3..]).is_empty() { return true }
     }
     false
 }

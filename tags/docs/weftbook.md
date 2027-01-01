@@ -39,10 +39,15 @@ Start front matter on the first line. A blank line before the opening
 space hiding that delimiter keeps the entire note in Review. Use LF or
 CRLF for line breaks. A lone carriage return also triggers Review.
 
-Resolve merge markers before using a note as evidence. A line beginning
-with `<<<<<<<` or `>>>>>>>` after trimming, alone or followed by a space
-and a label, keeps even the paragraphs above it in Review. A heading
-underline such as `=======` or a spaced rule like `- - -` is fine on its own.
+When checking for code fences and merge markers, the reader skips spaces
+and hidden characters at the start of each line. Three backticks or tildes
+there keep the whole note in Review even if the fence never closes. This
+keeps example headings out of link targets and search results.
+
+Resolve merge markers before using a note as evidence. Either `<<<<<<<`
+or `>>>>>>>` at the start of a line, alone or followed by a space and a
+label, keeps even the paragraphs above it in Review. A heading underline
+such as `=======` or a spaced rule like `- - -` is fine on its own.
 
 Describe which files and results were checked. Inspect other pages and
 tied alternatives before claiming agreement. A miss says nothing about

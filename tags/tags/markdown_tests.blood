@@ -255,14 +255,48 @@ test "Weftbook keeps spaced thematic rules and heading underlines searchable" {
 }
 
 test "Weftbook holds either edge of a merge even without the matching marker" {
-    for marker in ["<<<<<<< left", ">>>>>>> right", "<<<<<<<", ">>>>>>>"] {
+    for marker in ["<<<<<<< left", ">>>>>>> right", "<<<<<<<", ">>>>>>>", "\u{200b}<<<<<<< left", "\u{a0}>>>>>>> right"] {
         let note = markdown("x", "Beds.md", "# Beds\nmulch\n\n$marker\niris")
         assert note.lifecycle == "Review" && note.headings.is_empty() && note.sections.is_empty()
     }
 }
 
+test "Weftbook invisible prefixes cannot expose fenced examples as passages or link targets" {
+    provide { std.sys.MemFs } {
+        let c = notes_catalogue()
+        assert command(mut c, "assign 4 0 home") == "ok"
+        std.sys.Fs.make_dir_all("/loom")?
+        assert publish("/loom/catalogue.fibril", c) == .Saved
+        let guide = "Linen [[Sample#Pattern]]"
+        std.sys.write_text("/loom/Guide.md", guide)?
+        for fence in ["```", "~~~"] {
+            for end in ["\n\u{200b}$fence", ""] {
+                let raw = "# Loom\nshuttle\n\n\u{200b}${fence}md\n# Pattern\nherringbone$end"
+                std.sys.write_text("/loom/Sample.md", raw)?
+                let .Some(b) = browser("/loom", ["/loom", "0", "Sample.md", "1", "Guide.md"]) else { assert false; return }
+                let found = lookup(mut b, "#home herringbone shuttle")
+                assert !found.refused && found.passages == 0
+                assert read_passage(mut b, 1).is_none()
+                assert lookup(mut b, "#home linen").passages == 1
+                assert (read_passage(mut b, 1) ?? "").ends_with("$guide · Link unresolved")
+                assert prepare(mut b, "#home linen")?.input == "linen\np1 $guide\n"
+                let note = b.search.notes[0]
+                assert note.lifecycle == "Review" && note.headings.is_empty() && note.sections.is_empty()
+                assert note.digest == std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(raw)))
+                assert std.sys.Fs.read_text("/loom/Sample.md")? == raw
+                assert std.sys.Fs.read_text("/loom/Guide.md")? == guide
+            }
+        }
+    }
+}
+
 test "fenced headings do not become link targets or passages" {
     for fence in ["```", "~~~"] {
+        let ordinary = "\u{200b}Weave $fence in linen\r\n\u{a0}thread"
+        let current = markdown("x", "Try.md", ordinary)
+        assert current.lifecycle == "Current" && current.sections[0].text == ordinary
+        let hidden = markdown("x", "Try.md", "linen\r\n \u{a0}\u{200b} $fence\r\n# Pattern\r\nthread")
+        assert hidden.lifecycle == "Review" && hidden.sections.is_empty() && hidden.headings.is_empty()
         let note = markdown("x", "Try.md", "# Real\ntext\n  ${fence}md\n# False\ncopper\n$fence")
         assert note.lifecycle == "Review" && note.headings.is_empty() && note.sections.is_empty()
     }
