@@ -507,6 +507,16 @@ and `· More links unchecked` in note text and relative paths. Keep matches
 in Review before extracting any passages. This limited rule covers exact
 labels only. It does not establish authenticity of arbitrary rendered text.
 
+### Word search over tagged notes
+
+The [word-only caller](lab/README.md#search-a-tag-and-read-a-passage)
+selects the complete tagged scope and calls retrieval directly. Keep
+the catalogue handle with each location when selecting a granted note.
+This lets the synchronous search cite every match without scanning the
+grant list and note again for each paragraph. Check the request and
+whole sources before releasing either matches or budget omissions.
+Only model jobs need to fit the worker message.
+
 ### User-requested local ranking
 
 Keep model assets and dependencies in a separately locked worker. The

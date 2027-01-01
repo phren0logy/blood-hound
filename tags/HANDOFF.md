@@ -4,6 +4,13 @@ Use the [Hound workspace](../README.md#verify-one-component) for setup and check
 The [component guide](README.md) describes the interface. The [earlier results](CLAIMS.md)
 apply to the revisions and compiler versions named there.
 
+Use [`tags.with_words`](tags/answers.blood) for full tagged word search.
+[`local-search words`](lab/README.md#search-a-tag-and-read-a-passage)
+now searches past paragraph eight and the model’s byte limit. Keep
+`tags.prepare` for bounded jobs, including `local-search answers`.
+Both paths share selection, ranking, citation and final revision checks.
+The text budget still excludes source details and omission lines.
+
 The [answer callback](tags/answers.blood) keeps the source fields on each
 row. Call `tags.citation(row)` or request `--citations` for a search to
 [open one skipped paragraph](lab/README.md#search-a-tag-and-read-a-passage)

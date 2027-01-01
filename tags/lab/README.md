@@ -85,9 +85,14 @@ printf '#trip pool\n' |
   ./build/local-search words "$demo/store" 22 "$demo/notes" 0 visit.md 1 other.md
 ```
 
-The command reads one `#tag question` from standard input. After the store
-and text budget, give the notes directory and one local handle and relative
-filename per grant. The answer shows “The pool opens at six.” under “Hours”
+The command reads one `#tag question` from standard input, up to 4,096
+bytes including any final newline. After the store and text budget, give
+the notes directory and one local handle and relative filename per grant.
+Each note can be up to 1 MiB. `words` searches every current paragraph in
+the granted files matching the tag. Even if only paragraph nine matches,
+you can read it with a budget just large enough for that paragraph.
+
+The example shows “The pool opens at six.” under “Hours”
 in `visit.md`, from byte 8 up to but excluding byte 30. It includes the
 whole-file SHA-256 so you can check the revision. Strings are JSON quoted.
 Changing 22 to 21 leaves out the whole passage. You still see its source,
@@ -208,10 +213,14 @@ passages. Choose `words` explicitly to search without the model.
 The [answers command](worker/answers.blood) combines word matches with the
 highest semantic rank, including ties. Rank is relative to the permitted
 notes. Check the source before relying on it. The text budget excludes
-labels, quotes and source details. The existing limits of eight passages
-and 4,096 input bytes apply. Both modes recheck access before delivering
-results. The CPU path also checks after loading the model. On a change, reopen the permitted
-notes and start a fresh search.
+labels, quotes and source details. The complete model request, including
+the question, passage IDs, text and separators, must fit 4,096 bytes and
+contain at most eight passages. If either limit is exceeded, `answers`
+exits 5 before loading the model. Use `words` to search the same files
+by word. Reducing the output budget cannot shrink the model request.
+Both modes recheck access before delivering results. The CPU path also
+checks after loading the model. On a change, reopen the permitted notes
+and start a fresh search.
 
 With no arguments the worker still reads the picker's request and writes
 only scores. Ordinary word search never loads the model.

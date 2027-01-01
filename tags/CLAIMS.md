@@ -1,5 +1,30 @@
 # Hound tags verification ledger
 
+## Word matches beyond a model request
+
+**Observed** on the change based on `7f5c150` with Blood 0.0.29
+(`60aab0c7`). The original `local-search words` exited 5 for both
+invented notes. With the same 13-byte question and a six-byte budget,
+the new binary returned “Café.” from paragraph nine at `[52..58]` and
+from paragraph two at `[4098..4104]` after 4,096 bytes of unrelated
+text and a blank line. A granted file outside the tag also contained
+the word and stayed out. At five bytes the ninth match kept its citation
+and omitted the whole paragraph. A short example with a tie and one
+omission matched the original output byte for byte in all three citation
+modes. A 4,096-byte question passed and one more byte left stdout empty.
+
+With an empty model cache, both oversized `answers` requests exited 5
+with empty stdout. The short one reached model loading and exited 3.
+The [worker test](lab/worker/fixture_tests.blood) caught allowing a ninth
+passage into the model request. The [access test](tags/answers_tests.blood)
+withheld results after a change to another paragraph and withheld an
+omission after revocation. Skipping the final check failed that test.
+
+A fresh clone passed 15 focused native tests and the tags workflow
+with 267 tests, seeded VM checks, builds and process drills. No model
+ran. These examples do not bound memory use for large result sets.
+The text budget excludes citations and other source details.
+
 ## Selecting a shown match for Gather
 
 **Observed** on the change based on `3422381` with Blood 0.0.29

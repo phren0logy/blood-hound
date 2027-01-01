@@ -32,7 +32,7 @@ priv struct Gather {
 priv fn gather(args: [str]) -> Option<str> needs { std.sys.Stdio, std.sys.Fs } {
     let raw = std.sys.Stdio.read_all_bytes(65536) ?? { return .None }
     let plan = std.json.decode_bytes<Gather>(raw) ?? { return .None }
-    // Keep the same passage bound as a local search, including repeated selections.
+    // Repeated selections count toward the eight-citation preview limit.
     if plan.task.trim().is_empty() || plan.constraints.trim().is_empty() ||
         plan.gaps.trim().is_empty() || plan.return_to.trim().is_empty() ||
         plan.citations.is_empty() || plan.citations.len() > 8 { return .None }
@@ -77,7 +77,10 @@ priv fn answers(raw: [str]) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs
     let args = if citations is .Off { raw } else { raw[1..] }
     if args.len() < 6 || (args[0] != "answers" && args[0] != "words") || args.len() % 2 != 0 {
         std.sys.Stdio.eprintln("usage: local-search [--citations|--all-citations] (words|answers) STORE TEXT_BYTES NOTES ID FILE [ID FILE ...] < query")
-        std.sys.Stdio.eprintln("Read one #tag question from stdin. TEXT_BYTES limits whole passage text. Omitted matches still show source details.")
+        std.sys.Stdio.eprintln("Read one #tag question from stdin (up to 4,096 bytes). Grant each file by ID and relative path (up to 1 MiB per note).")
+        std.sys.Stdio.eprintln("words searches every current paragraph in the granted files matching the tag. It needs no model.")
+        std.sys.Stdio.eprintln("answers adds a cached local model. Its complete request must fit 8 passages and 4,096 bytes. For larger sets use words.")
+        std.sys.Stdio.eprintln("TEXT_BYTES limits whole passage text. Omitted matches still show source details.")
         std.sys.Stdio.eprintln("By default there is no Citation JSON. Use --citations for omitted matches only or --all-citations for shown and omitted matches.")
         std.sys.Stdio.eprintln("  local-search --all-citations words /demo/store 22 /demo/notes 0 visit.md < query")
         std.sys.Stdio.eprintln("       local-search open [--headings] STORE NOTES ID FILE < citation.json")
@@ -96,8 +99,15 @@ priv fn answers(raw: [str]) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs
     let budget = std.num.parse_u64(args[2]) ?? { return refused() }
     let query = std.sys.Stdio.read_all_bytes(4096)?.to_str()?
     let b = tags.browser(args[1], args[3..]) ?? { return refused() }
+    if args[0] == "words" {
+        let output = ""
+        tags.with_words(mut b, query, budget) { rows, omitted =>
+            output = format_answers(rows, omitted, citations)
+        } ?? { return refused() }
+        std.sys.Stdio.write_out(output)?
+        return 0
+    }
     let job = tags.prepare(mut b, query) ?? { return refused() }
-    if args[0] == "words" { return deliver(mut b, move job, .None, budget, citations)? }
     let model = load() ?? .None
     let .Some(cpu) = model else {
         std.sys.Stdio.eprintln("Cannot load the local model. Check the cache or run local-search words with the same arguments for word matches only.")
@@ -131,23 +141,30 @@ priv fn render(mut b: tags.Browser, move job: tags.Job, semantic: Option<retriev
     -> str needs { std.sys.Fs } fails { tags.ModelError } {
     let output = ""
     tags.with_answers(mut b, move job, semantic, budget) { rows, omitted =>
-        if rows.is_empty() && omitted.is_empty() { output.push("No matches in the searched passages.\n") }
-        for row in rows {
-            let p = row.hit.passage
-            source(mut output, row, p.id, row.hit.word_rank, row.hit.semantic_rank)
-            output.push("${std.json.encode(p.text)}\n")
-            revision(mut output, row, citations is .All)
-        }
-        for row in omitted {
-            let gap = row.hit
-            output.push("Omitted for budget (${gap.text_bytes} bytes needed, ${gap.remaining_bytes} left)\n")
-            source(mut output, row, gap.id, gap.word_rank, gap.semantic_rank)
-            revision(mut output, row, !(citations is .Off))
-        }
-        if !omitted.is_empty() {
-            output.push("Open the cited source or rerun with a larger text budget before drawing a conclusion.\n")
-        }
+        output = format_answers(rows, omitted, citations)
     }?
+    move output
+}
+
+priv fn format_answers(rows: [tags.Cited<retrieval.Match>], omitted: [tags.Cited<retrieval.Omission>],
+    citations: Citations) -> str {
+    let output = ""
+    if rows.is_empty() && omitted.is_empty() { output.push("No matches in the searched passages.\n") }
+    for row in rows {
+        let p = row.hit.passage
+        source(mut output, row, p.id, row.hit.word_rank, row.hit.semantic_rank)
+        output.push("${std.json.encode(p.text)}\n")
+        revision(mut output, row, citations is .All)
+    }
+    for row in omitted {
+        let gap = row.hit
+        output.push("Omitted for budget (${gap.text_bytes} bytes needed, ${gap.remaining_bytes} left)\n")
+        source(mut output, row, gap.id, gap.word_rank, gap.semantic_rank)
+        revision(mut output, row, !(citations is .Off))
+    }
+    if !omitted.is_empty() {
+        output.push("Open the cited source or rerun with a larger text budget before drawing a conclusion.\n")
+    }
     move output
 }
 

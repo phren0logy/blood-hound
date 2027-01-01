@@ -15,14 +15,19 @@ pub enum Method { Local, Online, Hybrid }
 @derive(Copy)
 pub enum ModelError { Changed, Unsupported, TooMany, TooLong, Superseded, InvalidReply }
 
-pub fn prepare(mut b: Browser, text: str) -> Job needs { std.sys.Fs } fails { ModelError } {
+priv fn tagged_request(mut b: Browser, text: str, limit: u64) -> Request needs { std.sys.Fs } fails { ModelError } {
     invalidate(mut b.search)
     if !current(mut b) { fail .Changed }
     let query = text.trim()
     if !query.starts_with("#") || query.contains("\n") || query.contains("\r") { fail .Unsupported }
     let end = query.find(" ") ?? { fail .Unsupported }
-    let .Some(r) = begin(mut b.search, b.catalogue, query[end+1..].trim(), .Tagged(query[1..end].clone()), 8) else { fail .Unsupported }
+    let .Some(r) = begin(mut b.search, b.catalogue, query[end+1..].trim(), .Tagged(query[1..end].clone()), limit) else { fail .Unsupported }
     if r.input.passages.is_empty() { fail .Unsupported }
+    move r
+}
+
+pub fn prepare(mut b: Browser, text: str) -> Job needs { std.sys.Fs } fails { ModelError } {
+    let r = tagged_request(mut b, text, 8)?
     if r.input.passages.len() > 8 { fail .TooMany }
     let input = "${r.input.query}\n"
     for p in r.input.passages {
@@ -37,7 +42,10 @@ pub fn prepare(mut b: Browser, text: str) -> Job needs { std.sys.Fs } fails { Mo
 // Call before each worker starts, so an edit or revocation during the first
 // search stops the second from sending anything.
 pub fn recheck(mut b: Browser, job: Job) needs { std.sys.Fs } fails { ModelError } {
-    let r = job.request
+    recheck_request(mut b, job.request)?
+}
+
+priv fn recheck_request(mut b: Browser, r: Request) needs { std.sys.Fs } fails { ModelError } {
     if b.search.generation != r.generation || b.search.grant != r.grant ||
         b.catalogue.revision != r.revision { fail .Superseded }
     if !current(mut b) { fail .Changed }

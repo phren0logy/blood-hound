@@ -1,5 +1,32 @@
 namespace tags
 
+test "word results and omissions require the original grant and whole note" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/db")?
+        assert publish("/db/catalogue.fibril", notes_catalogue()) == .Saved
+        let note = "Oak\n\nElm\n\nYew\n\nAsh\n\nFir\n\nBeech\n\nPine\n\nMaple\n\nCafé."
+        std.sys.write_text("/db/b.md", note)?
+        let .Some(b) = browser("/db", ["/db", "1", "b.md"]) else { assert false; return }
+        let query = "#home café"
+        let skipped: Option<Citation> = .None
+        with_words(mut b, query, 5) { hits, omitted =>
+            assert hits.is_empty() && omitted.len() == 1
+            assert omitted[0].hit.id == "p9" && omitted[0].hit.text_bytes == 6 && omitted[0].hit.remaining_bytes == 5
+            skipped = citation(omitted[0])
+        }?
+        let .Some(c) = skipped else { assert false; return }
+        assert c.item == 1 && read_citation(mut b, c) == .Some("Café.")
+
+        let r = tagged_request(mut b, query, std.u64.MAX)?
+        let revoked = b.clone()
+        revoke_notes(mut revoked)
+        assert (try answer_request(mut revoked, r, .None, 5, { _, _ => assert false })) is .Err(.Superseded)
+        assert (try with_words(mut revoked, query, 6, { _, _ => assert false })) is .Err(.Unsupported)
+        std.sys.write_text("/db/b.md", note.replace("Oak", "Bay"))?
+        assert (try answer_request(mut b, r, .None, 6, { _, _ => assert false })) is .Err(.Changed)
+    }
+}
+
 test "tagged answers find a library by meaning and withhold late results" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/db")?

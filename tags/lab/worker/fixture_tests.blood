@@ -91,6 +91,35 @@ test "only explicit words delivers source text without a model" {
     }
 }
 
+test "words finds the only eligible match beyond either model limit" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/db")?
+        std.sys.Fs.make_dir_all("/notes")?
+        assert tags.create_store("/db") is .Created
+        std.sys.Env.Test.push_arg("--store")
+        std.sys.Env.Test.push_arg("/db")
+        std.sys.Stdio.Capture.feed_text("create 0 file local - bell\ncreate-tag 1 0 quiet\ncreate 3 file local - hill\nquit\n")
+        assert tags.run_cli()? == 0
+        std.sys.write_text("/notes/hill.md", "Café outside.")?
+        let args = ["answers", "/db", "6", "/notes", "0", "bell.md", "1", "hill.md"]
+        for (prefix, id) in [(std.text.repeat("Oak.\n\n", 8), "p9"), (std.text.repeat("a", 4096), "p2")] {
+            let note = "$prefix\n\nCafé."
+            std.sys.write_text("/notes/bell.md", note)?
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.feed_text("#quiet café\n")
+            args[0] = "answers"
+            assert answers(args)? == 5
+            assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+            std.sys.Stdio.Capture.feed_text("#quiet café\n")
+            args[0] = "words"
+            assert answers(args)? == 0
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert out.starts_with("$id \"bell.md\" [${prefix.len() + 2}..${note.len()}] \"(unheaded)\"\nWord rank 1\n\"Café.\"\nSHA-256 ")
+            assert !out.contains("hill.md") && !out.contains("Omitted")
+        }
+    }
+}
+
 test "a ferry cancellation outside the budget still has a source to open" {
     provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
         std.sys.Fs.make_dir_all("/db")?

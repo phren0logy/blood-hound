@@ -9,6 +9,7 @@ priv struct Input {
 
 @derive(Eq)
 priv struct Location {
+    item: u64
     object: str
     relative: str
     digest: str
@@ -94,12 +95,13 @@ priv fn begin(mut s: Search, c: Catalogue, query: str, scope: Scope, limit: u64)
         for note in s.notes {
             if note.lifecycle != "Current" { continue }
             let .Some(i) = by_id(c, note.object) else { continue }
+            let included = scope is .All || selected.contains(i)
             for section in note.sections {
                 order += 1
-                if !(scope is .All) && !selected.contains(i) { continue }
+                if !included { continue }
                 r.input.passages.push(ranking.Passage { id: "p$order", text: section.text.clone() })
                 r.locations.push(Location {
-                    object: note.object.clone(), relative: note.relative.clone(),
+                    item: i, object: note.object.clone(), relative: note.relative.clone(),
                     digest: note.digest.clone(), section: section.clone()
                 })
             }

@@ -33,12 +33,14 @@ Inside the tag, supplied vectors put “library desk” first. A 12-byte
 budget fits that passage and leaves out “bicycle shed”.
 
 1. Open a [browser](tags/browse.blood) with the reader’s current file grants.
-   Call [`tags.prepare`](tags/semantic.blood) with `#tag words`. Its existing
-   limits are eight passages and 4,096 input bytes.
-2. Call [`tags.with_answers`](tags/answers.blood) on the same browser.
-   Move the job into the call. Pass `.None` for words alone, or supply
-   [vectors](../retrieval/README.md) for this exact query and each passage
-   ID in the job. The library runs no model and sends nothing to a worker.
+2. For words alone, call [`tags.with_words`](tags/answers.blood) with
+   `#tag words`. It searches every current paragraph in the granted files
+   matching the tag. For combined search, call [`tags.prepare`](tags/semantic.blood)
+   first. The complete model request must fit eight passages and 4,096 bytes.
+   Move the job into [`tags.with_answers`](tags/answers.blood) on the same
+   browser with [vectors](../retrieval/README.md) for the exact query and
+   each passage ID. Passing `.None` searches only the words in that bounded
+   job. The library runs no model and sends nothing to a worker.
 3. Give the call a UTF-8 text byte limit and a callback. The callback gets
    two ordered slices, `Cited<retrieval.Match>` and `Cited<retrieval.Omission>`.
    Both carry the occurrence ID and ranks in `hit`, plus the relative
