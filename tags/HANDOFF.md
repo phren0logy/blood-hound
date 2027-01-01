@@ -41,7 +41,9 @@ canonical tag suggestions when an explicitly submitted `#prefix` matches no
 exact tag name, alias or whole-segment parent scope. Each matching tag
 appears once, showing its first sorted matching alias when the canonical
 name does not start with the prefix. The shared [picker state](picker/state.blood)
-rechecks the catalogue before opening a chosen suggestion and returns to the
-suggestions on Back or Escape across the desktop, terminal and phone views.
-`#prefix words`, carry and model requests remain exact and never broaden
-across suggested tags.
+rechecks the catalogue before opening a chosen suggestion, preserves the
+selected canonical tag through `tags.lookup_tag` without reparsing spaces
+into search words, keeps `OPEN` available on nonempty incoming tag-file
+listings and returns to the suggestions on Back or Escape across the
+desktop, terminal and phone views. `#prefix words`, carry and model
+requests remain exact and never broaden across suggested tags.

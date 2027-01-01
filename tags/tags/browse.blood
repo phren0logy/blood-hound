@@ -200,8 +200,8 @@ pub fn lookup(mut b: Browser, text: str) -> Results needs { std.sys.Fs } {
         scope = .Tagged(move path)
         query = query[end..].trim()
     }
-    let result = Results { status: "" }
     if query.is_empty() && scope is .All {
+        let result = Results { status: "" }
         let names = [tag.name.clone() for tag in b.catalogue.tags]
         names.sort()
         for name in names { result.rows.push(tag_row(name, "", names)) }
@@ -215,6 +215,19 @@ pub fn lookup(mut b: Browser, text: str) -> Results needs { std.sys.Fs } {
             return Results { suggestions: true, status: "Tag suggestions · Enter  Browse tag", rows }
         }
     }
+    lookup_scoped(mut b, move scope, query)
+}
+
+// Browse one chosen canonical tag directly, without reparsing spaces into words.
+pub fn lookup_tag(mut b: Browser, tag: str) -> Results needs { std.sys.Fs } {
+    invalidate(mut b.search)
+    if !current(mut b) { return changed(b) }
+    if !valid(tag) { return Results { status: "Type a tag after #", help: "For example, #home or #home sink." } }
+    lookup_scoped(mut b, .Tagged(tag.clone()), "")
+}
+
+priv fn lookup_scoped(mut b: Browser, move scope: Scope, query: str) -> Results needs { std.sys.Fs } {
+    let result = Results { status: "" }
     let tagged = tagged_objects(b.catalogue, scope)
     if tagged.is_empty() && scope is .Tagged(_) {
         return Results { status: "Nothing has that tag", help: "Check the spelling and capitals, or clear the search to list every tag." }

@@ -315,3 +315,29 @@ test "tag-only prefix lookup offers unique sorted canonical tags and preserves u
         assert still_discoverable.suggestions && shown(still_discoverable) == ["#orchard/plum: alias violet", "#violin: "]
     }
 }
+
+test "lookup_tag preserves an imported tag with a space instead of searching the prefix tag" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/db")?
+        std.sys.Fs.make_dir_all("/notes")?
+        std.sys.write_text("/notes/bay.md", "# Bay\npier open at dawn")?
+        let c = offline(7)
+        assert command(mut c, "create 0 file local - bay") == "created #0"
+        assert command(mut c, "create-tag 1 0 sea") == "ok"
+        assert publish("/db/catalogue.fibril", c) == .Saved
+        let parcel = "fibril-tags-1\n{\"id\":0,\"clock\":1,\"entries\":[{\"writer\":22,\"tick\":1,\"document\":\"fibril.catalogue.v2\",\"text\":\"{\\\"id\\\":\\\"22:1\\\",\\\"verb\\\":\\\"assign\\\",\\\"kind\\\":\\\"\\\",\\\"object\\\":\\\"\\\",\\\"tag\\\":\\\"22:1\\\",\\\"survivor\\\":\\\"\\\",\\\"name\\\":\\\"sea pier\\\"}\"}]}\n"
+        std.sys.write_text("/db/spaced.txt", parcel)?
+        let .Some(imp) = browser("/db", []) else { assert false; return }
+        let .Ok(review) = incoming(mut imp, "/db/spaced.txt") else { assert false; return }
+        let (done, _) = approve(mut imp, review)
+        assert done == .Done
+        let .Some(b) = browser("/db", ["/notes", "0", "bay.md"]) else { assert false; return }
+        let offered = lookup(mut b, "#se")
+        assert offered.suggestions && shown(offered) == ["#sea: ", "#sea pier: "]
+        let selected = lookup_tag(mut b, "sea pier")
+        assert !selected.suggestions && selected.passages == 0 && selected.rows.is_empty() && selected.status == "Nothing has that tag"
+        assert read_passage(mut b, 1).is_none()
+        let direct = lookup(mut b, "#sea pier")
+        assert !direct.suggestions && direct.passages == 1
+    }
+}

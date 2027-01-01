@@ -366,7 +366,7 @@ priv fn action(p: picker.State) -> str {
     if p.job.is_some() { return "REVIEW" }
     let .Some(r) = p.results else { return "SEARCH" }
     if r.rows.is_empty() { return "SEARCH" }
-    if picker.browses_tag(p) { "OPEN" } else if p.cursor < r.passages { "READ" } else { "" }
+    if picker.opens_row(p) { "OPEN" } else if p.cursor < r.passages { "READ" } else { "" }
 }
 
 priv fn enter_button(p: picker.State, c: Paint, mut v: ui.View<picker.Act>) {

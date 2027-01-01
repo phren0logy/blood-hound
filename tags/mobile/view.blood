@@ -169,7 +169,7 @@ priv fn draw_actions(m: Model, s: Pens, mut v: ui.View<Tap>) {
         if p.notes { button(mut v, "revoke", "Close notes", .Fixed(104.0), s.side, s.side_ink, .Act(.Revoke)) }
         if p.preview.is_some() || m.missed { return }
         let action = if p.results is .Some(r) {
-            if r.rows.is_empty() { "Search" } else if picker.browses_tag(p) || p.cursor < r.passages { "Open" } else { "" }
+            if r.rows.is_empty() { "Search" } else if picker.opens_row(p) || p.cursor < r.passages { "Open" } else { "" }
         } else { "Search" }
         if !action.is_empty() { button(mut v, "main", action, wide, s.main, s.main_ink, .Act(.Accept)) }
     }

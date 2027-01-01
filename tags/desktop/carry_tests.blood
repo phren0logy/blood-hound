@@ -92,3 +92,51 @@ test "a job shows its review at once in every layout, and closes only when it is
         }
     }
 }
+
+test "a nonempty tag file list shows OPEN and clicking or pressing Enter opens its review" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        for dir in ["/db", "/home"] { std.sys.Fs.make_dir_all(dir)? }
+        assert picker_cli("--init", "")? == ""
+        assert picker_cli("--store", "create 0 file local - one\ncreate-tag 1 0 home\nquit\n")?.ends_with("rev 3\n")
+        let store = std.sys.Fs.read("/db/catalogue.fibril")?
+        let browser = tags.browser("/db", [])
+        let sh = ui.Window.headless(.Dark)
+        defer sh.close()
+        let scene = ui.Scene.new<picker.Act>(920.0, 520.0)
+        let p = picker.State { active: true, pending: true, folder: "/home" }
+        assert picker.settle(mut p, mut browser)
+        present_picker(p, mut sh, mut scene)
+        route_batch(mut p, mut sh, mut scene, [key_event(ui.engine.EV_KEY, 115, 1)], mut browser)
+        present_picker(p, mut sh, mut scene)
+        route_batch(mut p, mut sh, mut scene, [key_event(ui.engine.EV_KEY, 13, 1)], mut browser)
+        for look in [picker.Layout.Relay, .Sonar, .Press] {
+            p.look.layouts.browse = look
+            for by_click in [false, true] {
+                route_batch(mut p, mut sh, mut scene, [key_event(ui.engine.EV_KEY, 111, 1)], mut browser)
+                present_picker(p, mut sh, mut scene)
+                assert p.listing && p.query.is_empty() && texts_at(p, 920.0, 520.0).contains("OPEN  Enter")
+                if by_click {
+                    let page = ui.key("picker").child("reading")
+                    let enter_btn = match look {
+                        .Relay => page.child("main").child("frame").child("edge").child("enter"),
+                        .Sonar => page.child("map").child("center").child("card").child("page").child("frame").child("edge").child("enter"),
+                        .Press => page.child("main").child("enter"),
+                    }
+                    let .Some(r) = scene.rect_of(enter_btn) else { assert false; return }
+                    let (a, b) = (((r.x + r.w * 0.5) * 16.0).to_i32(), ((r.y + r.h * 0.5) * 16.0).to_i32())
+                    route_batch(mut p, mut sh, mut scene, [
+                        ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: 0, a, b, t_ns: 1 },
+                        ui.engine.HostEvent { kind: ui.engine.EV_UP, mods: 0, a, b, t_ns: 2 },
+                    ], mut browser)
+                } else {
+                    route_batch(mut p, mut sh, mut scene, [key_event(ui.engine.EV_KEY, 13)], mut browser)
+                }
+                present_picker(p, mut sh, mut scene)
+                assert p.file is .Some(f) && f.incoming && p.preview.is_some()
+                route_batch(mut p, mut sh, mut scene, [key_event(ui.engine.EV_KEY, 27)], mut browser)
+                present_picker(p, mut sh, mut scene)
+            }
+        }
+        assert std.sys.Fs.read("/db/catalogue.fibril")? == store
+    }
+}

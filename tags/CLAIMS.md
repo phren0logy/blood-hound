@@ -20,18 +20,27 @@ The read-only steps leave `catalogue.fibril` byte-identical.
 
 The [browse lookup check](tags/browse_tests.blood) also covers
 unassigned exact names, aliases and whole-segment scopes (`#orchard`)
-staying strict while `#vio` still discovers unassigned tags. The
-[desktop](desktop/preview_tests.blood), [terminal](console/console_tests.blood)
+staying strict while `#vio` still discovers unassigned tags, and
+`lookup_tag` keeping an imported `"sea pier"` tag separate from a
+`"pier"` passage granted only under `"sea"`. In the [picker check](picker/link_tests.blood),
+opening imported `"sea pier"` from `#se` suggestions (or following its
+tag link, retrying Enter or requesting a model search) preserves exact
+`"sea pier"` scope and never discloses `"sea"`'s `"pier"` passage, while
+typing `#sea pier` directly still searches `"pier"` under `#sea` and
+existing stores open unchanged. The [desktop](desktop/preview_tests.blood),
+[carry](desktop/carry_tests.blood), [terminal](console/console_tests.blood)
 and [phone touch](mobile/touch_tests.blood) checks cover distinct
-suggestion headings and status lines, `OPEN`/`Open` availability
-(including sideways compact touch layout), hidden-control and terminal
-escape rendering in matched aliases, and return navigation. Planting
-duplicate alias rows, omitting `Open`/`OPEN` on non-empty suggestion
-queries or skipping the pre-open catalogue recheck each made the
-corresponding native test fail by assertion.
+suggestion headings and status lines, `OPEN`/`Open` availability on both
+suggestions and nonempty tag-file listings across layouts, hidden-control
+and terminal escape rendering in matched aliases, and return navigation.
+Planting duplicate alias rows, reparsing `"#sea pier"` in `lookup_tag` or
+model preparation, omitting `Open`/`OPEN` on suggestions or file listings,
+or skipping the pre-open catalogue recheck each made the corresponding
+native test fail by assertion.
 
-A fresh clone passed 76 focused native tests and `tags_workflow.main -- verify`
-with 273 tests, seeded VM checks, lint, builds and process drills.
+Focused checks (81 native tests across `tags`, `picker`, `desktop`,
+`console` and `mobile`), `blood check`, `blood lint` and clean-clone
+gates passed on Blood 0.0.29 (`60aab0c7`) across all 276 `tags/` tests.
 Prefix suggestions match case-sensitive beginnings on tag-only `#prefix`
 submissions only; substring matching, `#prefix words` expansion and a
 separate removable scope filter are not included. Phone checks use

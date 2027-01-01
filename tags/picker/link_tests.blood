@@ -229,3 +229,83 @@ test "a tag prefix in browse mode suggests canonical tags once without broadenin
         assert refreshed.suggestions && [row_label(r) for r in refreshed.rows] == ["#orchard/plum · alias violet", "#violin", "#vion"]
     }
 }
+
+// A valid fibril-tags-1 file carrying a tag whose name contains a space.
+priv fn spaced_tag_file(name: str) -> str {
+    let file = "fibril-tags-1\n"
+    file.push("{\"id\":0,\"clock\":1,\"entries\":[{\"writer\":22,\"tick\":1,\"document\":\"fibril.catalogue.v2\",\"text\":\"{\\\"id\\\":\\\"22:1\\\",\\\"verb\\\":\\\"assign\\\",\\\"kind\\\":\\\"\\\",\\\"object\\\":\\\"\\\",\\\"tag\\\":\\\"22:1\\\",\\\"survivor\\\":\\\"\\\",\\\"name\\\":\\\"$name\\\"}\"}]}\n")
+    file
+}
+
+test "opening an imported tag with a space from a suggestion preserves exact scope and hides passages under the prefix tag" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.SystemProcess } {
+        for dir in ["/db", "/home", "/notes"] { std.sys.Fs.make_dir_all(dir)? }
+        std.sys.write_text("/notes/bay.md", "# Bay\npier open at dawn")?
+        seed("create 0 file local - bay\ncreate 1 file local - jetty\ncreate-tag 2 0 sea")?
+        let parcel = spaced_tag_file("sea pier")
+        std.sys.write_text("/home/fibril-tags-spaced.txt", parcel)?
+        let .Some(import_browser) = tags.browser("/db", []) else { assert false; return }
+        let .Ok(review) = tags.incoming(mut import_browser, "/home/fibril-tags-spaced.txt") else { assert false; return }
+        let (outcome, _) = tags.approve(mut import_browser, review)
+        assert outcome == .Done
+        let store = std.sys.Fs.read("/db/catalogue.fibril")?
+        let b = tags.browser("/db", ["/notes", "0", "bay.md"])
+        let p = State { active: true, notes: true, worker: "/w" }
+        // Typing "#sea pier" directly still searches for "pier" inside #sea.
+        let _ = act(mut p, .Changed("#sea pier"))
+        let _ = act(mut p, .Accept)
+        assert settle(mut p, mut b)
+        assert p.results is .Some(direct) && direct.passages == 1
+        // Selecting the imported "sea pier" tag from #se suggestions must not reparse into #sea + pier.
+        let _ = act(mut p, .Changed("#se"))
+        let _ = act(mut p, .Accept)
+        assert settle(mut p, mut b)
+        let .Some(offered) = p.results.clone() else { assert false; return }
+        assert offered.suggestions && [row_label(r) for r in offered.rows] == ["#sea", "#sea pier"]
+        let _ = act(mut p, .Pick(1))
+        let _ = act(mut p, .Accept)
+        assert settle(mut p, mut b)
+        assert p.query == "#sea pier"
+        assert p.results is .Some(unassigned) && !unassigned.suggestions && unassigned.passages == 0 && unassigned.rows.is_empty() && unassigned.status == "Nothing has that tag"
+        // Retrying Enter on the empty scope or asking the model worker still keeps "sea pier" without leaking #sea's passage.
+        let _ = act(mut p, .Accept)
+        assert settle(mut p, mut b)
+        assert p.results is .Some(retried) && retried.passages == 0 && retried.rows.is_empty() && retried.status == "Nothing has that tag"
+        let _ = act(mut p, .Semantic)
+        run_model(mut p, mut b) { mut _p, mut _b => true }
+        assert p.results is .Some(refused_model) && refused_model.passages == 0 && refused_model.status == "This search needs a #tag, words and open notes"
+        // Going back to #se and opening #sea shows #0 without running a passage query.
+        assert act(mut p, .Dismiss) == .None && settle(mut p, mut b)
+        assert p.query == "#se" && p.cursor == 1 && row(p) == "#sea pier"
+        let _ = act(mut p, .Pick(0))
+        let _ = act(mut p, .Accept)
+        assert settle(mut p, mut b)
+        assert p.query == "#sea" && p.results is .Some(sea_only) && sea_only.passages == 0 && ["${row_id(r)} ${row_label(r)}" for r in sea_only.rows] == ["#0 file · sea"]
+        let .Some(checked) = std.mem.take(mut b) else { assert false; return }
+        assert tags.read_passage(mut checked, 1).is_none()
+        assert std.sys.Fs.read("/db/catalogue.fibril")? == store
+        // When an item is assigned to "sea pier", opening it from #se, "" or a tag link shows only that item.
+        let reply = cli("--api", r#"{"version":1,"op":"register","revision":5,"app":"marrow","account":"test","key":"jetty"}"#)?
+        let obj = std.json.Cursor.new(reply).field("objects")?.index(0)?.field("id")?.as_str()?.clone()
+        assert cli("--api", "{\"version\":1,\"op\":\"assign\",\"revision\":6,\"id\":\"$obj\",\"tag\":\"22:1\"}")?.contains("\"code\":\"ok\"")
+        seed_more("assign 7 2 sea")?
+        let assigned_store = std.sys.Fs.read("/db/catalogue.fibril")?
+        let b2 = tags.browser("/db", ["/notes", "0", "bay.md"])
+        let q = State { active: true, notes: true, query: "#se", pending: true }
+        assert settle(mut q, mut b2)
+        let _ = act(mut q, .Pick(1))
+        let _ = act(mut q, .Accept)
+        assert settle(mut q, mut b2)
+        assert q.results is .Some(pier_items) && pier_items.passages == 0 && ["${row_id(r)} ${row_label(r)}" for r in pier_items.rows] == ["#2 draft · sea, sea pier"]
+        assert links(q) == ["sea"]
+        let _ = act(mut q, .Follow(0))
+        assert settle(mut q, mut b2)
+        assert q.query == "#sea" && q.results is .Some(both_sea) && both_sea.passages == 0 && both_sea.rows.len() == 2
+        let _ = act(mut q, .Pick(1))
+        assert links(q) == ["sea pier"]
+        let _ = act(mut q, .Follow(0))
+        assert settle(mut q, mut b2)
+        assert q.query == "#sea pier" && q.results is .Some(linked_pier) && linked_pier.passages == 0 && linked_pier.rows.len() == 1
+        assert std.sys.Fs.read("/db/catalogue.fibril")? == assigned_store
+    }
+}
