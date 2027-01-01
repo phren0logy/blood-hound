@@ -67,9 +67,9 @@ Keep proof evidence and record incompatible Oath checks as gaps.
 
 ## Shared project guidance
 
-Before handoff or release, compare the [phren0logy Blood projects overview](docs/blood-ecosystem.md)
-with the copies in Marrow, Fibril, Avidity and Circulation. Coordinate changes
-with the public project owners, copy the agreed text verbatim across all five
+Before handoff or release, compare the [phren0logy Blood projects overview](../docs/blood-ecosystem.md)
+with the copies in Marrow and Circulation. Coordinate changes
+with the public project owners, copy the agreed text verbatim across all three
 repositories, verify byte equality and keep the README link.
 Record unavailable or differing copies at handoff. Keep project-specific notes
 outside the shared document. Include this rule and the overview in new repos.

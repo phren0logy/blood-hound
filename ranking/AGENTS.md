@@ -75,8 +75,8 @@ caller. These are project rules, separate from compiler requirements.
 
 ## Shared project guidance
 
-Before handoff or release, compare the [phren0logy Blood projects overview](docs/blood-ecosystem.md)
-with `docs/blood-ecosystem.md` in the public Marrow, Fibril, Affinity and
+Before handoff or release, compare the [phren0logy Blood projects overview](../docs/blood-ecosystem.md)
+with `docs/blood-ecosystem.md` in the public Marrow and
 Circulation repositories. Coordinate changes with those maintainers,
 apply the agreed text verbatim and verify byte equality. Keep the README
 link. Record unavailable copies or differences. Keep project-specific notes

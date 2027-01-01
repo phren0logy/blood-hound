@@ -219,8 +219,7 @@ The [MiniLM scorer](lab/PAIR.md) reads one question and one passage together
 and returns a score. [Comparing it with MaxSim ranking](DESIGN.md#outstanding-work)
 remains open.
 
-The [original project overview](docs/blood-ecosystem.md) describes the
-earlier libraries and their names.
+See [how Marrow, Hound and Circulation fit together](../docs/blood-ecosystem.md).
 
 ## What has been checked
 

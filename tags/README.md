@@ -192,7 +192,7 @@ You do not need to install any of these yourself.
 - The optional [Blood worker](lab/worker/package.blood) uses Hound’s
   [embeddings](../embeddings/) and ranking packages.
 
-See the [original project overview](docs/blood-ecosystem.md).
+See [how Marrow, Hound and Circulation fit together](../docs/blood-ecosystem.md).
 
 ## Verification
 

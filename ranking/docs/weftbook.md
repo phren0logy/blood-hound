@@ -100,7 +100,7 @@ use the same named refusals across routes. A plain function suffices today.
 Before interface changes, at shared milestones and before release, compare
 the reviewed revision with Weftbook main for `EDITING.md`, `FOLDERS.md` and
 the context, discovery (`okf-discovery`) and interchange skills. Check the
-shared [project overview](blood-ecosystem.md) against actual callers.
+shared [project overview](../../docs/blood-ecosystem.md) against actual callers.
 Compare the public peer copies and coordinate verbatim updates as
 described in [AGENTS](../AGENTS.md#shared-project-guidance). If upstream is
 unavailable, retain the pin and record the gap. Otherwise update the pin,

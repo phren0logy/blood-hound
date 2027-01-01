@@ -95,7 +95,7 @@ Before release, at shared milestones and before changing a context interface,
 compare this pin with Weftbook main for editing, folders, context, interchange
 and discovery. Check the applicable rules against actual callers and the
 public peer projects’ Weftbook guidance. Coordinate shared wording with
-their owners. Compare [the overview](blood-ecosystem.md) across the five
+their owners. Compare [the overview](../../docs/blood-ecosystem.md) across the three
 public projects and apply agreed updates verbatim.
 If a source is unavailable, record the gap and retain the reviewed pin.
 Update the pin, date, rules and affected tests together. Recheck package

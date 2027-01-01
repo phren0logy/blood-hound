@@ -1,25 +1,35 @@
 # Hound
 
-Hound brings tagging, word search and search by meaning together for Blood applications.
+Hound helps Blood applications tag notes and search by words or meaning.
+Your app decides which files a reader may open. A tag narrows the search
+and grants no access. Use invented notes in a disposable folder.
 
-For example, a notes app can use a tag to narrow a search to a trip, find
-notes that mention “swim” and also surface “The pool opens at six.” The
-app decides which passages the reader may see and links each result back
-to its source. A tag alone never grants access.
+## Find a passage and check its source
 
-[Search a tag and read a passage](tags/lab/README.md#search-a-tag-and-read-a-passage)
-with its filename and byte range. Use `local-search words` without a model
-or `local-search answers` to include matches by meaning with a cached model.
-
-Hound brings together three earlier libraries. Affinity is now [Embeddings](embeddings/), Avidity is [Ranking](ranking/), and Fibril is [Tags](tags/). The earlier repositories preserve their history and pinned revisions. Start new work here.
+1. **Find the pool hours.** In the [word search example](tags/lab/README.md#search-a-tag-and-read-a-passage),
+   both permitted notes mention “pool”. Only `visit.md` has the `trip` tag,
+   so `#trip pool` finds “The pool opens at six.” No model is needed.
+2. **Open a skipped paragraph.** The sentence needs 22 bytes. With 21
+   available, Hound leaves it out. The example uses `--citations` to keep
+   a reference to the exact paragraph. With fresh permission for `visit.md`,
+   `local-search open` checks the whole file and shows just that paragraph.
+3. **Withdraw access.** In a separate [library example](tags/tags/answers_tests.blood),
+   the reader opens the skipped “bicycle shed” paragraph and can still
+   preview “library desk”. After the app withdraws access, the same
+   citation returns no text.
+   [Check permission again](tags/docs/weftbook.md#reading-a-collection)
+   before showing a saved result.
 
 ## Choose what you need
 
-- [Tags](tags/) groups references to files, drafts and web addresses without moving them.
-- [Ranking](ranking/) puts passages that match more of the query words first. Word search needs no model.
-- [Retrieval](retrieval/) combines word and vector ranks over permitted passages and returns whole passages within a byte budget.
-- [Context](ranking/context/lib.blood) selects whole passages from ranked results within a text budget. Your app supplies the passages the reader may still access.
-- [Embeddings](embeddings/) turns text into vectors on the local CPU so an app can compare meanings. Model files are optional for the rest of Hound.
+- [Tags](tags/README.md#collect-whole-passages) connects each match and omission to its source.
+- [Ranking](ranking/README.md#try-lexical-search) puts passages that match more query words first.
+- [Retrieval](retrieval/README.md#which-matches-were-left-out) combines word and vector ranks and reports which matches did not fit.
+- [Context](ranking/README.md#collect-source-linked-passages) selects whole passages from ranked results within a text budget.
+- [Embeddings](embeddings/README.md#how-callers-use-the-vectors) turns text into vectors on the local CPU so an app can compare meanings.
+
+The [project overview](docs/blood-ecosystem.md) explains how Hound works
+with Marrow and Circulation and where the earlier libraries now live.
 
 ## Build and try word search
 
@@ -50,6 +60,9 @@ Only the optional [CPU worker](tags/lab/worker/package.blood) and
 ranking and embeddings. The online worker needs explicit configuration.
 
 ## Verify one component
+
+For contributor guidance, see [Tags](tags/AGENTS.md),
+[Ranking](ranking/AGENTS.md) or [Embeddings](embeddings/AGENTS.md).
 
 Run each command from the repository root. The subshell keeps the workflow’s
 relative paths inside its component. Each workflow checks its own directory.

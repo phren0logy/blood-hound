@@ -101,9 +101,9 @@ delete superseded APIs and adapters in the same change.
 
 ## Everyday verification
 
-Before handoff or release, compare [the shared overview](docs/blood-ecosystem.md)
-with the same path on `main` in Marrow, Avidity, Affinity and Circulation.
-All five copies must match byte for byte. If one differs, agree on the text
+Before handoff or release, compare [the shared overview](../docs/blood-ecosystem.md)
+with `docs/blood-ecosystem.md` on `main` in Marrow and Circulation.
+All three copies must match byte for byte. If one differs, agree on the text
 with the other maintainers and update every copy verbatim.
 
 Run focused native tests while iterating. Run `blood check` and `blood test`

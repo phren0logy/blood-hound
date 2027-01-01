@@ -262,7 +262,7 @@ to search by words. A miss or failure never switches methods automatically.
 The [Blood worker](../tags/lab/worker/package.blood) uses both local packages.
 See the [earlier recorded check](CLAIMS.md#scoped-unicode-worker-replay--observed).
 
-See [how the five Blood projects fit together](docs/blood-ecosystem.md), the
+See [how Marrow, Hound and Circulation fit together](../docs/blood-ecosystem.md), the
 [design](DESIGN.md), the [evidence and its limits](CLAIMS.md) and the
 [contributor instructions](AGENTS.md).
 
