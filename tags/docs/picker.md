@@ -162,6 +162,12 @@ handles and their collection-relative paths.
 | `#home sink` | Those references plus matches in allowed notes in that scope |
 | `sink` | Matches across all notes explicitly allowed for this window |
 
+If a pasted search says **Check the tag marker**, clear the field and type
+`#` followed by the exact tag name, then a space and your words. A fullwidth
+`＃` or an ideographic space before `#` stops the search. Spaces inside names
+can matter. To browse an imported tag named `sea pier`, choose it from the
+list, a suggestion or a link. Typing `#sea pier` searches for `pier` under `sea`.
+
 Use arrows to navigate and Enter to browse a tag, search or preview a
 passage. Escape goes back one step, so a tag opened from the list returns to
 the list, then closes the window. A partial `#prefix` that does not match an
