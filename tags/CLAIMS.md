@@ -17,6 +17,12 @@ Invalid depth arguments gave usage and empty stdout. Valid depth with
 no cached model returned 3 and empty stdout. These checks use invented
 notes and establish no model quality or speed result.
 
+On the correction based on `1e52348` with the same compiler, a granted
+file named `--depth=fern.md` exposed a parser regression. The word search
+returned usage (2) before the correction. It now shows the matching
+paragraph. With the same grant, `answers --depth 2` reaches the empty
+model cache (3). The 18 native tests passed again.
+
 ## Returning from a tag link after a model search
 
 **Observed** on the change based on `3463133` with Blood 0.0.29

@@ -51,6 +51,7 @@ priv fn gather(args: [str]) -> Option<str> needs { std.sys.Stdio, std.sys.Fs } {
 @derive(Copy)
 priv enum Citations { Off, Omitted, All }
 
+@derive(Copy)
 priv struct Search {
     store: u64
     words: bool
@@ -73,8 +74,12 @@ priv fn search_args(raw: [str]) -> Option<Search> {
         if depth == 0 { return .None }
         store += 2
     }
-    if raw.len() < store + 5 || (raw.len() - store) % 2 != 1 { return .None }
-    for arg in raw[store..] {
+    let args = raw[store..]
+    if args.len() < 5 || args.len() % 2 != 1 { return .None }
+    for i in 0..args.len() {
+        // STORE TEXT_BYTES NOTES (ID FILE)+. A granted filename may look like an option.
+        if i >= 4 && i % 2 == 0 { continue }
+        let arg = args[i]
         if arg == "--depth" || arg.starts_with("--depth=") { return .None }
     }
     .Some(Search { store, words, depth, citations })

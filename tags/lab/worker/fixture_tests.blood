@@ -91,6 +91,15 @@ test "only explicit words delivers source text without a model" {
         assert answers(["words", "/db", "22", "/notes", "0", "visit.md"])? == 0
         let out = std.sys.Stdio.Capture.stdout_text()?
         assert out.starts_with("p1 \"visit.md\" [8..30] \"Hours\"\nWord rank 1\n\"The pool opens at six.\"\nSHA-256 ")
+        std.sys.write_text("/notes/--depth=fern.md", "Pool open.")?
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.feed_text("#trip pool\n")
+        assert answers(["words", "/db", "22", "/notes", "0", "--depth=fern.md"])? == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.starts_with("p1 \"--depth=fern.md\" [0..10]")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.feed_text("#trip pool\n")
+        assert answers(["answers", "--depth", "2", "/db", "22", "/notes", "0", "--depth=fern.md"])? == 3
+        assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
     }
 }
 
@@ -327,6 +336,7 @@ test "invalid answer depth gives usage before reading a question" {
             assert answers(["answers", "--depth", value.clone(), "/db", "64", "/notes", "0", "fern.md"])? == 2
         }
         assert answers(["answers", "--depth"])? == 2
+        assert answers(["answers", "--depth=2", "64", "/notes", "0", "fern.md"])? == 2
         assert answers(["answers", "--depth", "2", "--depth", "3", "/db", "64", "/notes", "0", "fern.md"])? == 2
         assert answers(["answers", "/db", "64", "/notes", "0", "fern.md", "--depth", "2"])? == 2
         assert answers(["words", "--depth", "2", "/db", "64", "/notes", "0", "fern.md"])? == 2
