@@ -1,0 +1,96 @@
+namespace tags
+
+priv const EDIT_TOPIC: str = "edits"
+
+priv const HELP: str = """
+    create REV file|url|draft|app NAMESPACE ACCOUNT KEY
+    create-tag REV ID TAG | assign REV ID TAG | remove REV ID TAG
+    alias REV TAG ALIAS | rename REV TAG NAME | merge REV TAG SURVIVOR
+    get ID | find PATH | history | help | quit
+    demo | kitchen | rerank-demo | exchange (two-device demo)
+    preview EDIT | confirm | cancel
+    Edits apply immediately unless previewed. Use the latest rev for REV.
+    Only changes advance rev. Creating a tag and attaching it adds two.
+    If confirm reports a stale revision, inspect with get ID and preview again.
+    Run tags guide edits from the shell for an in-memory example.
+    collection ABSOLUTE_DIR | allow ID RELATIVE.md | revoke [ID]
+    search TAG QUERY | search-all QUERY | start TAG QUERY | start-all QUERY
+    finish GENERATION | abort | more | show NUMBER
+    Plain replies show controls as escapes like \\u{0007}. The history command
+    prints this catalogue's operations as JSON lines verbatim.
+    The session exits 0 if every command was accepted or 5 after any refusal.
+    Other edits may still have been saved.
+    """
+
+priv const OVERVIEW: str = """
+    Tag references and search Markdown notes you allow. Use disposable data.
+
+    tags                         Start an empty catalogue in memory.
+    tags --init DIR              Create a local catalogue and exit.
+    tags --store DIR             Open it and save each changed edit immediately.
+    tags --api DIR               Read one JSON request and print one JSON reply.
+    tags --share DIR TAG...      Review names and old spellings for a code.
+    tags --send DIR CODE NEW_FILE TAG...
+                                 Write tag history to a new plaintext file.
+    tags --receive DIR           Review a tag file from stdin and print a code.
+    tags --accept DIR CODE       Apply that file from stdin. There is no undo.
+
+    Use an existing private absolute DIR without symbolic links. Stored reference
+    details are plaintext. API requests can change tags. Keep output private.
+    Only accept files from your own devices. You move the file yourself.
+
+    In a session, type one command per line on stdin. Replies and the catalogue
+    revision (rev) go to stdout. Type help for commands and quit to leave.
+    Direct edits apply immediately. Use preview EDIT to review one first.
+    Both quit and EOF discard in-memory data and pending previews.
+
+    tags --help                  Show this overview.
+    tags guide list              Find the offline guide to edits and recovery.
+    tags guide TOPIC             Read a guide without opening a catalogue.
+    """
+
+priv const EDIT_GUIDE: str = """
+    Run tags with no arguments for an empty, disposable session. Enter one line
+    at a time. The file key reed is just a reference. Use - for no account.
+
+      create 0 file local - reed
+      create-tag 1 0 pond
+      preview remove 3 0 pond
+      cancel
+      get 0
+      quit
+
+    Read the rev number after each reply. The first edit creates #0 at rev 1.
+    Use 0 without the # for its ID. Creating pond records the tag and its first
+    use, so the next reply shows rev 3. Only changes advance the revision.
+    Direct edits apply immediately. A preview leaves rev 3 alone. Check the
+    pending edit and type confirm only if you want to apply it. Here cancel
+    discards it, so get 0 still shows [pond]. Quit discards this catalogue.
+
+    If another edit intervenes, confirm reports a stale revision and drops the
+    preview without applying it. Inspect the item with get ID. If the change
+    still makes sense, prepare a fresh preview with the latest rev and review
+    it before confirming. Any refusal keeps the session exit status at 5.
+
+    With --store DIR, saved references and tags survive quit. Pending edits
+    and note grants do not. If a save is uncertain, the file may already have
+    changed. Reopen with tags --store DIR and check the revision and the item
+    before deciding whether to retry.
+    """
+
+priv fn usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Invalid arguments or directory. DIR must be an existing absolute directory without symbolic links. Run tags --help for usage.")
+    2
+}
+
+priv fn guide(args: Vec<str>) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if args.len() == 2 && args[1] == "list" {
+        std.sys.Stdio.write_out("tags guide $EDIT_TOPIC   Preview, cancel and recover from a stale revision.\n")?
+    } else if args.len() == 2 && args[1] == EDIT_TOPIC {
+        std.sys.Stdio.write_out("$EDIT_GUIDE\n")?
+    } else {
+        std.sys.Stdio.eprintln("Expected one known guide topic. Run tags guide list to see the choices.")
+        return 2
+    }
+    0
+}

@@ -13,8 +13,6 @@ test "parent tags include descendants at a slash boundary" {
     assert !matches("home", "")
 }
 
-priv const HELP: str = "create REV file|url|draft|app NAMESPACE ACCOUNT KEY\ncreate-tag REV ID TAG | assign REV ID TAG | remove REV ID TAG | alias REV TAG ALIAS\nrename REV TAG NAME | merge REV TAG SURVIVOR\nget ID | find PATH | demo | kitchen | rerank-demo | help | quit\npreview EDIT | confirm | cancel\ncollection ABSOLUTE_DIR | allow ID RELATIVE.md | revoke [ID]\nsearch TAG QUERY | search-all QUERY | start TAG QUERY | start-all QUERY | finish GENERATION | abort | more | show NUMBER\nPlain replies show controls as escapes like \\u{0007}. The history command prints JSON lines verbatim.\nexit status 0: every command accepted; 5: at least one refused, though other edits may be saved"
-
 priv fn catalogue_command(mut c: Catalogue, line: str) -> str fails { Refusal } {
     let args = line.trim().split(" ").filter { word => !word.is_empty() }
     if args.is_empty() { return HELP }
@@ -78,6 +76,7 @@ priv fn save(path: str, c: Catalogue) needs { std.sys.Stdio, std.sys.Fs } fails 
 
 // Keep the lock out of stdin waits, stdout writes and source reads.
 priv fn dispatch(mut search: Search, mut session: Session, line: str, path: str) -> str needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, StoreFailure, Refusal } {
+    if line == "help" { return HELP }
     if path.is_empty() || line == "cancel" || line == "abort" || line == "revoke" || line.starts_with("revoke ") {
         return search_command(mut search, mut session, line)?
     }
@@ -161,16 +160,22 @@ priv fn interact(move c: Catalogue, path: str) -> u8 needs { std.sys.Stdio, std.
 pub fn run_cli() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Env }
     fails { std.os.Errno, std.sys.IoError, StoreFailure } {
     let args = std.os.args()
-    if args.len() > 0 && args[0] == "--api" {
+    if args.is_empty() {
+        return interact(offline(std.rand.below(18446744073709551615)?), "")?
+    }
+    if args[0] == "--help" {
+        if args.len() != 1 { return usage() }
+        std.sys.Stdio.write_out("$OVERVIEW\n")?
+        return 0
+    }
+    if args[0] == "guide" { return guide(args)? }
+    if args[0] == "--api" {
         // An unreadable or oversized request is an empty one, which is invalid.
         let input: Option<std.bytes.Bytes> = if args.len() == 2 { try std.sys.Stdio.read_all_bytes(MAX_REQUEST) } else { .None }
         let raw = if input is .Some(bytes) { bytes.to_str() ?? "" } else { "" }
         let reply = if args.len() == 2 { editor_call(args[1], raw) } else { Reply { code: "invalid_request" } }
         std.sys.Stdio.write_out("${std.json.encode(reply)}\n")?
         return if reply.code == "ok" { 0 } else { 1 }
-    }
-    if args.is_empty() {
-        return interact(offline(std.rand.below(18446744073709551615)?), "")?
     }
     let carried = match args[0] {
         "--share" => args.len() > 2,
@@ -181,8 +186,7 @@ pub fn run_cli() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sy
     }
     if carried && directory(args[1]) { return carry(args)? }
     if args.len() != 2 || (args[0] != "--init" && args[0] != "--store") || !directory(args[1]) {
-        std.sys.Stdio.eprintln("usage: tags [--init DIR | --store DIR | --api DIR | --share DIR TAG... | --send DIR CODE NEW_FILE TAG... | --receive DIR | --accept DIR CODE] (existing absolute directory without symbolic links)")
-        return 2
+        return usage()
     }
     let path = std.path.join(args[1], "catalogue.fibril")
     if args[0] == "--init" {
