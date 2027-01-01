@@ -10,6 +10,10 @@ now searches past paragraph eight and the model’s byte limit. Keep
 `tags.prepare` for bounded jobs, including `local-search answers`.
 Both paths share selection, ranking, citation and final revision checks.
 The text budget still excludes source details and omission lines.
+For more alternatives by meaning, use `local-search answers --depth N`.
+The worker passes the positive rank to retrieval with the complete
+authorized pool. Retrieval still owns ties and the merge with word matches.
+Omit the option for rank 1 or when switching to `words`.
 
 The [answer callback](tags/answers.blood) keeps the source fields on each
 row. Call `tags.citation(row)` or request `--citations` for a search to

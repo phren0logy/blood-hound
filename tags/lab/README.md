@@ -227,12 +227,25 @@ printf '#trip swim\n' |
 ```
 
 If the model cannot load, `answers` exits with status 3 and prints no
-passages. Choose `words` explicitly to search without the model.
+passages. To search without the model, use `words` and leave out `--depth N`.
 
-The [answers command](worker/answers.blood) combines word matches with the
-highest semantic rank, including ties. Rank is relative to the permitted
-notes. Check the source before relying on it. The text budget excludes
-labels, quotes and source details. The complete model request, including
+By default, [answers](worker/answers.blood) combines every word match with
+the passages tied for first by meaning. To include second place as well,
+put `--depth 2` immediately after `answers`.
+
+```sh
+printf '#trip swim\n' |
+  BLOOD_THREADS=4 ./build/local-search --all-citations answers --depth 2 "$demo/store" 64 "$demo/notes" 0 visit.md 1 other.md
+```
+
+Give the option once, with a positive decimal rank. Equal scores share a
+place. If two passages tie for first, the next ranks third. Depth 2 then
+keeps the same semantic matches as depth 1. Every permitted passage in the
+tagged set is still scored. Rank measures position within that set and
+cannot establish relevance. Check the source before relying on it.
+
+The text budget applies after ranking and may omit even a tied passage.
+It excludes labels, quotes and source details. The complete model request, including
 the question, passage IDs, text and separators, must fit 4,096 bytes and
 contain at most eight passages. If either limit is exceeded, `answers`
 exits 5 before loading the model. Use `words` to search the same files

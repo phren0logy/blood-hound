@@ -1,5 +1,22 @@
 # Hound tags verification ledger
 
+## Choosing a semantic rank for local answers
+
+**Observed** on the change based on `8aa3838` with Blood 0.0.29
+(`60aab0c7`). The [worker fixture](lab/worker/fixture_tests.blood) parses
+the search arguments and supplies fixed vectors to checked delivery.
+For `#garden watering`, scores 1, −1, −1 yield one passage by default.
+With `--depth 2` and 64 bytes, all three appear with ranks 1, 2, 2 at
+ranges [0, 9), [11, 22) and [24, 39). Keeping the old cutoff failed
+the assertion for the second passage. With nine bytes, both alternatives
+appear as omissions with citations. An ungranted tagged file stays out.
+For `#garden hose`, the second passage remains a word match at depth 1.
+
+All 18 native worker and [answer tests](tags/answers_tests.blood) passed.
+Invalid depth arguments gave usage and empty stdout. Valid depth with
+no cached model returned 3 and empty stdout. These checks use invented
+notes and establish no model quality or speed result.
+
 ## Returning from a tag link after a model search
 
 **Observed** on the change based on `3463133` with Blood 0.0.29
