@@ -190,15 +190,28 @@ the list, then closes the window. A partial `#prefix` that does not match an
 exact tag, alias or parent path offers canonical tag suggestions instead of
 items; press Enter (or tap **Open**) to browse one, and Escape (**Back**) to
 return to the suggestions. Adding words after an incomplete `#prefix` never
-searches across those suggestions. A result shows the heading, or the file name
+searches across those suggestions.
+
+Word search keeps matches from the same item together. The best match
+for each item sets its place in the list. Within an item, each passage
+has its own row in rank order. Tagged items without a matching passage
+come last. A result shows the heading, or the file name
 without one, then the start of the passage. If notes share a heading, the file name
 comes first. Passages under one heading that start with the same words are shown from
 where they differ, after an ellipsis. Rows that still look the same end with the
-byte range. The selected row also shows how many
-of your words match. Listed and open note text is checked
-on idle polls too. A changed source or catalogue clears the preview.
-After a changed note, search again to use the others. After a changed catalogue,
-search again to browse the new tags. All notes stay closed until you reopen.
+byte range. The selected row also shows how many of your words match.
+
+While passages are listed or open, the picker checks for changes even
+when you’re idle. If a note changes, the picker closes that note and clears
+the list and preview. Press Enter to search the remaining notes
+again. With the same words and filter, the picker selects the passage you
+left if it’s still available. Press Enter again to read it. If it’s gone,
+the picker says so and leaves the other rows unselected. Press Down or
+choose a row to continue. Reopen the picker to allow the changed note again.
+
+If the catalogue changes, the picker clears the list and preview and closes
+all notes. Press Enter to browse the new tags.
+
 Revoke all note access with Ctrl+R or Command+R, even during composition.
 Reopen and choose files again to renew access. Browse mode prints nothing on
 standard output. It writes a [tag file](#carry-a-tag-to-another-device), or adds the

@@ -133,7 +133,20 @@ Back restores the previous scope, words and row when still available.
 The [headless window checks](desktop/preview_tests.blood) cover keyboard
 and pointer input. Terminal and phone keep inline queries.
 
-Group matches by stable ID and preserve selection by ID on refresh.
+The shared picker groups word matches by catalogue item in first-hit
+order. Each passage keeps its rank within the group and its original
+preview number. Tag-only rows follow the passages. Direct Tags results
+and semantic searches keep their rank order.
+
+When a source check fails, the picker drops the results and open preview.
+For a selected passage it remembers the words, exact scope, append-only
+catalogue handle and relative path with byte range. Back and an explicit
+retry use the same [selection check](picker/state.blood) against fresh
+results. Only the same occurrence can be selected again. A missing passage
+leaves alternatives unselected, even another passage or a tag-only row
+for that item. Reading requires a separate action and a fresh access check.
+A catalogue change revokes all note grants for the session.
+
 Use safe local disambiguators and never
 ingest titles automatically. Keep labels out of the API and replay. Recheck
 source access before display and preview, outside the typing path. In

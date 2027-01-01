@@ -484,9 +484,51 @@ test "a separate tag filter keeps spaced names intact through words, links and B
         assert s.scoped == .Some("sea pier") && s.query == "lantern" && s.cursor == 1
         let _ = act(mut s, .Accept)
         assert settle(mut s, mut both) && (s.preview ?? "").ends_with("lantern south")
+        // An out-of-scope grant changes. Retry must still use the entire name.
+        std.sys.write_text("/notes/bay.md", "# Bay\npier lantern at dusk")?
+        assert expire(mut s, mut both) && !reading(s)
+        let _ = act(mut s, .Accept)
+        assert settle(mut s, mut both) && s.scoped == .Some("sea pier") && s.cursor == 1 && s.preview.is_none()
+        let _ = act(mut s, .Accept)
+        assert settle(mut s, mut both) && (s.preview ?? "") == "jetty.md · Jetty [23..36] lantern south"
         std.sys.write_text("/notes/jetty.md", "lantern moved")?
         assert expire(mut s, mut both) && s.preview.is_none() && s.results is .Some(stale) && stale.refused
         let _ = act(mut s, .Accept)
         assert settle(mut s, mut both) && s.results is .Some(retry) && retry.passages == 0
+        assert !s.notes && s.needs_pick && links(s).is_empty() && !can_preview(s)
     }
+}
+
+test "retry of identical excerpts keeps the range only for the unchanged search" {
+    for change in ["retry", "edit", "remove", "blur", "revoke"] { provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/db")?
+        std.sys.write_text("/db/a.md", "# Deck\nred\n\nred")?
+        std.sys.write_text("/db/b.md", "red flag")?
+        seed("create 0 file local - a\ncreate 1 file local - b\ncreate-tag 2 0 cove\nassign 4 1 cove")?
+        let b = tags.browser("/db", ["/db", "0", "a.md", "1", "b.md"])
+        let p = State { separate_filter: true, scoped: .Some("cove"), active: true, query: "red", pending: true }
+        assert settle(mut p, mut b)
+        let _ = act(mut p, .Pick(1))
+        assert row(p).ends_with("red [12..15]")
+        std.sys.write_text("/db/b.md", "red sail")?
+        assert expire(mut p, mut b) && !reading(p)
+        match change {
+            "edit" => { let _ = act(mut p, .Changed("red flag")) },
+            "remove" => { let _ = act(mut p, .RemoveFilter) },
+            "blur" => blur(mut p),
+            "revoke" => { let _ = act(mut p, .Revoke) },
+            _ => (),
+        }
+        assert settle(mut p, mut b) && !p.pending && !reading(p)
+        let _ = act(mut p, .Accept)
+        assert settle(mut p, mut b) && p.preview.is_none()
+        if change == "revoke" {
+            assert !p.notes && !can_preview(p) && !p.needs_pick
+            continue
+        }
+        assert p.scoped.is_none() == (change == "remove")
+        let _ = act(mut p, .Accept)
+        assert settle(mut p, mut b)
+        assert (p.preview ?? "") == (if change == "retry" { "a.md · Deck [12..15] red" } else { "a.md · Deck [7..10] red" })
+    } }
 }

@@ -284,6 +284,50 @@ priv fn typed(text: str) -> Vec<ui.engine.HostEvent> {
     [key_event(ui.engine.EV_TEXT, c.to_i32()) for c in text.chars()]
 }
 
+test "desktop idle retry returns to the selected occurrence under the same filter" {
+    for open in [false, true] { provide { std.sys.MemFs, ui.WindowHost } {
+        std.sys.Fs.make_dir_all("/db")?
+        std.sys.write_text("/db/c.md", "red gate bell dusk")?
+        std.sys.write_text("/db/a.md", "red gate bell\n\nred")?
+        std.sys.write_text("/db/b.md", "red gate")?
+        assert picker_cli("--init", "")? == ""
+        assert picker_cli("--store", "create 0 file local - c\ncreate 1 file local - a\ncreate 2 file local - b\ncreate-tag 3 0 cove\nassign 5 1 cove\nassign 6 2 cove\nquit\n")?.ends_with("rev 7\n")
+        let browser = tags.browser("/db", ["/db", "0", "c.md", "1", "a.md", "2", "b.md"])
+        let p = picker.State { notes: true }
+        let sh = ui.Window.headless(.Dark)
+        defer sh.close()
+        let scene = ui.Scene.new<picker.Act>(540.0, 520.0)
+        present_picker(p, mut sh, mut scene)
+        let enter = key_event(ui.engine.EV_KEY, 13)
+        let down = key_event(ui.engine.EV_KEY, ui.engine.HOST_KEY_DOWN)
+        route_batch(mut p, mut sh, mut scene, [key_event(ui.engine.EV_KEY, 107, 1), enter], mut browser)
+        assert p.scoped == .Some("cove")
+        route_batch(mut p, mut sh, mut scene, typed("red gate bell dusk"), mut browser)
+        route_batch(mut p, mut sh, mut scene, [enter], mut browser)
+        let page = p.results.clone() ?? { assert false; return }
+        assert [r.place.clone() for r in page.rows] == ["c.md [0..18]", "a.md [0..13]", "a.md [15..18]", "b.md [0..8]"]
+        route_batch(mut p, mut sh, mut scene, [down, down], mut browser)
+        assert page.rows[p.cursor].place == "a.md [15..18]"
+        let selected = "a.md · (unheaded) [15..18] red"
+        if open {
+            route_batch(mut p, mut sh, mut scene, [enter], mut browser)
+            assert (p.preview ?? "") == selected
+        }
+        std.sys.write_text("/db/c.md", "red gate bell dawn")?
+        route_batch(mut p, mut sh, mut scene, [], mut browser)
+        assert displays(p, "Tags or notes changed") && p.preview.is_none() && !p.pending
+        assert p.results is .Some(stale) && stale.refused && stale.rows.is_empty()
+        route_batch(mut p, mut sh, mut scene, [], mut browser)
+        assert displays(p, "Tags or notes changed") && !picker.reading(p)
+        route_batch(mut p, mut sh, mut scene, [enter], mut browser)
+        assert p.scoped == .Some("cove") && p.query == "red gate bell dusk" && p.preview.is_none()
+        route_batch(mut p, mut sh, mut scene, [enter], mut browser)
+        assert (p.preview ?? "") == selected
+        assert p.cursor == 1 && p.results is .Some(retry) && retry.passages == 3 &&
+            [r.place.clone() for r in retry.rows] == ["a.md [0..13]", "a.md [15..18]", "b.md [0..8]", ""]
+    } }
+}
+
 test "desktop filter escapes canonical names and accepts words queued after a suggestion" {
     provide { std.sys.MemFs, ui.WindowHost } {
         std.sys.Fs.make_dir_all("/db")?

@@ -37,6 +37,8 @@ struct State {
     scoped: Option<str> = .None
     // Forget cached passages at settlement without issuing a new request.
     discard: bool = false
+    // Display row to original index in the attachment choices or ranked word
+    // passages. Ungrouped results already use the browser's order.
     matches: Vec<u64> = []
     cursor: u64 = 0
     active: bool = false
@@ -62,7 +64,7 @@ struct State {
     relayout: Option<Relayout> = .None
     trail: Vec<Step> = []
     restore: Option<Step> = .None
-    // Back found other rows. The cursor anchors the list until the reader chooses one.
+    // Back or retry found other rows. The cursor anchors the list until the reader chooses one.
     needs_pick: bool = false
 }
 
@@ -116,7 +118,7 @@ fn navigate(mut p: State, msg: Act) {
     let last = count - 1
     p.cursor = match msg {
         .Up => if p.cursor > 0 { p.cursor - 1 } else { 0 },
-        // Down selects the first row if Back left the list without a selection.
+        // Down selects the first row if the earlier passage is missing.
         .Down => if !p.needs_pick && (p.source.is_none() || p.selection == .Selected) && p.cursor < last { p.cursor + 1 } else { p.cursor },
         .Previous => if p.cursor >= PAGE { p.cursor - PAGE } else { 0 },
         .Next => if last - p.cursor >= PAGE { p.cursor + PAGE } else { last },
@@ -125,6 +127,7 @@ fn navigate(mut p: State, msg: Act) {
         .Pick(row) => if row <= last { row } else { return },
         _ => return,
     }
+    if p.needs_pick { p.restore = .None }
     p.needs_pick = false
     p.selection = .Selected
     p.navigated = true
@@ -278,9 +281,16 @@ fn blur(mut p: State) {
 
 
 fn clear_results(mut p: State) {
+    p.restore = .None
+    retire_page(mut p)
+}
+
+// A refusal and its explicit retry retire the page but keep the return location.
+priv fn retire_page(mut p: State) {
     p.running = false
     p.needs_pick = false
     p.results = .None
+    if p.source.is_none() { p.matches.clear() }
     p.listing = false
     close_preview(mut p)
     p.cursor = 0
@@ -312,14 +322,12 @@ fn search_input(mut p: State, move msg: Act) -> Effect {
             p.query = move text
             if !p.separate_filter { p.scoped = .None }
             if p.scoped.is_none() { p.trail.clear() }
-            p.restore = .None
             clear_results(mut p)
         },
         .RemoveFilter => {
             if !filtered(p) { return .None }
             p.scoped = .None
             p.trail.clear()
-            p.restore = .None
             clear_results(mut p)
             p.pending = p.revoke
             p.discard = true
@@ -327,7 +335,6 @@ fn search_input(mut p: State, move msg: Act) -> Effect {
         .Revoke => {
             clear_results(mut p)
             p.trail.clear()
-            p.restore = .None
             p.revoke = true
             p.pending = true
         },
@@ -353,7 +360,6 @@ fn search_input(mut p: State, move msg: Act) -> Effect {
             p.query = ""
             p.scoped = .None
             p.trail.clear()
-            p.restore = .None
             clear_results(mut p)
             p.errand = .List
             p.pending = true
@@ -378,7 +384,7 @@ fn search_input(mut p: State, move msg: Act) -> Effect {
             if !p.running && p.file.is_none() && (if p.method == .Local { !p.worker.is_empty() } else { p.service.is_some() && p.offered == .Some(p.method) }) { clear_results(mut p); p.serial += 1; p.running = true }
         },
         .Accept => {
-            if p.running || (p.results is .Some(empty) && empty.rows.is_empty()) { clear_results(mut p) }
+            if p.running || (p.results is .Some(empty) && empty.rows.is_empty()) { retire_page(mut p) }
             if p.preview.is_some() { return .None }
             if p.results is .Some(r) {
                 if p.listing {
@@ -436,9 +442,37 @@ fn expire(mut p: State, mut browser: Option<tags.Browser>) -> bool needs { std.s
 
 // Drop everything shown from tags or notes that have changed.
 priv fn refuse(mut p: State, b: tags.Browser) {
-    clear_results(mut p)
+    if can_preview(p) && p.results is .Some(r) {
+        p.restore = .Some(remember(p, r.rows[p.cursor]))
+    }
+    retire_page(mut p)
+    p.pending = false
     p.notes = tags.has_notes(b)
     tell(mut p, b, tags.changed(b))
+}
+
+// Map insertion order follows each item's first hit. The browser still owns
+// the ranked previews, so move whole rows and keep their original indices.
+priv fn group_passages(mut page: tags.Results) -> Vec<u64> {
+    if page.passages < 2 { return [] }
+    let groups: Map<u64, Vec<u64>> = Map.new()
+    for i in 0..page.passages {
+        let .Some(item) = page.rows[i].item else { return [] }
+        groups.push_entry(item, i)
+    }
+    if groups.len() == page.passages { return [] }
+    let indices: Vec<u64> = []
+    let ranked = std.mem.take(mut page.rows)
+    for group in groups.values_view() {
+        for i in group {
+            indices.push(i)
+            page.rows.push(std.mem.replace(mut ranked[i], tags.Row { title: "" }))
+        }
+    }
+    for i in page.passages..ranked.len() {
+        page.rows.push(std.mem.replace(mut ranked[i], tags.Row { title: "" }))
+    }
+    indices
 }
 
 fn search_now(mut p: State, mut b: tags.Browser) needs { std.sys.Fs } {
@@ -452,9 +486,10 @@ fn search_now(mut p: State, mut b: tags.Browser) needs { std.sys.Fs } {
     }
     if run_errand(mut p, mut b) { return }
     if p.results is .Some(r) {
-        if p.needs_pick { return }
+        if p.needs_pick || r.refused { return }
         if !browses_tag(p) {
-            p.preview = tags.read_passage(mut b, p.cursor + 1)
+            let index = p.matches.get(p.cursor) ?? p.cursor
+            p.preview = tags.read_passage(mut b, index + 1)
             if p.preview.is_none() { refuse(mut p, b) }
             return
         }
@@ -471,16 +506,22 @@ fn search_now(mut p: State, mut b: tags.Browser) needs { std.sys.Fs } {
         tags.lookup_tag(mut b, tag, if p.separate_filter { p.query } else { "" })
     } else { tags.lookup(mut b, p.query) }
     p.notes = tags.has_notes(b)
+    p.matches = group_passages(mut found)
     // A refusal shows nothing to return to. The next search still can.
     let back: Option<Step> = if found.refused { .None } else { std.mem.take(mut p.restore) }
-    if back is .Some(step) {
+    if back is .Some(step) && step.query == p.query && step.scoped == p.scoped {
         // Titles and ranks can change. A different passage or a tag-only row
         // from the same item is not the passage the reader left.
         let at = found.rows.find_index { row =>
             row.item == step.item && row.place == step.place && (row.item.is_some() || row.title == step.tag)
         }
         if at is .Some(i) { p.cursor = i }
-        else if !step.place.is_empty() && !found.rows.is_empty() { p.needs_pick = true }
+        else if !step.place.is_empty() && !found.rows.is_empty() {
+            p.needs_pick = true
+            // A second expiry must not turn the first alternative into a selection.
+            p.restore = .Some(move step)
+        }
+        else if !step.place.is_empty() { found.help = "The earlier row is no longer listed. ${found.help}" }
         else { found.status.push(" · The earlier row is no longer listed") }
     }
     p.results = .Some(move found)
