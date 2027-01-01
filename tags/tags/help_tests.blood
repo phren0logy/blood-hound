@@ -1,0 +1,115 @@
+namespace tags
+
+test "offline help and guides leave stdin and the catalogue alone" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        device("/pool", 12, ["create 0 file local - lily"])?
+        let path = "/pool/catalogue.fibril"
+        let before = std.sys.Fs.read(path)?
+        let cases: Vec<(str, str, u8)> = [
+            ("--help", "tags guide list", 0),
+            ("guide list", "tags guide edits", 0),
+            ("guide edits", "preview remove 3 0 pond", 0),
+            ("guide", "tags guide list", 2),
+            ("guide /pool", "tags guide list", 2),
+            ("guide edits extra", "tags guide list", 2),
+            ("--help --store /pool", "tags --help", 2),
+            ("--unknown", "tags --help", 2),
+        ]
+        for (words, hint, status) in cases {
+            provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+                for word in words.split(" ") { std.sys.Env.Test.push_arg(word) }
+                let input = "create 1 file local - rush\n"
+                std.sys.Stdio.Capture.feed_text(input)
+                assert run_cli()? == status
+                assert std.sys.Stdio.Capture.stdin_left() == input.len()
+                let out = std.sys.Stdio.Capture.stdout_text()?
+                let err = std.sys.Stdio.Capture.stderr_text()?
+                if status == 0 {
+                    assert err.is_empty() && out.contains(hint)
+                    assert !out.contains("Hound tags ·")
+                } else {
+                    assert out.is_empty() && err.contains(hint) && !err.contains("/pool")
+                }
+                assert std.sys.Fs.read(path)? == before
+            }
+        }
+    }
+}
+
+test "the printed edit guide works verbatim in an empty session" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let guide = run("guide edits")?
+        assert guide.contains("stale revision") && guide.contains("fresh preview")
+        assert guide.contains("Reopen with tags --store DIR") && guide.contains("before deciding whether to retry")
+        let steps = [line.trim() for line in guide.lines() if line.starts_with("  ")]
+        assert steps == ["create 0 file local - reed", "create-tag 1 0 pond",
+                         "preview remove 3 0 pond", "cancel", "get 0", "quit"]
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text("${std.text.join(steps, "\n")}\n")
+            assert run_cli()? == 0
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert out.contains("in-memory session")
+            assert out.ends_with("""
+                rev 0
+                created #0
+                rev 1
+                ok
+                rev 3
+                pending: remove 3 0 pond -> ok
+                rev 3
+                cancelled edit
+                rev 3
+                #0 file local - reed [pond]
+                rev 3
+
+                """)
+        }
+    }
+}
+
+test "help as a tag stays data in store, sharing and editor calls" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        device("/pool", 12, ["create 0 file local - lily", "create-tag 1 0 --help"])?
+        let before = std.sys.Fs.read("/pool/catalogue.fibril")?
+        assert run("--store /pool", "get 0\nquit\n")?.ends_with("#0 file local - lily [--help]\nrev 3\n")
+        assert run("--share /pool --help")?.starts_with("tag --help\ncode ")
+        let request = r#"{"version":1,"op":"find","name":"--help"}"#
+        let reply = run("--api /pool", request)?
+        assert reply.starts_with(r#"{"version":1,"code":"ok","revision":3,"#)
+        assert reply.contains("--help") && reply.lines().len() == 1
+        assert std.sys.Fs.read("/pool/catalogue.fibril")? == before
+    }
+}
+
+test "session help works without reopening a store and a stale confirmation needs a fresh preview" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let session = Session { catalogue: offline(7) }
+        let search = Search {}
+        for line in ["create 0 file local - reed", "create-tag 1 0 pond", "preview remove 3 0 pond"] {
+            assert respond(mut search, mut session, typed(line), "")?
+        }
+        assert respond(mut search, mut session, typed("help"), "/missing/catalogue.fibril")?
+        let help = std.sys.Stdio.Capture.stdout_text()?
+        assert help.contains("history") && help.contains("exchange") && help.contains("tags guide edits")
+        std.sys.Stdio.Capture.clear_stdout()
+        for line in ["create 3 file local - rush", "confirm", "get 0", "preview remove 4 0 pond", "confirm", "get 0"] {
+            assert respond(mut search, mut session, typed(line), "")?
+        }
+        assert std.sys.Stdio.Capture.stdout_text()? == """
+            created #1
+            rev 4
+            error: stale revision
+            rev 4
+            #0 file local - reed [pond]
+            rev 4
+            pending: remove 4 0 pond -> ok
+            rev 4
+            ok
+            rev 5
+            #0 file local - reed []
+            rev 5
+
+            """
+        assert outcome(session) == 5
+    }
+}
