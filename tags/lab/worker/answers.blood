@@ -5,12 +5,30 @@ priv fn refused() -> u8 needs { std.sys.Stdio } {
     5
 }
 
+priv fn open_citation(args: [str]) -> Option<str> needs { std.sys.Stdio, std.sys.Fs } {
+    let raw = std.sys.Stdio.read_all_bytes(65536) ?? { return .None }
+    let citation = std.json.decode_bytes<tags.Citation>(raw) ?? { return .None }
+    let b = tags.browser(args[1], args[2..]) ?? { return .None }
+    let text = tags.read_citation(mut b, citation) ?? { return .None }
+    .Some("Citation ${std.json.encode(citation)}\n${std.json.encode(text)}\n")
+}
+
 priv fn answers(args: [str]) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks }
     fails { std.sys.IoError, std.Malformed } {
+    if args.len() == 5 && args[0] == "open" {
+        let .Some(output) = open_citation(args) else {
+            std.sys.Stdio.eprintln("No passage delivered. Check the citation and current file grant, then search again.")
+            return 5
+        }
+        std.sys.Stdio.write_out(output)?
+        return 0
+    }
     if args.len() < 6 || (args[0] != "answers" && args[0] != "words") || args.len() % 2 != 0 {
         std.sys.Stdio.eprintln("usage: local-search (words|answers) STORE TEXT_BYTES NOTES ID FILE [ID FILE ...] < query")
         std.sys.Stdio.eprintln("TEXT_BYTES limits whole passage text. Omitted matches still show source details.")
-        return 2
+        std.sys.Stdio.eprintln("       local-search open STORE NOTES ID FILE < citation.json")
+        std.sys.Stdio.eprintln("Grant one file again and supply the JSON after Citation to read that passage separately.")
+        return if args.len() == 1 && args[0] == "--help" { 0 } else { 2 }
     }
     let budget = std.num.parse_u64(args[2]) ?? { return refused() }
     let query = std.sys.Stdio.read_all_bytes(4096)?.to_str()?
@@ -33,7 +51,8 @@ priv fn answers(args: [str]) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.F
 }
 
 priv fn source<T>(mut output: str, row: tags.Cited<T>, id: str, word: Option<u64>, meaning: Option<u64>) {
-    output.push("$id ${std.json.encode(row.relative)} [${row.start}..${row.end}] ${std.json.encode(row.heading)}\n")
+    let c = row.citation
+    output.push("$id ${std.json.encode(c.relative)} [${c.start}..${c.end}] ${std.json.encode(row.heading)}\n")
     if word is .Some(n) { output.push("Word rank $n\n") }
     if meaning is .Some(n) { output.push("Meaning rank $n\n") }
 }
@@ -46,16 +65,16 @@ priv fn render(mut b: tags.Browser, move job: tags.Job, semantic: Option<retriev
         for row in rows {
             let p = row.hit.passage
             source(mut output, row, p.id, row.hit.word_rank, row.hit.semantic_rank)
-            output.push("${std.json.encode(p.text)}\nSHA-256 ${row.digest}\n")
+            output.push("${std.json.encode(p.text)}\nSHA-256 ${row.citation.digest}\n")
         }
         for row in omitted {
             let gap = row.hit
             output.push("Omitted for budget (${gap.text_bytes} bytes needed, ${gap.remaining_bytes} left)\n")
             source(mut output, row, gap.id, gap.word_rank, gap.semantic_rank)
-            output.push("SHA-256 ${row.digest}\n")
+            output.push("SHA-256 ${row.citation.digest}\nCitation ${std.json.encode(row.citation)}\n")
         }
         if !omitted.is_empty() {
-            output.push("Open the cited source or rerun with a larger text budget before drawing a conclusion.\n")
+            output.push("Open the cited source with local-search open and a fresh file grant, or rerun with a larger text budget.\n")
         }
     }?
     move output

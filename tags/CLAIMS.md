@@ -1,5 +1,24 @@
 # Hound tags verification ledger
 
+## Opening one cited omission
+
+**Observed** on the change based on `b814ada` with Blood 0.0.29
+(`60aab0c7`). The [worker check](lab/worker/open_tests.blood) opens only
+the second of two paragraphs with the same heading, preserving UTF-8 and
+CRLF. A different handle or filename fails even for identical bytes.
+The [library check](tags/answers_tests.blood) opens a meaning-only
+omission without losing the earlier preview. Revocation, an edit and tag
+removal prevent disclosure. The checks failed when we skipped refresh,
+ignored the end offset, accepted a newer digest or bypassed tag membership.
+
+The tags workflow passed 258 tests in a clean copy. In the [pool example](lab/README.md#search-a-tag-and-read-a-passage),
+21 bytes left out a 22-byte paragraph. A fresh single-file grant returned
+that paragraph. The catalogue and both notes stayed byte-identical.
+An extra file argument and a later edit outside the range gave empty
+stdout and statuses 2 and 5 respectively. The caller supplies the store,
+collection and permission. This trial establishes no external authority
+or authenticated search history.
+
 ## Citations for passages outside the text budget
 
 **Observed** on the change based on `d2df76b` with Blood 0.0.29

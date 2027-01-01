@@ -1,0 +1,54 @@
+namespace worker
+
+test "open one omission with a fresh grant and the original whole note revision" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/db")?
+        std.sys.Fs.make_dir_all("/notes")?
+        let note = "# Bay\nPier open\n\n# Bay\nPier café\r\nclosed.\n"
+        std.sys.write_text("/notes/sign.md", note)?
+        std.sys.write_text("/notes/copy.md", note)?
+        for command in ["--init", "--store"] {
+            std.sys.Env.Test.clear_args()
+            std.sys.Env.Test.push_arg(command)
+            std.sys.Env.Test.push_arg("/db")
+            if command == "--store" {
+                std.sys.Stdio.Capture.feed_text("create 0 file local - sign\ncreate-tag 1 0 port\ncreate 3 file local - copy\nassign 4 1 port\nquit\n")
+            }
+            assert tags.run_cli()? == 0
+        }
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.feed_text("#port pier\n")
+        assert answers(["words", "/db", "9", "/notes", "0", "sign.md"])? == 0
+        let first = std.sys.Stdio.Capture.stdout_text()?
+        assert first.contains("\"Pier open\"") && !first.contains("closed")
+        assert first.contains("p2 \"sign.md\" [23..42] \"Bay\"")
+        let parts = first.split("\nCitation ")
+        assert parts.len() == 2
+        let citation = parts[1].lines()[0].clone()
+        let grant = ["open", "/db", "/notes", "0", "sign.md"]
+        std.sys.Stdio.Capture.clear_stdout()
+        assert answers(["open", "/db", "/notes"])? == 2
+        assert answers(["open", "/db", "/notes", "0", "sign.md", "1", "copy.md"])? == 2
+        assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+        std.sys.Stdio.Capture.feed_text("$citation\n")
+        assert answers(grant)? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "Citation $citation\n\"Pier café\\r\\nclosed.\"\n"
+
+        std.sys.Stdio.Capture.clear_stdout()
+        for bad in [citation.replace("\"start\":23", "\"start\":24"), citation.replace("\"end\":42", "\"end\":41"),
+            "$citation\n$citation", "{}"] {
+            std.sys.Stdio.Capture.feed_text(bad)
+            assert answers(grant)? == 5
+        }
+        for wrong in [["open", "/db", "/notes", "1", "sign.md"], ["open", "/db", "/notes", "0", "copy.md"]] {
+            std.sys.Stdio.Capture.feed_text(citation)
+            assert answers(wrong)? == 5
+        }
+        std.sys.write_text("/notes/sign.md", note.replace("open", "shut"))?
+        std.sys.Stdio.Capture.feed_text(citation)
+        assert answers(grant)? == 5
+        assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+        assert !std.sys.Stdio.Capture.stderr_text()?.contains("Pier")
+        assert std.sys.Fs.read_text("/notes/sign.md")? == note.replace("open", "shut")
+    }
+}

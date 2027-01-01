@@ -108,13 +108,18 @@ priv fn begin(mut s: Search, c: Catalogue, query: str, scope: Scope, limit: u64)
     .Some(move r)
 }
 
-priv fn authorized(s: Search, loc: Location) -> bool {
-    if s.root.is_empty() { return false }
+priv fn granted_note(s: Search, object: str, relative: str, digest: str) -> Option<view Note> from { s } {
+    if s.root.is_empty() { return .None }
     for n in s.notes {
-        if n.object == loc.object && n.relative == loc.relative && n.lifecycle == "Current" &&
-            n.digest == loc.digest && n.sections.contains(loc.section) { return true }
+        if n.object == object && n.relative == relative && n.lifecycle == "Current" &&
+            n.digest == digest { return .Some(n) }
     }
-    false
+    .None
+}
+
+priv fn authorized(s: Search, loc: Location) -> bool {
+    let .Some(n) = granted_note(s, loc.object, loc.relative, loc.digest) else { return false }
+    n.sections.contains(loc.section)
 }
 
 priv fn checked(r: Request, hits: Vec<ranking.Hit>) -> Option<Vec<u64>> {

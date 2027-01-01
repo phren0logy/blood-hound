@@ -1,27 +1,48 @@
 namespace tags
 
-/// A match or budget omission with its half-open UTF-8 range in the checked note.
-pub struct Cited<T> {
-    pub hit: T
+/// Local to the selected catalogue and collection. Never a file grant.
+@derive(std.Json)
+pub struct Citation {
+    pub tag: str
+    pub item: u64
     pub relative: str
     pub digest: str
-    pub heading: str
     pub start: u64
     pub end: u64
 }
 
-priv fn cite<T>(move hit: T, loc: Location) -> Cited<T> {
+pub struct Cited<T> {
+    pub hit: T
+    pub heading: str
+    pub citation: Citation
+}
+
+priv fn cite<T>(move hit: T, loc: Location, tag: str, item: u64) -> Cited<T> {
     Cited {
-        hit: move hit, relative: loc.relative.clone(), digest: loc.digest.clone(),
-        heading: loc.section.heading.clone(), start: loc.section.start, end: loc.section.end
+        hit: move hit, heading: loc.section.heading.clone(),
+        citation: Citation {
+            tag: tag.clone(), item, relative: loc.relative.clone(), digest: loc.digest.clone(),
+            start: loc.section.start, end: loc.section.end
+        }
     }
 }
 
-priv fn check_sources(mut b: Browser, job: Job) needs { std.sys.Fs } fails { ModelError } {
+/// Read a whole paragraph from the current grants without changing the ranked results.
+pub fn read_citation(mut b: Browser, c: Citation) -> Option<str> needs { std.sys.Fs } {
+    if !current(mut b) || !valid(c.tag) || !find_objects(b.catalogue, c.tag).contains(c.item) { return .None }
+    let object = b.catalogue.objects[c.item].id
+    let .Some(note) = granted_note(b.search, object, c.relative, c.digest) else { return .None }
+    for section in note.sections {
+        if section.start == c.start && section.end == c.end { return .Some(section.text.clone()) }
+    }
+    .None
+}
+
+priv fn check_sources(mut b: Browser, job: Job) -> Vec<u64> needs { std.sys.Fs } fails { ModelError } {
     recheck(mut b, job)?
     let r = job.request
     let selected = tagged_objects(b.catalogue, r.scope)
-    for loc in r.locations { let _ = passage_handle(b, selected, loc)? }
+    [passage_handle(b, selected, loc)? for loc in r.locations]
 }
 
 /// Consume a tagged request once. Only the callback sees the checked set.
@@ -29,8 +50,9 @@ priv fn check_sources(mut b: Browser, job: Job) needs { std.sys.Fs } fails { Mod
 pub fn with_answers(mut b: Browser, move job: Job, semantic: Option<retrieval.Semantic>,
     text_bytes: u64, receive: ([Cited<retrieval.Match>], [Cited<retrieval.Omission>]) -> ())
     needs { std.sys.Fs } fails { ModelError } {
-    check_sources(mut b, job)?
+    let handles = check_sources(mut b, job)?
     let r = job.request
+    let .Tagged(tag) = r.scope else { fail .Unsupported }
     let sources: Map<str, u64> = Map.new()
     for i in 0..r.locations.len() {
         sources.insert(r.input.passages[i].id.clone(), i)
@@ -39,12 +61,12 @@ pub fn with_answers(mut b: Browser, move job: Job, semantic: Option<retrieval.Se
     let answers: Vec<Cited<retrieval.Match>> = []
     for hit in result.matches {
         let i = sources.get(hit.passage.id) ?? { fail .InvalidReply }
-        answers.push(cite(hit.clone(), r.locations[i]))
+        answers.push(cite(hit.clone(), r.locations[i], tag, handles[i]))
     }
     let omitted: Vec<Cited<retrieval.Omission>> = []
     for hit in result.omitted_for_budget {
         let i = sources.get(hit.id) ?? { fail .InvalidReply }
-        omitted.push(cite(hit.clone(), r.locations[i]))
+        omitted.push(cite(hit.clone(), r.locations[i], tag, handles[i]))
     }
     recheck(mut b, job)?
     invalidate(mut b.search)
@@ -55,7 +77,7 @@ pub fn with_answers(mut b: Browser, move job: Job, semantic: Option<retrieval.Se
 /// the line-oriented worker protocol flattens. IDs belong to this job only.
 pub fn encoding_inputs(mut b: Browser, job: Job) -> (str, Vec<ranking.Passage>)
     needs { std.sys.Fs } fails { ModelError } {
-    check_sources(mut b, job)?
+    let _ = check_sources(mut b, job)?
     let r = job.request
     (r.input.query.clone(), r.input.passages.clone())
 }
