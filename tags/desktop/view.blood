@@ -118,7 +118,7 @@ priv fn draw_foot(p: picker.State, c: Paint, mut v: ui.View<picker.Act>) {
         if (v.width() >= 700.0 || !p.notes) && picker.carriable(p).is_some() && p.job.is_none() && p.selection != .Composing { link(mut v, "carry", "${modifier()}+S  Carry tag", c, .Carry) }
         // The same for opening one, which matters most when there are no tags yet.
         let wide = v.width() >= (if p.notes { 900.0 } else { 700.0 })
-        if (wide || (!p.notes && picker.carriable(p).is_none())) && picker.receivable(p) && p.source.is_none() && p.active && p.selection != .Composing {
+        if (wide || (!p.notes && picker.carriable(p).is_none())) && !picker.filtered(p) && picker.receivable(p) && p.source.is_none() && p.active && p.selection != .Composing {
             link(mut v, "files", "${modifier()}+O  Open tag file", c, .Files)
         }
         link(mut v, "look", "${modifier()}+L  ${picker.layout_name(c.mode)}", c, .Layout)
@@ -317,7 +317,7 @@ priv fn draw_search(p: picker.State, c: Paint, mut v: ui.View<picker.Act>) {
         if ready { v.key(.Char { ch: 'f' }, ui.Mods { cmd: true }, .RemoveFilter) }
     }
     v.key(.Char { ch: 's' }, ui.Mods { cmd: true }, .Carry)
-    v.key(.Char { ch: 'o' }, ui.Mods { cmd: true }, .Files)
+    if !picker.filtered(p) { v.key(.Char { ch: 'o' }, ui.Mods { cmd: true }, .Files) }
     v.row("reading", ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
         if !roomy { draw_narrow(p, c, mut v) }
         else { match c.mode { .Relay => draw_relay(p, c, mut v), .Sonar => draw_sonar(p, c, mut v), .Press => draw_press(p, c, mut v) } }

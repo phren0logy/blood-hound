@@ -304,7 +304,7 @@ priv fn open_tag(mut p: State, move tag: str, move prior: Step) {
 
 fn search_input(mut p: State, move msg: Act) -> Effect {
     if p.job.is_some() { return job_input(mut p, move msg) }
-    if filtered(p) && (msg is .Semantic || msg is .Method || msg is .Carry || msg is .Approve) { return .None }
+    if filtered(p) && (msg is .Semantic || msg is .Method || msg is .Carry || msg is .Files || msg is .Approve) { return .None }
     match move msg {
         .Focus => { p.active = true; p.pending = true; return .Focus },
         .StartBrowse => { p.separate_filter = true; p.active = true; p.pending = true; return .Focus },

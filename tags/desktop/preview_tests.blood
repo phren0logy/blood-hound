@@ -316,6 +316,62 @@ test "desktop filter escapes canonical names and accepts words queued after a su
     }
 }
 
+priv fn press_and_release(r: ui.Rect) -> Vec<ui.engine.HostEvent> {
+    let (a, b) = (((r.x + r.w / 2.0) * 16.0).to_i32(), ((r.y + r.h / 2.0) * 16.0).to_i32())
+    [
+        ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: 0, a, b, t_ns: 1 },
+        ui.engine.HostEvent { kind: ui.engine.EV_UP, mods: 0, a, b, t_ns: 2 }
+    ]
+}
+
+test "opening tag files cannot discard a desktop filter or its way back" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        for dir in ["/db", "/home"] { std.sys.Fs.make_dir_all(dir)? }
+        std.sys.write_text("/db/cove.md", "lantern by water")?
+        std.sys.write_text("/db/grove.md", "lantern in trees")?
+        assert picker_cli("--init", "")? == ""
+        assert picker_cli("--store", "create 0 file local - cove\ncreate 1 file local - grove\ncreate-tag 2 0 cove\ncreate-tag 4 1 grove\nquit\n")?.ends_with("rev 6\n")
+        let enter = key_event(ui.engine.EV_KEY, 13)
+        let escape = key_event(ui.engine.EV_KEY, 27)
+        let open = key_event(ui.engine.EV_KEY, 111, 1)
+        let files = ui.key("picker").child("foot").child("files")
+        for by_click in [false, true] {
+            if by_click { std.sys.write_text("/home/fibril-tags-bay.txt", "unopened")? }
+            let browser = tags.browser("/db", ["/db", "0", "cove.md", "1", "grove.md"])
+            let p = picker.State { notes: true, folder: "/home" }
+            let sh = ui.Window.headless(.Dark)
+            defer sh.close()
+            let scene = ui.Scene.new<picker.Act>(920.0, 520.0)
+            present_picker(p, mut sh, mut scene)
+            route_batch(mut p, mut sh, mut scene, [key_event(ui.engine.EV_KEY, 107, 1)], mut browser)
+            route_batch(mut p, mut sh, mut scene, typed("#co"), mut browser)
+            route_batch(mut p, mut sh, mut scene, [enter, enter], mut browser)
+            route_batch(mut p, mut sh, mut scene, typed("lantern"), mut browser)
+            route_batch(mut p, mut sh, mut scene, [enter], mut browser)
+            present_picker(p, mut sh, mut scene)
+            assert p.scoped == .Some("cove") && p.query == "lantern" && p.preview.is_none()
+            assert p.results is .Some(hit) && hit.passages == 1 && hit.rows[0].text == "lantern by water"
+            route_batch(mut p, mut sh, mut scene, [open], mut browser)
+            assert !p.listing && p.scoped == .Some("cove") && p.query == "lantern" && p.trail.len() == 1
+            assert p.results is .Some(kept) && kept.passages == 1 && kept.rows[0].text == "lantern by water"
+            let v = ui.View.new<picker.Act>(64, 920.0, 520.0)
+            draw(p, mut v)
+            assert scene.rect_of(files).is_none() && !v.msgs.any { msg => msg is .Files }
+            route_batch(mut p, mut sh, mut scene, [escape], mut browser)
+            present_picker(p, mut sh, mut scene)
+            assert p.query == "#co" && picker.suggesting(p) && p.results is .Some(back) && back.rows[0].title == "#cove"
+            // The shortcut and clickable footer work again after Back.
+            let .Some(r) = scene.rect_of(files) else { assert false; return }
+            if by_click { route_batch(mut p, mut sh, mut scene, press_and_release(r), mut browser) }
+            else { route_batch(mut p, mut sh, mut scene, [open], mut browser) }
+            assert p.listing && p.scoped.is_none() && p.query.is_empty() && p.trail.is_empty()
+            assert p.results is .Some(list) && list.rows.is_empty() == !by_click
+            route_batch(mut p, mut sh, mut scene, [escape], mut browser)
+            assert p.scoped.is_none() && p.query.is_empty() && p.results is .Some(all) && all.rows.len() == 2
+        }
+    }
+}
+
 test "desktop tag filter keeps edits local until explicit removal and search" {
     provide { std.sys.MemFs, ui.WindowHost } {
         std.sys.Fs.make_dir_all("/db")?
@@ -359,11 +415,7 @@ test "desktop tag filter keeps edits local until explicit removal and search" {
                 let id = ui.key("picker").child("filter").child("remove")
                 let .Some(r) = scene.rect_of(id) else { assert false; return }
                 assert r.x >= 0.0 && r.x + r.w <= width && r.h > 0.0
-                let (a, b) = (((r.x + r.w / 2.0) * 16.0).to_i32(), ((r.y + r.h / 2.0) * 16.0).to_i32())
-                route_batch(mut p, mut sh, mut scene, [
-                    ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: 0, a, b, t_ns: 1 },
-                    ui.engine.HostEvent { kind: ui.engine.EV_UP, mods: 0, a, b, t_ns: 2 }
-                ], mut browser)
+                route_batch(mut p, mut sh, mut scene, press_and_release(r), mut browser)
             }
             assert p.scoped.is_none() && p.query == "lantern" && scene.focused() == field_id(p)
             assert !p.pending && p.results.is_none() && p.preview.is_none() && p.trail.is_empty()

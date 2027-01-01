@@ -438,13 +438,16 @@ test "opening an imported tag with a space from a suggestion preserves exact sco
 test "a separate tag filter keeps spaced names intact through words, links and Back" {
     provide { std.sys.MemFs } {
         seed_pier()?
-        let filtered = State { separate_filter: true, active: true, query: "#se", pending: true, worker: "/w" }
+        let filtered = State { separate_filter: true, active: true, query: "#se", pending: true, worker: "/w", folder: "/home" }
         let empty = tags.browser("/db", ["/notes", "0", "bay.md"])
         assert settle(mut filtered, mut empty) && suggesting(filtered) && filtered.scoped.is_none()
         let _ = act(mut filtered, .Pick(1))
         let _ = act(mut filtered, .Accept)
         assert settle(mut filtered, mut empty) && filtered.scoped == .Some("sea pier")
         let _ = act(mut filtered, .Changed("lantern"))
+        // Even a queued action from the old footer cannot replace the filter.
+        let _ = act(mut filtered, .Files)
+        assert !filtered.pending && !filtered.listing && filtered.scoped == .Some("sea pier") && filtered.query == "lantern"
         let _ = act(mut filtered, .Semantic)
         assert !filtered.running && filtered.serial == 0 && !filtered.pending
         let _ = act(mut filtered, .Accept)

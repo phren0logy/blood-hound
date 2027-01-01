@@ -237,7 +237,8 @@ review closes and you start again. The same happens if you leave the window.
 On the other device:
 
 1. Move the file into your home folder. Keep its `fibril-tags-` name and `.txt` ending.
-2. Press Ctrl+O or Command+O, or click **Open tag file**. The picker lists the names of
+2. If a tag filter is showing, go back or click **Remove filter** first.
+   Press Ctrl+O or Command+O, or click **Open tag file**. The picker lists
    the tag files there. It opens none until you choose one with Enter.
 3. Read what would change in this device's tags. **Nothing is saved yet.** Escape goes
    back to the list.
