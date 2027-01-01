@@ -67,6 +67,7 @@ test "a carried file gives two devices the same tag and leaves everything else b
         let back = carried("/phone", "/desk", "ocean")?
         assert back.contains("sea (also harbor, water) becomes ocean (also harbor, sea, water)")
         assert back.contains("item #0 changes from [private, sea] to [ocean, private]")
+        assert !back.contains("stay separate")
         let desk = store("/desk")
         phone = store("/phone")
         assert resolve(desk, "sea") is .Some(a) && resolve(phone, "sea") is .Some(b) && desk.tags[a] == phone.tags[b]
@@ -157,6 +158,77 @@ test "picker approval of a visible receipt stays unknown while the directory flu
         let (outcome, said) = approve(mut reopened, retry)
         assert outcome == .Done && said.status == "Tags saved"
         assert std.sys.Fs.read("/pond/catalogue.fibril")? == visible && store("/pond").revision == 1
+    }
+}
+
+test "both reviews explain a blocked rename and only a merge joins the two tags" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        device("/a", 11, ["create 0 file local - one", "create-tag 1 0 sea"])?
+        device("/b", 22, ["create 0 file local - two", "create 1 file local - three", "create-tag 2 1 ocean"])?
+        assert carried("/a", "/b", "sea")?.starts_with("new tag sea\ncode ")
+        let b = store("/b")
+        assert command(mut b, "assign 5 0 sea") == "ok" && publish("/b/catalogue.fibril", b) == .Saved
+        let before = std.sys.Fs.read("/b/catalogue.fibril")?
+        let a = store("/a")
+        assert command(mut a, "rename 3 sea ocean") == "ok" && publish("/a/catalogue.fibril", a) == .Saved
+        let file = sent("/a", "ocean")?
+        std.sys.write_text("/tide.txt", file)?
+        let cli = run("--receive /b", file)?
+        let .Some(browser_b) = browser("/b", []) else { assert false; return }
+        let .Ok(offer) = incoming(mut browser_b, "/tide.txt") else { assert false; return }
+        let why = "The file renames sea to ocean. That name is taken here, so sea and ocean stay separate."
+        assert cli == "$why\ncode ${offer.code}\n"
+        assert offer.review == why
+        assert offer.text == file && std.sys.Fs.read_text("/tide.txt")? == file
+        assert std.sys.Fs.read("/b/catalogue.fibril")? == before
+        let (outcome, _) = approve(mut browser_b, offer)
+        assert outcome == .Done
+        let saved = store("/b")
+        assert saved.revision == b.revision + 1 && saved.tags == b.tags && saved.objects == b.objects
+        assert tag_names(saved, 0) == "sea" && tag_names(saved, 1) == "ocean"
+        assert run("--receive /b", file)?.starts_with("nothing new\ncode ")
+        let .Ok(retry) = incoming(mut browser_b, "/tide.txt") else { assert false; return }
+        assert retry.review == "nothing new"
+        assert command(mut saved, "merge ${saved.revision} ocean sea") == "ok" && publish("/b/catalogue.fibril", saved) == .Saved
+        assert !carried("/b", "/a", "sea")?.contains("stay separate")
+        a = store("/a")
+        assert a.tags.len() == 1 && a.tags[0] == saved.tags[0]
+    }
+}
+
+test "a blocked rename appears alongside effects only while the rename is new" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        device("/a", 11, ["create 0 file local - one", "create-tag 1 0 sea"])?
+        device("/b", 22, ["create 0 file local - two", "create-tag 1 0 oc\u{202e}ean"])?
+        let _ = carried("/a", "/b", "sea")?
+        let a = store("/a")
+        assert command(mut a, "rename 3 sea oc\u{202e}ean") == "ok"
+        assert command(mut a, "alias 4 sea reef") == "ok" && publish("/a/catalogue.fibril", a) == .Saved
+        let file = sent("/a", "sea")?
+        let review = run("--receive /b", file)?
+        let why = r#"The file renames sea to oc\u{202e}ean. That name is taken here, so sea and oc\u{202e}ean stay separate."#
+        assert review.starts_with("sea becomes sea (also reef)\n$why\ncode ")
+        assert command(mut a, "alias 5 sea wave") == "ok" && publish("/a/catalogue.fibril", a) == .Saved
+        let newer = sent("/a", "sea")?
+        let before = std.sys.Fs.read("/b/catalogue.fibril")?
+        assert run("--accept /b ${code_of(review)}", newer, 5)?.contains("review it again")
+        assert std.sys.Fs.read("/b/catalogue.fibril")? == before
+        assert run("--accept /b ${code_of(review)}", file)? == "saved\n"
+        let next = run("--receive /b", newer)?
+        std.r#test.assert_eq_str("only the new alias", next, "sea (also reef) becomes sea (also reef, wave)\ncode ${code_of(next)}\n")
+    }
+}
+
+test "a superseded rename is not the name requested by the file" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        device("/a", 11, ["create 0 file local - one", "create-tag 1 0 sea"])?
+        device("/b", 22, ["create 0 file local - two", "create-tag 1 0 ocean"])?
+        let _ = carried("/a", "/b", "sea")?
+        let a = store("/a")
+        assert command(mut a, "rename 3 sea ocean") == "ok"
+        assert command(mut a, "rename 4 ocean bay") == "ok" && publish("/a/catalogue.fibril", a) == .Saved
+        let review = carried("/a", "/b", "bay")?
+        assert review.starts_with("sea becomes bay (also sea)\ncode ")
     }
 }
 

@@ -65,7 +65,7 @@ priv fn other_format(text: str) -> bool {
 
 // Tags only, from a file this version would have written itself. A clock near
 // its limit would leave the receiver unable to save its next edit.
-priv fn opened(text: str) -> Catalogue fails { Refusal } {
+priv fn opened(text: str) -> (Catalogue, Vec<Operation>) fails { Refusal } {
     let damaged = Refusal { reason: "this is not a Hound tag file, or it is damaged" }
     if other_format(text) { fail Refusal { reason: "this file is marked as another version of the Hound tag format. Use the same version of Hound on both devices, then make the file again" } }
     if text.len() > PARCEL_LIMIT || !text.starts_with("$PARCEL\n") || !text.ends_with("\n") { fail damaged }
@@ -80,7 +80,7 @@ priv fn opened(text: str) -> Catalogue fails { Refusal } {
     let .Some(ops) = history(c) else { fail damaged }
     // Sound, so not damage. Earlier versions wrote files like this.
     if !ops.all({ op => about_tags(op) }) { fail Refusal { reason: "this file names items as well as tags, which Hound does not accept. Update Hound on the other device, then make the file again" } }
-    c
+    (move c, move ops)
 }
 
 priv fn known_ids(tag: Tag) -> Vec<str> {
@@ -126,15 +126,41 @@ priv fn effects(before: Catalogue, after: Catalogue) -> Vec<str> {
     lines
 }
 
+// A file carries old spellings too. Explain only a new rename to the sender's
+// current name when another tag here still owns that name after replay.
+priv fn clashes(mut lines: Vec<str>, before: Catalogue, after: Catalogue, theirs: Catalogue, ops: Vec<Operation>) {
+    let known = Set.new<str>()
+    for old in history(before) ?? { return } { let _ = known.insert(old.id.clone()) }
+    let shown = Set.new<u64>()
+    for op in ops {
+        if op.verb != "rename" || known.contains(op.id) { continue }
+        let .Some(source) = tag_id(theirs, op.tag) else { continue }
+        if theirs.tags[source].name != op.name || theirs.tags[source].retired.contains(op.tag) { continue }
+        let .Some(t) = tag_id(after, op.tag) else { continue }
+        if after.tags[t].retired.contains(op.tag) { continue }
+        let .Some(other) = resolve(after, op.name) else { continue }
+        let .Some(previous) = resolve(before, op.name) else { continue }
+        if other == t || tag_id(after, before.tags[previous].ids[0]) != .Some(other) || !shown.insert(t) { continue }
+        let local = tag_label(after.tags[t].name)
+        let name = tag_label(op.name)
+        let owner = tag_label(after.tags[other].name)
+        lines.push("The file renames $local to $name. That name is taken here, so $local and $owner stay separate.")
+    }
+}
+
 priv struct Received { review: Vec<str>, code: str, after: Catalogue }
 
 priv fn received(c: Catalogue, text: str) -> Received fails { Refusal } {
-    let theirs = opened(text)?
+    let (theirs, ops) = opened(text)?
     let conflict = Refusal { reason: "this file conflicts with your catalogue" }
     let batches = theirs.journal.replica.batches_for(c.journal.replica, theirs.journal.replica.entry_count()) ?? { fail conflict }
     let after = c.clone()
     for batch in batches { if deliver(mut after, batch).is_none() { fail conflict } }
     let review = effects(c, after)
+    if !batches.is_empty() && ops.any({ op => op.verb == "rename" }) {
+        replay(mut theirs, ops)
+        clashes(mut review, c, after, theirs, ops)
+    }
     if review.is_empty() { review.push(if batches.is_empty() { "nothing new" } else { "history only, with no visible change" }) }
     Received { review: move review, code: code("${c.journal.replica.snapshot()}\n$text"), after: move after }
 }
