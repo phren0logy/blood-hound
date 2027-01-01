@@ -56,6 +56,7 @@ not print 0. `install-check` refuses a picker without it.
 | Start or resume in the picker | Ctrl+K | Command+K |
 | Attach a selected tag in a draft window | Ctrl+Enter | Command+Return |
 | Search by words or preview a passage in a browse window | Enter | Return |
+| Remove the chosen tag filter and keep the words | Ctrl+F | Command+F |
 | Close all notes in a browse window | Ctrl+R | Command+R |
 | Run the chosen model or online search in a configured browse window | Ctrl+Enter | Command+Return |
 | Change between local, online and both, when both are set up | Ctrl+T | Command+T |
@@ -65,8 +66,8 @@ not print 0. `install-check` refuses a picker without it.
 | Use this layout for every task | Ctrl+Shift+L | Command+Shift+L |
 | Open a numbered tag link | Ctrl+1 to Ctrl+6 | Command+1 to Command+6 |
 
-The [terminal picker](#in-a-terminal) has the same functions with keys every
-terminal can send. The [phone screens](mobile.md) are a separate trial.
+The [terminal picker](#in-a-terminal) and [phone screens](mobile.md) keep
+the tag in the search field. The separate filter is for the desktop window.
 
 You can also click a row, button, tag link or footer item. The search field
 keeps the keyboard. Clicking an empty part of a draft window suspends it.
@@ -154,6 +155,8 @@ handles and their collection-relative paths.
 ./build/tags-picker "$DIR" --notes "$NOTES" 0 first.md 1 second.md
 ```
 
+With no filter selected, the field accepts these searches.
+
 | Input | Results |
 | --- | --- |
 | Empty | All tag names |
@@ -162,11 +165,24 @@ handles and their collection-relative paths.
 | `#home sink` | Those references plus matches in allowed notes in that scope |
 | `sink` | Matches across all notes explicitly allowed for this window |
 
-If a pasted search says **Check the tag marker**, clear the field and type
+**Search within a tag.** Open a tag from the list, a suggestion or a
+numbered link. Its catalogue name appears beside **Remove filter**. Type
+words in the field and press Enter. Editing the words keeps the filter.
+An empty field lists the tagged items, including those under child tags.
+For example, open `sea pier` and type `lantern` to find that word in notes
+tagged `sea pier` or one of its child tags.
+Typing `#sea pier` without a filter searches for `pier` under `sea`.
+
+**Remove filter** (Ctrl+F or Command+F) keeps your words and clears the
+results and preview. Press Enter to search those words across the notes
+you allowed. To return to the tag list, clear the field and press Enter.
+The filter uses word search only. To request a model search, remove it
+and type `#tag words` before using the [model shortcut](#choose-a-search-method).
+
+If a pasted search says **Check the tag marker**, enter only words while
+a filter is shown. Without a filter, clear the field and type
 `#` followed by the exact tag name, then a space and your words. A fullwidth
-`＃` or an ideographic space before `#` stops the search. Spaces inside names
-can matter. To browse an imported tag named `sea pier`, choose it from the
-list, a suggestion or a link. Typing `#sea pier` searches for `pier` under `sea`.
+`＃` or an ideographic space before `#` stops the search.
 
 Use arrows to navigate and Enter to browse a tag, search or preview a
 passage. Escape goes back one step, so a tag opened from the list returns to

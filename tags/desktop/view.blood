@@ -129,11 +129,12 @@ priv fn draw_foot(p: picker.State, c: Paint, mut v: ui.View<picker.Act>) {
 // Shown until the first key is known to reach this window.
 priv fn draw_start(p: picker.State, c: Paint, mut v: ui.View<picker.Act>) {
     let again = p.selection == .Suspended
-    v.key(.Char { ch: 'k' }, ui.Mods { cmd: true }, .Focus)
+    let start: picker.Act = if p.source.is_some() { .Focus } else { .StartBrowse }
+    v.key(.Char { ch: 'k' }, ui.Mods { cmd: true }, start.clone())
     v.col("start", ui.Box { h: .Fill, gap: 14.0, justify: .Center }.with_pad_all(24.0)) { mut v =>
         v.text("title", if again { "Focus changed" } else { "Ready" }, title_pen(mut v, c, 0))
         v.text("help", if again { "Resume, then review your choice." } else { "Wait for the search field before typing." }, body_pen(mut v, c))
-        button(mut v, "go", if again { "RESUME  ${modifier()}+K" } else { "START  ${modifier()}+K" }, c, true, .Focus)
+        button(mut v, "go", if again { "RESUME  ${modifier()}+K" } else { "START  ${modifier()}+K" }, c, true, start.clone())
     }
 }
 
@@ -293,7 +294,9 @@ priv fn draw_search(p: picker.State, c: Paint, mut v: ui.View<picker.Act>) {
                 ctx.arc(pt(5.0, 5.0), 4.0, 0.0, 6.2831, st)
                 ctx.line(pt(8.0, 8.0), pt(12.0, 12.0), st)
             }
-            v.col("entry", ui.Box { w: .Fixed(if roomy { 300.0 } else { 260.0 }) }) { mut v => entry(p, c, mut v, "#tag, words, or #tag words", 30.0, 13.0) }
+            v.col("entry", ui.Box { w: .Fixed(if roomy { 300.0 } else { 260.0 }) }) { mut v =>
+                entry(p, c, mut v, if picker.filtered(p) { "Words in this tag" } else { "#tag, words, or #tag words" }, 30.0, 13.0)
+            }
         }
     }
     line(mut v, "rule-head", c)
@@ -303,6 +306,16 @@ priv fn draw_search(p: picker.State, c: Paint, mut v: ui.View<picker.Act>) {
         navigation(mut v)
     }
     v.key(.Char { ch: 'r' }, ui.Mods { cmd: true }, .Revoke)
+    if p.separate_filter && p.scoped is .Some(tag) {
+        let ready = p.selection != .Composing
+        v.row("filter", ui.Box { h: .Fixed(44.0), gap: 14.0, align: .Center, style: fill(mut v, c.panel) }.with_pad_xy(14.0, 5.0)) { mut v =>
+            v.scroll("label", ui.Box { h: .Fill }) { mut v =>
+                v.text("name", "#${tags.tag_label(tag)}", pen(mut v, c.ink, STRONG, 12.0))
+            }
+            button(mut v, "remove", "REMOVE FILTER  ${modifier()}+F", c, ready, .RemoveFilter)
+        }
+        if ready { v.key(.Char { ch: 'f' }, ui.Mods { cmd: true }, .RemoveFilter) }
+    }
     v.key(.Char { ch: 's' }, ui.Mods { cmd: true }, .Carry)
     v.key(.Char { ch: 'o' }, ui.Mods { cmd: true }, .Files)
     v.row("reading", ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
@@ -322,10 +335,12 @@ priv fn draw_approval(f: tags.TagFile, c: Paint, mut v: ui.View<picker.Act>) {
     }
 }
 
-priv fn asks(p: picker.State) -> bool { p.file.is_some() || !p.worker.is_empty() || p.service.is_some() }
+priv fn asks(p: picker.State) -> bool { !picker.filtered(p) && (p.file.is_some() || !p.worker.is_empty() || p.service.is_some()) }
 
 // Between the head and the foot, above any model search strip.
-priv fn body_height(p: picker.State, height: f32) -> f32 { height - 80.0 - (if asks(p) { 55.0 } else { 0.0 }) }
+priv fn body_height(p: picker.State, height: f32) -> f32 {
+    height - 80.0 - (if picker.filtered(p) { 44.0 } else if asks(p) { 55.0 } else { 0.0 })
+}
 
 priv fn heading(p: picker.State, c: Paint, count: u64) -> str {
     if p.file is .Some(f) { return if f.incoming { "ACCEPT TAGS" } else { "CARRY TAG" } }
@@ -333,7 +348,7 @@ priv fn heading(p: picker.State, c: Paint, count: u64) -> str {
     if p.listing { return "TAG FILES" }
     if p.preview.is_some() { return "PASSAGE" }
     if count == 0 { return "TAGS AND PASSAGES" }
-    let what = if picker.suggesting(p) { "SUGGESTIONS" } else if p.query.trim().is_empty() { "TAGS" } else { "RESULTS" }
+    let what = if picker.suggesting(p) { "SUGGESTIONS" } else if p.scoped.is_none() && p.query.trim().is_empty() { "TAGS" } else { "RESULTS" }
     match c.mode { .Relay => "[ $what ]", .Sonar => "MAP  /  $count $what", .Press => if p.needs_pick { "$count $what" } else { "$what  ${p.cursor + 1} / $count" } }
 }
 
@@ -399,8 +414,13 @@ priv fn draw_results(p: picker.State, r: tags.Results, width: f32, room: f32, ta
 // The selected row, or the open passage, with the way onward.
 priv fn draw_article(p: picker.State, c: Paint, list: bool, mut v: ui.View<picker.Act>) {
     let .Some(r) = p.results else {
-        v.text("title", "Find a tag or passage", title_pen(mut v, c, 0))
-        v.text("copy", "Type a #tag, words, or both. Leave it empty to list every tag.", body_pen(mut v, c))
+        if picker.filtered(p) {
+            v.text("title", "Search this tag", title_pen(mut v, c, 0))
+            v.text("copy", "Enter words or leave the field empty to list tagged items.", body_pen(mut v, c))
+        } else {
+            v.text("title", "Find a tag or passage", title_pen(mut v, c, 0))
+            v.text("copy", "Type a #tag, words, or both. Leave it empty to list every tag.", body_pen(mut v, c))
+        }
         enter_button(p, c, mut v)
         return
     }
@@ -451,7 +471,7 @@ priv fn draw_relay(p: picker.State, c: Paint, mut v: ui.View<picker.Act>) {
     v.col("aside", ui.Box { w: .Fixed(side), h: .Fill, style: fill(mut v, c.panel) }) { mut v =>
         v.row("count", ui.Box { h: .Fixed(39.0), align: .Center }.with_pad_xy(13.0, 0.0)) { mut v =>
             let count = if p.results is .Some(r) { r.rows.len() } else { 0 }
-            v.row("name", ui.Box {}) { mut v => v.text("label", if p.listing { "FILES / $count" } else if picker.suggesting(p) { "SUGGESTIONS / $count" } else if p.query.trim().is_empty() { "TAGS / $count" } else { "RESULTS / $count" }, pen(mut v, c.accent, STRONG, 12.0)) }
+            v.row("name", ui.Box {}) { mut v => v.text("label", if p.listing { "FILES / $count" } else if picker.suggesting(p) { "SUGGESTIONS / $count" } else if p.scoped.is_none() && p.query.trim().is_empty() { "TAGS / $count" } else { "RESULTS / $count" }, pen(mut v, c.accent, STRONG, 12.0)) }
             stripes(mut v, "stripe", c, ui.Size.new(60.0, 10.0), 10, 6.0, 2.0)
         }
         line(mut v, "rule", c)

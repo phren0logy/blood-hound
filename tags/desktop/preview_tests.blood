@@ -284,6 +284,113 @@ priv fn typed(text: str) -> Vec<ui.engine.HostEvent> {
     [key_event(ui.engine.EV_TEXT, c.to_i32()) for c in text.chars()]
 }
 
+test "desktop filter escapes canonical names and accepts words queued after a suggestion" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        std.sys.Fs.make_dir_all("/db")?
+        assert picker_cli("--init", "")? == ""
+        assert picker_cli("--store", "create 0 file local - pine\ncreate-tag 1 0 p\u{200b}ine\nalias 3 p\u{200b}ine cedar\nquit\n")?.ends_with("rev 4\n")
+        let browser = tags.browser("/db", [])
+        let p = picker.State {}
+        let sh = ui.Window.headless(.Dark)
+        defer sh.close()
+        let scene = ui.Scene.new<picker.Act>(540.0, 420.0)
+        present_picker(p, mut sh, mut scene)
+        let enter = key_event(ui.engine.EV_KEY, 13)
+        route_batch(mut p, mut sh, mut scene, [key_event(ui.engine.EV_KEY, 107, 1)], mut browser)
+        route_batch(mut p, mut sh, mut scene, typed("#ced"), mut browser)
+        route_batch(mut p, mut sh, mut scene, [enter], mut browser)
+        assert picker.suggesting(p) && p.scoped.is_none()
+        present_picker(p, mut sh, mut scene)
+        route_batch(mut p, mut sh, mut scene, [enter, key_event(ui.engine.EV_TEXT, 97)], mut browser)
+        assert p.scoped == .Some("p\u{200b}ine") && p.query == "a" && p.results.is_none()
+        for layout in [picker.Layout.Relay, .Sonar, .Press] {
+            p.look.layouts.browse = layout
+            for width in [540.0f32, 920.0] {
+                let shown = texts_at(p, width, 520.0)
+                assert shown.contains(r"#p\u{200b}ine") && !shown.contains("#p\u{200b}ine")
+                assert shown.contains("Search this tag") && shown.contains("SEARCH  Enter")
+            }
+        }
+        route_batch(mut p, mut sh, mut scene, [key_event(ui.engine.EV_KEY, 27)], mut browser)
+        assert p.query == "#ced" && p.scoped.is_none() && picker.suggesting(p)
+    }
+}
+
+test "desktop tag filter keeps edits local until explicit removal and search" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        std.sys.Fs.make_dir_all("/db")?
+        std.sys.write_text("/db/cove.md", "lantern by water")?
+        std.sys.write_text("/db/grove.md", "lantern in trees")?
+        std.sys.write_text("/db/hill.md", "lantern on hill")?
+        assert picker_cli("--init", "")? == ""
+        assert picker_cli("--store", "create 0 file local - cove\ncreate 1 file local - grove\ncreate 2 file local - hill\ncreate-tag 3 0 cove\ncreate-tag 5 1 grove\nassign 7 2 cove\nquit\n")?.ends_with("rev 8\n")
+        let store = std.sys.Fs.read("/db/catalogue.fibril")?
+        let enter = key_event(ui.engine.EV_KEY, 13)
+        for width in [540.0f32, 920.0] {
+            let browser = tags.browser("/db", ["/db", "0", "cove.md", "1", "grove.md"])
+            let p = picker.State { notes: true, folder: "/home", worker: "/w" }
+            let sh = ui.Window.headless(.Dark)
+            defer sh.close()
+            let scene = ui.Scene.new<picker.Act>(width, 520.0)
+            present_picker(p, mut sh, mut scene)
+            route_batch(mut p, mut sh, mut scene, [key_event(ui.engine.EV_KEY, 107, 1), enter], mut browser)
+            assert p.scoped == .Some("cove")
+            present_picker(p, mut sh, mut scene)
+            assert p.query.is_empty() && !picker.opens_row(p) && action(p).is_empty()
+            let shown = texts_at(p, width, 520.0)
+            assert shown.contains("#cove") && shown.contains("REMOVE FILTER  ${modifier()}+F") && !shown.contains("ASK  ${modifier()}+Enter")
+            route_batch(mut p, mut sh, mut scene, typed("lantern"), mut browser)
+            route_batch(mut p, mut sh, mut scene, [enter], mut browser)
+            assert p.results is .Some(found) && found.passages == 1 && found.rows[0].text == "lantern by water"
+            assert p.query == "lantern" && p.scoped == .Some("cove")
+            route_batch(mut p, mut sh, mut scene, typed("s"), mut browser)
+            assert p.query == "lanterns" && p.results.is_none() && !p.pending
+            route_batch(mut p, mut sh, mut scene, [key_event(ui.engine.EV_KEY, 127), enter], mut browser)
+            assert p.query == "lantern" && p.scoped == .Some("cove")
+            assert p.results is .Some(again) && again.passages == 1 && again.rows[0].text == "lantern by water"
+            let remove = key_event(ui.engine.EV_KEY, 102, 1)
+            route_batch(mut p, mut sh, mut scene, [key_event(ui.engine.EV_KEY, 13, 1), key_event(ui.engine.EV_KEY, 115, 1), enter], mut browser)
+            assert !p.running && p.serial == 0 && p.file.is_none() && (p.preview ?? "").ends_with("lantern by water")
+            route_batch(mut p, mut sh, mut scene, [key_event(ui.engine.EV_PREEDIT, 0, 1), remove, key_event(ui.engine.EV_PREEDIT, 0)], mut browser)
+            assert p.scoped == .Some("cove") && p.preview.is_some()
+            if width < 800.0 {
+                route_batch(mut p, mut sh, mut scene, [remove], mut browser)
+            } else {
+                let id = ui.key("picker").child("filter").child("remove")
+                let .Some(r) = scene.rect_of(id) else { assert false; return }
+                assert r.x >= 0.0 && r.x + r.w <= width && r.h > 0.0
+                let (a, b) = (((r.x + r.w / 2.0) * 16.0).to_i32(), ((r.y + r.h / 2.0) * 16.0).to_i32())
+                route_batch(mut p, mut sh, mut scene, [
+                    ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: 0, a, b, t_ns: 1 },
+                    ui.engine.HostEvent { kind: ui.engine.EV_UP, mods: 0, a, b, t_ns: 2 }
+                ], mut browser)
+            }
+            assert p.scoped.is_none() && p.query == "lantern" && scene.focused() == field_id(p)
+            assert !p.pending && p.results.is_none() && p.preview.is_none() && p.trail.is_empty()
+            let .Some(checked) = std.mem.take(mut browser) else { assert false; return }
+            assert tags.read_passage(mut checked, 1).is_none()
+            browser = .Some(move checked)
+            route_batch(mut p, mut sh, mut scene, [enter], mut browser)
+            assert p.results is .Some(all) && all.passages == 2 && [r.text.clone() for r in all.rows] == ["lantern by water", "lantern in trees"]
+            // A field edit must not consume the changed-note refusal before submission.
+            if width >= 800.0 {
+                present_picker(p, mut sh, mut scene)
+                route_batch(mut p, mut sh, mut scene, [key_event(ui.engine.EV_KEY, 49, 1)], mut browser)
+                assert p.scoped == .Some("cove")
+                route_batch(mut p, mut sh, mut scene, typed("lantern"), mut browser)
+                route_batch(mut p, mut sh, mut scene, [enter], mut browser)
+                assert picker.reading(p)
+                std.sys.write_text("/db/cove.md", "lantern by rocks")?
+                route_batch(mut p, mut sh, mut scene, typed("s"), mut browser)
+                assert p.results.is_none() && !p.pending
+                route_batch(mut p, mut sh, mut scene, [enter], mut browser)
+                assert p.results is .Some(stale) && stale.refused && stale.rows.is_empty()
+            }
+        }
+        assert std.sys.Fs.read("/db/catalogue.fibril")? == store
+    }
+}
+
 @derive(Copy, Eq)
 priv enum Loss { Edit, Revoke, Untag }
 
@@ -412,7 +519,7 @@ test "desktop prefix suggestions show safe labels and OPEN without offering carr
         let _ = update(mut p, .Changed("#vio"), ui.Cmds.new())
         route_batch(mut p, mut sh, mut scene, [enter, enter], mut browser)
         let opened = texts_at(p, 920.0, 520.0)
-        assert p.query == "#orchard/plum" && opened.contains("ITEM #0  /  1 OF 1") && !opened.contains("OPEN  Enter")
+        assert p.query.is_empty() && opened.contains("#orchard/plum") && opened.contains("ITEM #0  /  1 OF 1") && !opened.contains("OPEN  Enter")
         route_batch(mut p, mut sh, mut scene, [escape], mut browser)
         let returned = texts_at(p, 920.0, 520.0)
         assert p.query == "#vio" && returned.contains("OPEN  Enter") && returned.contains("#orchard/plum · alias violet")
