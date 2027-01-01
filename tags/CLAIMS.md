@@ -11,7 +11,11 @@ omission without losing the earlier preview. Revocation, an edit and tag
 removal prevent disclosure. The checks failed when we skipped refresh,
 ignored the end offset, accepted a newer digest or bypassed tag membership.
 
-The tags workflow passed 258 tests in a clean copy. In the [pool example](lab/README.md#search-a-tag-and-read-a-passage),
+The tags workflow passed 259 tests in a clean copy. Both worker entry
+points built. The worker test constructs a row using the original fields
+and checks that `--citations` adds only the requested JSON line. It
+caught a fabricated citation for a row without a tagged source.
+In the [pool example](lab/README.md#search-a-tag-and-read-a-passage),
 21 bytes left out a 22-byte paragraph. A fresh single-file grant returned
 that paragraph. The catalogue and both notes stayed byte-identical.
 An extra file argument and a later edit outside the range gave empty

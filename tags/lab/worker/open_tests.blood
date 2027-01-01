@@ -1,5 +1,11 @@
 namespace worker
 
+test "a caller can still construct a cited row without a tagged request" {
+    let row = tags.Cited { hit: "p1", relative: "sign.md", digest: "sample", heading: "Bay", start: 6, end: 15 }
+    assert row.relative == "sign.md" && row.digest == "sample" && row.start == 6 && row.end == 15
+    assert tags.citation(row).is_none()
+}
+
 test "open one omission with a fresh grant and the original whole note revision" {
     provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
         std.sys.Fs.make_dir_all("/db")?
@@ -22,9 +28,16 @@ test "open one omission with a fresh grant and the original whole note revision"
         let first = std.sys.Stdio.Capture.stdout_text()?
         assert first.contains("\"Pier open\"") && !first.contains("closed")
         assert first.contains("p2 \"sign.md\" [23..42] \"Bay\"")
-        let parts = first.split("\nCitation ")
+        assert !first.contains("Citation ")
+        assert first.ends_with("Open the cited source or rerun with a larger text budget before drawing a conclusion.\n")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.feed_text("#port pier\n")
+        assert answers(["--citations", "words", "/db", "9", "/notes", "0", "sign.md"])? == 0
+        let extra = std.sys.Stdio.Capture.stdout_text()?
+        let parts = extra.split("\nCitation ")
         assert parts.len() == 2
         let citation = parts[1].lines()[0].clone()
+        assert extra.replace("Citation $citation\n", "") == first
         let grant = ["open", "/db", "/notes", "0", "sign.md"]
         std.sys.Stdio.Capture.clear_stdout()
         assert answers(["open", "/db", "/notes"])? == 2

@@ -41,16 +41,16 @@ budget fits that passage and leaves out “bicycle shed”.
    ID in the job. The library runs no model and sends nothing to a worker.
 3. Give the call a UTF-8 text byte limit and a callback. The callback gets
    two ordered slices, `Cited<retrieval.Match>` and `Cited<retrieval.Omission>`.
-   Both carry the occurrence ID and ranks in `hit` and a display `heading`.
-   The `citation` field holds the tag, catalogue handle, relative filename,
-   whole-file digest and half-open byte range. Only
+   Both carry the occurrence ID and ranks in `hit`, plus the relative
+   filename, heading, whole-file digest and half-open byte range. Only
    matches include passage text. Omissions show how many bytes the passage
    needed and how many remained. Budget separately for these source details.
-4. When a reader asks for one omitted passage, open a browser with a fresh
-   grant for that file in the same store and collection. Pass the row’s
-   `citation` to `tags.read_citation`. It returns the whole paragraph or
-   `.None` if the source or scope no longer matches. This leaves the
-   earlier selection intact and needs no vectors.
+4. Call `tags.citation(row)` inside the callback to get a citation with the
+   tag and catalogue handle. Rows without a tagged source give `.None`.
+   When the reader asks for an omitted passage, open a browser with a fresh
+   grant for that file in the same store and collection. Pass the citation
+   to `tags.read_citation`. It returns the whole paragraph or `.None` if the
+   source or scope no longer matches. The earlier selection stays intact.
 
 The browser checks access and revisions before ranking and again before
 the callback. A changed note or revoked grant prevents delivery. Discard

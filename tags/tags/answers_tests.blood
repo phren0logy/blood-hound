@@ -32,15 +32,13 @@ test "tagged answers find a library by meaning and withhold late results" {
             let a = hits[0]
             assert a.hit.passage.id == "p2" && a.hit.passage.text == "library desk"
             assert a.hit.word_rank.is_none() && a.hit.semantic_rank == .Some(1)
-            let first = a.citation
-            assert first.relative == "b.md" && a.heading == "Room" && first.start == 7 && first.end == 19
-            assert first.digest.len() == 64
+            assert a.relative == "b.md" && a.heading == "Room" && a.start == 7 && a.end == 19
+            assert a.digest.len() == 64
             let gap = omitted[0]
             assert gap.hit.id == "p3" && gap.hit.semantic_rank == .Some(2) && gap.hit.word_rank.is_none()
-            let second = gap.citation
-            assert second.relative == "b.md" && gap.heading == "Room" && second.start == 21 && second.end == 33
-            assert second.digest == first.digest && gap.hit.remaining_bytes == 0 && gap.hit.text_bytes == 12
-            skipped = .Some(second.clone())
+            assert gap.relative == "b.md" && gap.heading == "Room" && gap.start == 21 && gap.end == 33
+            assert gap.digest == a.digest && gap.hit.remaining_bytes == 0 && gap.hit.text_bytes == 12
+            skipped = citation(gap)
         }?
         let .Some(citation) = skipped else { assert false; return }
         let grant = ["/notes", "1", "b.md"]

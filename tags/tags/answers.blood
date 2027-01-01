@@ -11,20 +11,32 @@ pub struct Citation {
     pub end: u64
 }
 
+/// A match or budget omission with its half-open UTF-8 range in the checked note.
 pub struct Cited<T> {
     pub hit: T
+    pub relative: str
+    pub digest: str
     pub heading: str
-    pub citation: Citation
+    pub start: u64
+    pub end: u64
+    tagged_item: Option<(str, u64)> = .None
 }
 
-priv fn cite<T>(move hit: T, loc: Location, tag: str, item: u64) -> Cited<T> {
+priv fn cite<T>(move hit: T, loc: Location, scope: Scope, item: u64) -> Cited<T> {
     Cited {
-        hit: move hit, heading: loc.section.heading.clone(),
-        citation: Citation {
-            tag: tag.clone(), item, relative: loc.relative.clone(), digest: loc.digest.clone(),
-            start: loc.section.start, end: loc.section.end
-        }
+        hit: move hit, relative: loc.relative.clone(), digest: loc.digest.clone(),
+        heading: loc.section.heading.clone(), start: loc.section.start, end: loc.section.end,
+        tagged_item: match scope { .Tagged(tag) => .Some((tag.clone(), item)), .All => .None }
     }
+}
+
+/// Only results from a tagged request carry a handle for reopening.
+pub fn citation<T>(row: Cited<T>) -> Option<Citation> {
+    let .Some((tag, item)) = row.tagged_item else { return .None }
+    .Some(Citation {
+        tag: tag.clone(), item, relative: row.relative.clone(), digest: row.digest.clone(),
+        start: row.start, end: row.end
+    })
 }
 
 /// Read a whole paragraph from the current grants without changing the ranked results.
@@ -52,7 +64,6 @@ pub fn with_answers(mut b: Browser, move job: Job, semantic: Option<retrieval.Se
     needs { std.sys.Fs } fails { ModelError } {
     let handles = check_sources(mut b, job)?
     let r = job.request
-    let .Tagged(tag) = r.scope else { fail .Unsupported }
     let sources: Map<str, u64> = Map.new()
     for i in 0..r.locations.len() {
         sources.insert(r.input.passages[i].id.clone(), i)
@@ -61,12 +72,12 @@ pub fn with_answers(mut b: Browser, move job: Job, semantic: Option<retrieval.Se
     let answers: Vec<Cited<retrieval.Match>> = []
     for hit in result.matches {
         let i = sources.get(hit.passage.id) ?? { fail .InvalidReply }
-        answers.push(cite(hit.clone(), r.locations[i], tag, handles[i]))
+        answers.push(cite(hit.clone(), r.locations[i], r.scope, handles[i]))
     }
     let omitted: Vec<Cited<retrieval.Omission>> = []
     for hit in result.omitted_for_budget {
         let i = sources.get(hit.id) ?? { fail .InvalidReply }
-        omitted.push(cite(hit.clone(), r.locations[i], tag, handles[i]))
+        omitted.push(cite(hit.clone(), r.locations[i], r.scope, handles[i]))
     }
     recheck(mut b, job)?
     invalidate(mut b.search)

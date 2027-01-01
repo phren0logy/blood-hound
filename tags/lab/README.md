@@ -93,11 +93,12 @@ whole-file SHA-256 so you can check the revision. Strings are JSON quoted.
 Changing 22 to 21 leaves out the whole passage. You still see its source,
 rank, length and the number of bytes left when it was skipped.
 
-To read just that passage, repeat the search with 21 bytes.
+To open a skipped passage later, put `--citations` before `words` or
+`answers`. This adds one JSON line per omission. Try it with 21 bytes.
 
 ```sh
 printf '#trip pool\n' |
-  ./build/local-search words "$demo/store" 21 "$demo/notes" 0 visit.md 1 other.md
+  ./build/local-search --citations words "$demo/store" 21 "$demo/notes" 0 visit.md 1 other.md
 ```
 
 Copy the JSON after `Citation` into `$demo/citation.json`. Check that you
