@@ -35,3 +35,10 @@ A sample or inconclusive result cannot establish a proof.
 When a required run is slow, use `--slowest` or phase profiling on that
 run. Reuse evidence only for matching inputs, compiler, dependencies and
 assumptions. Give the required combined checks one owner.
+
+## Choose a useful example
+
+Follow the selected item through preview and the attempted edit.
+Reuse an existing example to check both the displayed conflict and the
+unchanged source. Seeing a warning alone cannot establish that the
+original survived. Keep a device check for claims about keyboard access.

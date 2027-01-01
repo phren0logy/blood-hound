@@ -39,3 +39,10 @@ A sample or inconclusive result cannot establish a proof.
 When a required run is slow, use `--slowest` or phase profiling on that
 run. Reuse evidence only for matching inputs, compiler, dependencies and
 assumptions. Give the required combined checks one owner.
+
+## Choose a useful example
+
+Use a worked example to show which candidate the reader gets.
+A correct score can still select the wrong tied item. Preserve independent
+identity checks when consolidating examples. Stop once the agreed ranking
+decision is explained within the candidate set.

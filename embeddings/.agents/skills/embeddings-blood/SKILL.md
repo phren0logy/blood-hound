@@ -38,3 +38,9 @@ A sample or inconclusive result cannot establish a proof.
 When a required run is slow, use `--slowest` or phase profiling on that
 run. Reuse evidence only for matching inputs, compiler, dependencies and
 assumptions. Give the required combined checks one owner.
+
+## Choose a useful example
+
+Check what the caller can conclude from the vector. Keep a known
+numerical comparison separate from shape and size checks. Before adding
+a second fixture, name a failure that would pass the existing comparison.
