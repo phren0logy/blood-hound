@@ -1,5 +1,42 @@
 # Hound tags verification ledger
 
+## Read-only tag prefix suggestions
+
+**Observed** on the change based on `aead048` with Blood 0.0.29
+(`60aab0c7`). In the [shared picker check](picker/link_tests.blood),
+an invented catalogue holds `orchard/plum` (alias `violet`), `violin`
+(alias `viola`) and `orchardist`, with no open notes. Typing `#vio`
+leaves results empty until submitted. Submitting `#vio` offers
+`#orchard/plum · alias violet` and `#violin` once each in canonical
+order, with `suggestions` set, zero passages and carry disabled.
+Explicitly opening `#orchard/plum` shows only its assigned reference,
+and Escape returns to `#vio` at the chosen suggestion. `#orchard`
+retains only `orchard/plum` without including `orchardist`. With file
+grants open, `#violet lantern` returns one passage while `#vio lantern`
+returns zero rows, zero passages and refuses `prepare`. Changing the
+catalogue before opening a suggestion refuses stale results and leaves
+`#vio` in the query field; searching again lists the updated suggestions.
+The read-only steps leave `catalogue.fibril` byte-identical.
+
+The [browse lookup check](tags/browse_tests.blood) also covers
+unassigned exact names, aliases and whole-segment scopes (`#orchard`)
+staying strict while `#vio` still discovers unassigned tags. The
+[desktop](desktop/preview_tests.blood), [terminal](console/console_tests.blood)
+and [phone touch](mobile/touch_tests.blood) checks cover distinct
+suggestion headings and status lines, `OPEN`/`Open` availability
+(including sideways compact touch layout), hidden-control and terminal
+escape rendering in matched aliases, and return navigation. Planting
+duplicate alias rows, omitting `Open`/`OPEN` on non-empty suggestion
+queries or skipping the pre-open catalogue recheck each made the
+corresponding native test fail by assertion.
+
+A fresh clone passed 76 focused native tests and `tags_workflow.main -- verify`
+with 273 tests, seeded VM checks, lint, builds and process drills.
+Prefix suggestions match case-sensitive beginnings on tag-only `#prefix`
+submissions only; substring matching, `#prefix words` expansion and a
+separate removable scope filter are not included. Phone checks use
+synthetic touch events in memory and establish no physical device claim.
+
 ## Retry a search with omissions
 
 **Observed** on the change based on `61b9e97` with Blood 0.0.29

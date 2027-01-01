@@ -64,8 +64,8 @@ priv fn picker_cli(mode: str, input: str, dir: str = "/db") -> str needs { std.s
     }
 }
 
-priv fn texts(p: picker.State) -> Vec<str> {
-    let v = ui.View.new<picker.Act>(64, 540.0, 420.0)
+priv fn texts_at(p: picker.State, width: f32, height: f32) -> Vec<str> {
+    let v = ui.View.new<picker.Act>(64, width, height)
     draw(p, mut v)
     let bytes = std.bytes.Bytes.from_vec(v.decl.bytes.clone())
     let all: Vec<str> = []
@@ -76,6 +76,8 @@ priv fn texts(p: picker.State) -> Vec<str> {
     }
     all
 }
+
+priv fn texts(p: picker.State) -> Vec<str> { texts_at(p, 540.0, 420.0) }
 
 priv fn displays(p: picker.State, label: str) -> bool { texts(p).contains(label) }
 
@@ -353,5 +355,50 @@ test "multilingual lookup covers every allowed note, keeps ties in order and rep
         let miss = tags.lookup(mut b, "#rest café 東京")
         assert miss.passages == 0 && miss.status.ends_with("No matching passages")
         assert tags.read_passage(mut b, 1).is_none()
+    }
+}
+
+test "desktop prefix suggestions show safe labels and OPEN without offering carry" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        std.sys.Fs.make_dir_all("/db")?
+        std.sys.Fs.make_dir_all("/home")?
+        assert picker_cli("--init", "")? == ""
+        assert picker_cli("--store", "create 0 file local - plum\ncreate 1 file local - strings\ncreate-tag 2 0 orchard/plum\nalias 4 orchard/plum violet\nalias 5 orchard/plum v\u{200b}iolet\ncreate-tag 6 1 violin\nquit\n")?.ends_with("rev 8\n")
+        let store = std.sys.Fs.read("/db/catalogue.fibril")?
+        let .Some(b) = tags.browser("/db", []) else { assert false; return }
+        let browser: Option<tags.Browser> = .Some(move b)
+        let p = picker.State { folder: "/home" }
+        let sh = ui.Window.headless(.Dark)
+        defer sh.close()
+        let scene = ui.Scene.new<picker.Act>(920.0, 520.0)
+        present_picker(p, mut sh, mut scene)
+        let enter = key_event(ui.engine.EV_KEY, 13)
+        let escape = key_event(ui.engine.EV_KEY, 27)
+        route_batch(mut p, mut sh, mut scene, [key_event(ui.engine.EV_KEY, 107, 1)], mut browser)
+        route_batch(mut p, mut sh, mut scene, typed("#vio"), mut browser)
+        route_batch(mut p, mut sh, mut scene, [enter], mut browser)
+        present_picker(p, mut sh, mut scene)
+        let narrow = texts(p)
+        assert narrow.contains("Tag suggestions · Enter  Browse tag")
+        assert narrow.contains("#orchard/plum · alias violet") && narrow.contains("#violin")
+        assert !narrow.contains("Ctrl+S  Carry tag") && !narrow.contains("Cmd+S  Carry tag")
+        for (look, header) in [(picker.Layout.Relay, "[ SUGGESTIONS ]"), (.Sonar, "MAP  /  2 SUGGESTIONS"), (.Press, "SUGGESTIONS  1 / 2")] {
+            p.look.layouts.browse = look
+            let roomy = texts_at(p, 920.0, 520.0)
+            assert roomy.contains(header) && roomy.contains("SUGGESTED TAG  /  1 OF 2") && roomy.contains("OPEN  Enter")
+            assert !roomy.contains("Ctrl+S  Carry tag") && !roomy.contains("Cmd+S  Carry tag")
+        }
+        // An invisible control character in a matched alias is escaped when drawn.
+        let _ = update(mut p, .Changed("#v\u{200b}io"), ui.Cmds.new())
+        route_batch(mut p, mut sh, mut scene, [enter], mut browser)
+        assert displays(p, r"#orchard/plum · alias v\u{200b}iolet")
+        let _ = update(mut p, .Changed("#vio"), ui.Cmds.new())
+        route_batch(mut p, mut sh, mut scene, [enter, enter], mut browser)
+        let opened = texts_at(p, 920.0, 520.0)
+        assert p.query == "#orchard/plum" && opened.contains("ITEM #0  /  1 OF 1") && !opened.contains("OPEN  Enter")
+        route_batch(mut p, mut sh, mut scene, [escape], mut browser)
+        let returned = texts_at(p, 920.0, 520.0)
+        assert p.query == "#vio" && returned.contains("OPEN  Enter") && returned.contains("#orchard/plum · alias violet")
+        assert std.sys.Fs.read("/db/catalogue.fibril")? == store
     }
 }

@@ -333,7 +333,7 @@ priv fn heading(p: picker.State, c: Paint, count: u64) -> str {
     if p.listing { return "TAG FILES" }
     if p.preview.is_some() { return "PASSAGE" }
     if count == 0 { return "TAGS AND PASSAGES" }
-    let what = if p.query.trim().is_empty() { "TAGS" } else { "RESULTS" }
+    let what = if picker.suggesting(p) { "SUGGESTIONS" } else if p.query.trim().is_empty() { "TAGS" } else { "RESULTS" }
     match c.mode { .Relay => "[ $what ]", .Sonar => "MAP  /  $count $what", .Press => "$what  ${p.cursor + 1} / $count" }
 }
 
@@ -366,7 +366,7 @@ priv fn action(p: picker.State) -> str {
     if p.job.is_some() { return "REVIEW" }
     let .Some(r) = p.results else { return "SEARCH" }
     if r.rows.is_empty() { return "SEARCH" }
-    if p.query.trim().is_empty() { "OPEN" } else if p.cursor < r.passages { "READ" } else { "" }
+    if picker.browses_tag(p) { "OPEN" } else if p.cursor < r.passages { "READ" } else { "" }
 }
 
 priv fn enter_button(p: picker.State, c: Paint, mut v: ui.View<picker.Act>) {
@@ -412,6 +412,7 @@ priv fn draw_article(p: picker.State, c: Paint, list: bool, mut v: ui.View<picke
     if p.cursor < r.rows.len() {
         let row = r.rows[p.cursor]
         let place = "${p.cursor + 1} OF ${r.rows.len()}"
+        if r.suggestions { place = "SUGGESTED TAG  /  $place" }
         if row.item.is_some() { place = "ITEM ${picker.row_id(row)}  /  $place" }
         if !row.rank.is_empty() { place = "$place  /  ${row.rank}" }
         v.text("place", place, pen(mut v, c.dim, MONO, 10.0))
@@ -449,7 +450,7 @@ priv fn draw_relay(p: picker.State, c: Paint, mut v: ui.View<picker.Act>) {
     v.col("aside", ui.Box { w: .Fixed(side), h: .Fill, style: fill(mut v, c.panel) }) { mut v =>
         v.row("count", ui.Box { h: .Fixed(39.0), align: .Center }.with_pad_xy(13.0, 0.0)) { mut v =>
             let count = if p.results is .Some(r) { r.rows.len() } else { 0 }
-            v.row("name", ui.Box {}) { mut v => v.text("label", if p.listing { "FILES / $count" } else if p.query.trim().is_empty() { "TAGS / $count" } else { "RESULTS / $count" }, pen(mut v, c.accent, STRONG, 12.0)) }
+            v.row("name", ui.Box {}) { mut v => v.text("label", if p.listing { "FILES / $count" } else if picker.suggesting(p) { "SUGGESTIONS / $count" } else if p.query.trim().is_empty() { "TAGS / $count" } else { "RESULTS / $count" }, pen(mut v, c.accent, STRONG, 12.0)) }
             stripes(mut v, "stripe", c, ui.Size.new(60.0, 10.0), 10, 6.0, 2.0)
         }
         line(mut v, "rule", c)

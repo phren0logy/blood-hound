@@ -128,7 +128,12 @@ For the graphical picker, separate prefix suggestions from exact lookup.
 Keep one input and a removable scope filter. Group matches by stable ID and
 preserve selection by ID on refresh. Use safe local disambiguators and never
 ingest titles automatically. Keep labels out of the API and replay. Recheck
-source access before display and preview, outside the typing path.
+source access before display and preview, outside the typing path. In
+read-only browse mode, submitting a valid tag-only `#prefix` without an exact
+name, alias or whole-segment parent scope lists unique canonical tag
+suggestions from matching name or alias beginnings, rechecks the catalogue
+before opening a chosen tag and never broadens `#prefix words`, carry or model
+requests. A removable scope filter remains open.
 
 The attachment picker formats names and aliases only when drawing them.
 [One formatter](picker/names.blood) escapes terminal hazards, non-ASCII

@@ -138,3 +138,94 @@ test "going back returns to the same passage of a note" {
         }
     }
 }
+
+test "a tag prefix in browse mode suggests canonical tags once without broadening search or accepting stale tags" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/db")?
+        std.sys.Fs.make_dir_all("/notes")?
+        std.sys.write_text("/notes/plum.md", "# Orchard\nlantern under the plum tree")?
+        std.sys.write_text("/notes/violin.md", "# Music\nlantern by the stand")?
+        seed("create 0 file local - plum\ncreate 1 file local - strings\ncreate 2 file local - grower\ncreate-tag 3 0 orchard/plum\nalias 5 orchard/plum violet\ncreate-tag 6 1 violin\nalias 8 violin viola\ncreate-tag 9 2 orchardist")?
+        let store = std.sys.Fs.read("/db/catalogue.fibril")?
+        let b = tags.browser("/db", [])
+        let p = State { active: true, folder: "/home" }
+        // Typing a prefix never selects a scope automatically.
+        let _ = act(mut p, .Changed("#vio"))
+        assert !p.pending && p.results.is_none() && p.query == "#vio"
+        let _ = act(mut p, .Accept)
+        assert settle(mut p, mut b)
+        let .Some(offered) = p.results.clone() else { assert false; return }
+        assert offered.suggestions && offered.passages == 0
+        assert [row_label(r) for r in offered.rows] == ["#orchard/plum · alias violet", "#violin"]
+        assert offered.rows.all { r => r.item.is_none() } && carriable(p).is_none()
+        // Suggestions cannot carry, approve or attach.
+        let _ = act(mut p, .Carry)
+        let _ = act(mut p, .Approve)
+        let _ = act(mut p, .Apply)
+        assert !p.pending && p.file.is_none() && p.chosen.is_none() && !p.closed
+        // Explicitly opening a suggestion shows just its assigned reference, and Escape returns.
+        let _ = act(mut p, .Accept)
+        assert settle(mut p, mut b)
+        assert p.query == "#orchard/plum"
+        let .Some(plum) = p.results.clone() else { assert false; return }
+        assert !plum.suggestions && plum.passages == 0 && ["${row_id(r)} ${row_label(r)}" for r in plum.rows] == ["#0 file · orchard/plum"]
+        let _ = act(mut p, .Accept)
+        assert !p.pending && p.preview.is_none()
+        assert act(mut p, .Dismiss) == .None && settle(mut p, mut b)
+        assert p.query == "#vio" && p.cursor == 0 && row(p) == "#orchard/plum · alias violet"
+        let _ = act(mut p, .Pick(1))
+        let _ = act(mut p, .Accept)
+        assert settle(mut p, mut b)
+        assert p.query == "#violin" && row(p) == "#1 file · violin"
+        assert act(mut p, .Dismiss) == .None && settle(mut p, mut b)
+        assert p.query == "#vio" && p.cursor == 1 && row(p) == "#violin"
+        // Whole-segment slash ancestry, exact aliases, exact names, empty query and misses stay intact.
+        let cases: Vec<(str, Vec<str>)> = [
+            ("#orchard", ["#0 file · orchard/plum"]),
+            ("#violet", ["#0 file · orchard/plum"]),
+            ("#violin", ["#1 file · violin"]),
+            ("", ["#orchard/plum", "#orchardist", "#violin"]),
+        ]
+        for (query, expected) in cases {
+            let _ = act(mut p, .Changed(query.clone()))
+            let _ = act(mut p, .Accept)
+            assert settle(mut p, mut b)
+            let .Some(found) = p.results.clone() else { assert false; return }
+            assert !found.suggestions && ["${row_id(r)} ${row_label(r)}".trim() for r in found.rows] == expected
+        }
+        for miss in ["#absent", "#Vio", "#orchard/"] {
+            let _ = act(mut p, .Changed(miss.clone()))
+            let _ = act(mut p, .Accept)
+            assert settle(mut p, mut b)
+            assert notice(p).is_some()
+        }
+        // A prefix with search words never broadens a passage or model request, even with file grants.
+        let granted = tags.browser("/db", ["/notes", "0", "plum.md", "1", "violin.md"])
+        let g = State { active: true, notes: true, query: "#violet lantern", pending: true }
+        assert settle(mut g, mut granted)
+        assert g.results is .Some(exact_hit) && exact_hit.passages == 1
+        let _ = act(mut g, .Changed("#vio lantern"))
+        let _ = act(mut g, .Accept)
+        assert settle(mut g, mut granted)
+        assert g.results is .Some(no_hit) && !no_hit.suggestions && no_hit.rows.is_empty() && no_hit.passages == 0 && no_hit.status == "Nothing has that tag"
+        let .Some(checked_browser) = std.mem.take(mut granted) else { assert false; return }
+        assert tags.read_passage(mut checked_browser, 1).is_none()
+        assert (try tags.prepare(mut checked_browser, "#vio lantern")) is .Err(.Unsupported)
+        assert (try tags.prepare(mut checked_browser, "#vio")) is .Err(.Unsupported)
+        assert std.sys.Fs.read("/db/catalogue.fibril")? == store
+        // A catalogue change before opening a suggestion refuses stale results without promoting the stale tag.
+        let stale_browser: Option<tags.Browser> = .Some(move checked_browser)
+        let s = State { active: true, notes: true, query: "#vio", pending: true }
+        assert settle(mut s, mut stale_browser)
+        assert row(s) == "#orchard/plum · alias violet"
+        seed_more("create-tag 11 2 vion")?
+        let _ = act(mut s, .Accept)
+        assert settle(mut s, mut stale_browser)
+        assert !s.notes && s.preview.is_none() && s.query == "#vio" && s.trail.is_empty()
+        assert notice(s) is .Some((changed_title, _)) && changed_title == "Tags or notes changed"
+        let _ = act(mut s, .Accept)
+        assert settle(mut s, mut stale_browser)
+        let .Some(refreshed) = s.results.clone() else { assert false; return }
+        assert refreshed.suggestions && [row_label(r) for r in refreshed.rows] == ["#orchard/plum · alias violet", "#violin", "#vion"]
+    }
+}

@@ -455,3 +455,33 @@ test "a tap beside the rows never hides the way to search" {
         }
     }
 }
+
+test "phone tag prefix suggestions keep Open available and return from the chosen tag" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        std.sys.Fs.make_dir_all("/db")?
+        assert cli("--init", "")? == ""
+        assert cli("--store", "create 0 file local - plum\ncreate 1 file local - strings\ncreate 2 file local - grower\ncreate-tag 3 0 orchard/plum\nalias 5 orchard/plum violet\ncreate-tag 6 1 violin\ncreate-tag 8 2 orchardist\nquit\n")?.ends_with("rev 10\n")
+        let store = std.sys.Fs.read("/db/catalogue.fibril")?
+        let t = open(["/db"])?
+        type_line(mut t, "#vio")
+        assert t.model.p.results.is_none() && spot(t, ["actions", "main"]).is_some()
+        tap(mut t, ["actions", "main"])
+        let .Some(offered) = t.model.p.results.clone() else { assert false; return }
+        assert offered.suggestions && [picker.row_label(r) for r in offered.rows] == ["#orchard/plum · alias violet", "#violin"]
+        assert spot(t, ["actions", "main"]).is_some()
+        // Sideways above a keyboard keeps Open reachable beside the search field.
+        t.event(wire(ui.engine.EV_RESIZE, 874.0, 175.0), [])
+        t.frame(0)
+        assert spot(t, ["entry", "actions", "main"]).is_some()
+        t.event(wire(ui.engine.EV_RESIZE, 320.0, 560.0), [])
+        t.frame(0)
+        tap(mut t, ["rows", "row0"])
+        tap(mut t, ["actions", "main"])
+        assert t.model.p.query == "#orchard/plum" && spot(t, ["actions", "main"]).is_none()
+        assert t.model.p.results is .Some(plum) && !plum.suggestions && plum.rows.len() == 1 && picker.row_label(plum.rows[0]) == "file · orchard/plum"
+        tap(mut t, ["actions", "back"])
+        assert t.model.p.query == "#vio" && spot(t, ["actions", "main"]).is_some()
+        assert t.model.p.results is .Some(back) && back.suggestions && back.rows.len() == 2
+        assert std.sys.Fs.read("/db/catalogue.fibril")? == store
+    }
+}

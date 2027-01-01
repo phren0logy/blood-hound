@@ -439,3 +439,32 @@ test "a letter whose last byte is 0x8A survives any split and starts nothing" {
         }
     }
 }
+
+test "terminal prefix suggestions open the chosen canonical tag and return on Escape" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/db")?
+        std.sys.Fs.make_dir_all("/home")?
+        assert cli("--init", "")? == ""
+        assert cli("--store", "create 0 file local - plum\ncreate 1 file local - strings\ncreate-tag 2 0 orchard/plum\nalias 4 orchard/plum violet\nalias 5 orchard/plum v\u{1b}]0;title\u{7}x\ncreate-tag 6 1 violin\nquit\n")?.ends_with("rev 8\n")
+        let store = std.sys.Fs.read("/db/catalogue.fibril")?
+        let browser = tags.browser("/db", [])
+        let p = picker.State { active: true, folder: "/home" }
+        let s = screen(p)
+        let app = tui.TestApp.new<picker.Act>(90, 24)
+        feed(mut p, mut s, mut app, "#vio\r", mut browser)
+        assert app.contains("Tag suggestions · Enter  Browse tag") && app.contains("Enter Open")
+        assert app.contains("#orchard/plum · alias violet") && app.contains("#violin")
+        assert !app.contains("Carry tag")
+        feed(mut p, mut s, mut app, "\r", mut browser)
+        assert p.query == "#orchard/plum" && s.field.text() == "#orchard/plum"
+        assert app.contains("file · orchard/plum") && !app.contains("Enter Open")
+        feed(mut p, mut s, mut app, "\u{1b}[27u", mut browser)
+        assert p.query == "#vio" && s.field.text() == "#vio" && app.contains("#orchard/plum · alias violet")
+        // Terminal escape bytes in a matched alias are shown safely, never emitted raw.
+        let _ = picker.act(mut p, .Changed("#v\u{1b}"))
+        s.field.set_text(p.query.clone())
+        feed(mut p, mut s, mut app, "\r", mut browser)
+        assert app.contains(r"#orchard/plum · alias v\u{001b}]0;title\u{0007}x") && !app.ansi_str().contains("]0;title\u{7}")
+        assert std.sys.Fs.read("/db/catalogue.fibril")? == store
+    }
+}

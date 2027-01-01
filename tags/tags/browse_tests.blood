@@ -277,3 +277,41 @@ test "a catalogue change stops a prepared search before anything more is sent" {
         assert (try finish_job(mut b, move job, .Local, ["p1 1\n"])) is .Err(.Superseded)
     }
 }
+
+test "tag-only prefix lookup offers unique sorted canonical tags and preserves unassigned scopes" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/db")?
+        std.sys.Fs.make_dir_all("/notes")?
+        std.sys.write_text("/notes/a.md", "# Lantern\nlantern in the orchard")?
+        let c = offline(7)
+        assert command(mut c, "create 0 file local - a") == "created #0"
+        assert command(mut c, "create 1 file local - b") == "created #1"
+        for line in [
+            "create-tag 2 1 violin", "alias 4 violin viola",
+            "create-tag 5 0 orchard/plum", "alias 7 orchard/plum violet", "alias 8 orchard/plum viona",
+            "create-tag 9 1 orchardist"
+        ] {
+            assert command(mut c, line) == "ok"
+        }
+        assert publish("/db/catalogue.fibril", c) == .Saved
+        let .Some(b) = browser("/db", ["/notes", "0", "a.md"]) else { assert false; return }
+        let hits = lookup(mut b, "  #vio  ")
+        assert hits.suggestions && hits.passages == 0 && shown(hits) == ["#orchard/plum: alias violet", "#violin: "]
+        assert hits.rows.all { r => r.item.is_none() }
+        // Slash ancestry and exact spellings never widen to prefix matches, even after unassigning.
+        let slash = lookup(mut b, "#orchard")
+        assert !slash.suggestions && shown(slash) == ["file: orchard/plum"]
+        let blocked = lookup(mut b, "#vio lantern")
+        assert !blocked.suggestions && blocked.rows.is_empty() && blocked.passages == 0 && blocked.status == "Nothing has that tag"
+        assert read_passage(mut b, 1).is_none()
+        assert command(mut c, "remove 11 0 orchard/plum") == "ok"
+        assert publish("/db/catalogue.fibril", c) == .Saved
+        let .Some(unassigned) = browser("/db", []) else { assert false; return }
+        for exact_or_scope in ["#orchard/plum", "#violet", "#orchard"] {
+            let empty = lookup(mut unassigned, exact_or_scope)
+            assert !empty.suggestions && empty.rows.is_empty() && empty.status == "Nothing has that tag"
+        }
+        let still_discoverable = lookup(mut unassigned, "#vio")
+        assert still_discoverable.suggestions && shown(still_discoverable) == ["#orchard/plum: alias violet", "#violin: "]
+    }
+}

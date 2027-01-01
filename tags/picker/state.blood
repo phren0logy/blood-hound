@@ -177,6 +177,17 @@ fn notice(p: State) -> Option<(str, str)> {
 
 fn layout(p: State) -> Layout { p.look.layouts.for_task(task(p)) }
 
+// Whether the highlighted row is a tag that Enter or Open can browse.
+fn browses_tag(p: State) -> bool {
+    let .Some(r) = p.results else { return false }
+    !p.listing && p.job.is_none() && p.cursor < r.rows.len() && (p.query.trim().is_empty() || r.suggestions)
+}
+
+// Whether the current rows are prefix tag suggestions rather than items or all tags.
+fn suggesting(p: State) -> bool {
+    !p.listing && p.job.is_none() && p.results is .Some(r) && r.suggestions && !r.rows.is_empty()
+}
+
 // Tag links for the highlighted row, without the tag already being browsed.
 fn links(p: State) -> Vec<str> {
     let .Some(r) = p.results else { return [] }
@@ -318,11 +329,7 @@ fn search_input(mut p: State, move msg: Act) -> Effect {
                     if p.cursor < r.rows.len() { p.errand = .Open(std.path.join(p.folder, r.rows[p.cursor].title)); p.pending = true }
                     return .None
                 }
-                if p.query.trim().is_empty() && p.cursor < r.rows.len() {
-                    p.trail.push(Step { query: p.query.clone(), row: r.rows[p.cursor].clone() })
-                    p.query = r.rows[p.cursor].title.clone()
-                    clear_results(mut p)
-                } else if p.cursor >= r.passages { return .None }
+                if !browses_tag(p) && p.cursor >= r.passages { return .None }
             }
             p.pending = true
         },
@@ -387,10 +394,20 @@ fn search_now(mut p: State, mut b: tags.Browser) needs { std.sys.Fs } {
         return
     }
     if run_errand(mut p, mut b) { return }
-    if p.results.is_some() {
-        p.preview = tags.read_passage(mut b, p.cursor + 1)
-        if p.preview.is_none() { refuse(mut p, b) }
-        return
+    if p.results is .Some(r) {
+        if !browses_tag(p) {
+            p.preview = tags.read_passage(mut b, p.cursor + 1)
+            if p.preview.is_none() { refuse(mut p, b) }
+            return
+        }
+        if !tags.current(mut b) {
+            refuse(mut p, b)
+            return
+        }
+        let row = r.rows[p.cursor].clone()
+        p.trail.push(Step { query: p.query.clone(), row: row.clone() })
+        p.query = row.title.clone()
+        clear_results(mut p)
     }
     let found = tags.lookup(mut b, p.query)
     p.notes = tags.has_notes(b)

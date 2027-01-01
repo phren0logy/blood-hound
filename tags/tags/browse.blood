@@ -13,6 +13,8 @@ pub struct Results {
     pub status: str
     // Refused because something changed since the last request.
     pub refused: bool = false
+    // Canonical tags offered when a #prefix matches no tag or scope directly.
+    pub suggestions: bool = false
     // What to do next, shown with the status when there are no rows.
     pub help: str = ""
     pub rows: Vec<Row> = []
@@ -158,6 +160,34 @@ pub fn changed(b: Browser) -> Results {
 
 pub fn has_notes(b: Browser) -> bool { !b.search.notes.is_empty() }
 
+priv fn tag_row(name: str, text: str, all: [str]) -> Row {
+    let under = "$name/"
+    Row { title: "#$name", text: text.clone(), links: [n.clone() for n in all if n.starts_with(under)] }
+}
+
+priv fn has_scope(c: Catalogue, path: str) -> bool {
+    resolve(c, path).is_some() || c.tags.any { tag => matches(tag.name, path) }
+}
+
+priv fn suggested_tags(c: Catalogue, prefix: str) -> Vec<Row> {
+    let all = [tag.name.clone() for tag in c.tags]
+    all.sort()
+    let rows: Vec<Row> = []
+    for tag in c.tags {
+        if tag.name.starts_with(prefix) {
+            rows.push(tag_row(tag.name, "", all))
+        } else {
+            let aliases = [alias.clone() for alias in tag.aliases if alias.starts_with(prefix)]
+            if !aliases.is_empty() {
+                aliases.sort()
+                rows.push(tag_row(tag.name, "alias ${aliases[0]}", all))
+            }
+        }
+    }
+    rows.sort_by_key { row => row.title.clone() }
+    rows
+}
+
 pub fn lookup(mut b: Browser, text: str) -> Results needs { std.sys.Fs } {
     invalidate(mut b.search)
     if !current(mut b) { return changed(b) }
@@ -174,13 +204,16 @@ pub fn lookup(mut b: Browser, text: str) -> Results needs { std.sys.Fs } {
     if query.is_empty() && scope is .All {
         let names = [tag.name.clone() for tag in b.catalogue.tags]
         names.sort()
-        for name in names {
-            let under = "$name/"
-            result.rows.push(Row { title: "#$name", links: [n.clone() for n in names if n.starts_with(under)] })
-        }
+        for name in names { result.rows.push(tag_row(name, "", names)) }
         result.status = if result.rows.is_empty() { "No tags yet" } else { "Enter  Browse tag · or type #tag words" }
         result.help = "Create one in Hound, then search again."
         return result
+    }
+    if query.is_empty() && scope is .Tagged(path) && !has_scope(b.catalogue, path) {
+        let rows = suggested_tags(b.catalogue, path)
+        if !rows.is_empty() {
+            return Results { suggestions: true, status: "Tag suggestions · Enter  Browse tag", rows }
+        }
     }
     let tagged = tagged_objects(b.catalogue, scope)
     if tagged.is_empty() && scope is .Tagged(_) {

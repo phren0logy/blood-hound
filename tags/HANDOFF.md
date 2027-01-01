@@ -35,3 +35,13 @@ keeps paragraph text out of the preview builder. The worker holds the
 whole preview until it has checked the grants again. There is no excerpt
 permission or delivery step. The owning editor still needs to recheck
 returned work against current sources before accepting it.
+
+In read-only browse mode, [`tags.lookup`](tags/browse.blood) offers sorted
+canonical tag suggestions when an explicitly submitted `#prefix` matches no
+exact tag name, alias or whole-segment parent scope. Each matching tag
+appears once, showing its first sorted matching alias when the canonical
+name does not start with the prefix. The shared [picker state](picker/state.blood)
+rechecks the catalogue before opening a chosen suggestion and returns to the
+suggestions on Back or Escape across the desktop, terminal and phone views.
+`#prefix words`, carry and model requests remain exact and never broaden
+across suggested tags.

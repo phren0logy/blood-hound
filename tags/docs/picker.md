@@ -152,12 +152,17 @@ handles and their collection-relative paths.
 | --- | --- |
 | Empty | All tag names |
 | `#home` | Tagged references including descendants such as `home/kitchen` |
+| `#vio` | Matching tag suggestions when nothing is named `vio` or filed under `vio/`, from tag names or aliases that start that way |
 | `#home sink` | Those references plus matches in allowed notes in that scope |
 | `sink` | Matches across all notes explicitly allowed for this window |
 
 Use arrows to navigate and Enter to browse a tag, search or preview a
 passage. Escape goes back one step, so a tag opened from the list returns to
-the list, then closes the window. A result shows the heading, or the file name
+the list, then closes the window. A partial `#prefix` that does not match an
+exact tag, alias or parent path offers canonical tag suggestions instead of
+items; press Enter (or tap **Open**) to browse one, and Escape (**Back**) to
+return to the suggestions. Adding words after an incomplete `#prefix` never
+searches across those suggestions. A result shows the heading, or the file name
 without one, then the start of the passage. If notes share a heading, the file name
 comes first. Passages under one heading that start with the same words are shown from
 where they differ, after an ellipsis. Rows that still look the same end with the

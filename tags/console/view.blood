@@ -141,7 +141,7 @@ priv fn draw_search(p: picker.State, mut s: Screen, c: Pens, room: u16, mut v: t
     }
     v.spacer(.Fill, tui.Sizing.fixed(1))
     let rank = if p.cursor < r.passages { "  ·  ${r.rows[p.cursor].rank}" } else { "" }
-    v.text("${p.cursor + 1} / ${r.rows.len()}$rank  ·  ↑ ↓ Move  ·  PgUp/PgDn Jump${if p.job.is_some() { "  ·  Enter Review" } else if picker.carriable(p).is_some() { "  ·  Ctrl+S Carry tag" } else { "" }}${if picker.receivable(p) { "  ·  Ctrl+O Tag files" } else { "" }}  ·  Esc ${picker.escape(p)}", quiet)
+    v.text("${p.cursor + 1} / ${r.rows.len()}$rank  ·  ↑ ↓ Move  ·  PgUp/PgDn Jump${if p.job.is_some() { "  ·  Enter Review" } else if picker.suggesting(p) { "  ·  Enter Open" } else if picker.carriable(p).is_some() { "  ·  Ctrl+S Carry tag" } else { "" }}${if picker.receivable(p) { "  ·  Ctrl+O Tag files" } else { "" }}  ·  Esc ${picker.escape(p)}", quiet)
 }
 
 priv fn lines(text: str, width: u64) -> u32 {

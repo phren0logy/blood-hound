@@ -121,7 +121,11 @@ priv fn draw_results(m: Model, s: Pens, mut v: ui.View<Tap>) {
     let composing = p.selection == .Composing
     let status = if composing { "Finish composing before searching" }
         else if m.missed { MISSED }
-        else if p.results is .Some(r) { if p.query.trim().is_empty() && !r.rows.is_empty() { "Tap a tag, then Open" } else { r.status.clone() } }
+        else if p.results is .Some(r) {
+            if r.suggestions && !r.rows.is_empty() { "Tag suggestions · Tap a tag, then Open" }
+            else if p.query.trim().is_empty() && !r.rows.is_empty() { "Tap a tag, then Open" }
+            else { r.status.clone() }
+        }
         else { "Type a #tag or words, then Search" }
     v.text("status", status, s.mark)
     if p.preview is .Some(text) {
@@ -165,7 +169,7 @@ priv fn draw_actions(m: Model, s: Pens, mut v: ui.View<Tap>) {
         if p.notes { button(mut v, "revoke", "Close notes", .Fixed(104.0), s.side, s.side_ink, .Act(.Revoke)) }
         if p.preview.is_some() || m.missed { return }
         let action = if p.results is .Some(r) {
-            if r.rows.is_empty() { "Search" } else if p.query.trim().is_empty() || p.cursor < r.passages { "Open" } else { "" }
+            if r.rows.is_empty() { "Search" } else if picker.browses_tag(p) || p.cursor < r.passages { "Open" } else { "" }
         } else { "Search" }
         if !action.is_empty() { button(mut v, "main", action, wide, s.main, s.main_ink, .Act(.Accept)) }
     }
