@@ -1,5 +1,27 @@
 namespace encode_demo
 
+priv fn read_asset(path: str, size: u64, wrong: embeddings.AssetError) -> Vec<u8>
+    needs { std.sys.Fs } fails { std.sys.IoError, embeddings.AssetError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let bytes = std.bytes.Bytes.new()
+    // Probe one byte past the expected end, including when the file grows.
+    while bytes.len() <= size {
+        let remaining = size + 1 - bytes.len()
+        if std.sys.Fs.read_some_max(fd, mut bytes, remaining)? == 0 { break }
+    }
+    if bytes.len() != size { fail wrong }
+    bytes.into_vec()
+}
+
+priv fn load_folder(dir: str, tokenizer_size: u64, dense_size: u64, base_size: u64) -> embeddings.LateCpu
+    needs { std.sys.Fs } fails { std.sys.IoError, embeddings.AssetError, embeddings.TensorError, embeddings.TokenError, embeddings.MatrixError } {
+    let tokenizer = read_asset("$dir/tokenizer.json", tokenizer_size, .WrongTokenizer)?
+    let dense = read_asset("$dir/1_Dense/model.safetensors", dense_size, .WrongDense)?
+    let base = read_asset("$dir/model.safetensors", base_size, .WrongBase)?
+    embeddings.LateCpu.load(move base, move dense, tokenizer)?
+}
+
 priv fn show(name: str, e: embeddings.Embedding) needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("$name ${e.matrix().rows()} rows of ${e.matrix().width()}, truncated ${e.metadata().truncated}\n")?
 }
@@ -12,11 +34,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio }
         std.sys.Stdio.eprintln("usage: encode-demo MODEL_FOLDER")
         return 2
     }
-    let dir = args[0]
-    let tokenizer = std.sys.Fs.read("$dir/tokenizer.json")?
-    let dense = std.sys.Fs.read("$dir/1_Dense/model.safetensors")?
-    let base = std.sys.Fs.read("$dir/model.safetensors")?
-    let model = embeddings.LateCpu.load(move base, move dense, tokenizer)?
+    let model = load_folder(args[0], 19989705, 524376, 2377321184)?
     provide { std.tasks.PoolTasks } {
         show("query", model.encode(.Query, "café")?)?
         show("passage", model.encode(.Document, "A café nearby.")?)?

@@ -1,0 +1,44 @@
+namespace encode_demo
+
+test "asset read rejects empty, short and excess bytes without changing the file" {
+    provide { std.sys.MemFs } {
+        for n in [0u64, 2, 3, 4, 100] {
+            let data: Vec<u8> = Vec.filled(n, 42)
+            std.sys.Fs.write("/asset", data)?
+            if n == 3 {
+                assert read_asset("/asset", 3, .WrongBase)? == data
+            } else {
+                assert try { let _ = read_asset("/asset", 3, .WrongBase)?; false } catch { embeddings.AssetError.WrongBase => true, _ => ? }
+            }
+            assert std.sys.Fs.read("/asset")? == data
+        }
+    }
+}
+
+test "first wrong size wins before the next missing file and exact sizes reach the loader" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("/model")?
+        let tokenizer = "/model/tokenizer.json"
+        let dense = "/model/1_Dense/model.safetensors"
+        let base = "/model/model.safetensors"
+        std.sys.Fs.write(tokenizer, [])?
+        assert try { let _ = load_folder("/model", 1, 2, 3)?; false } catch { embeddings.AssetError.WrongTokenizer => true, _ => ? }
+        std.sys.Fs.write(tokenizer, [1])?
+        assert try { let _ = load_folder("/model", 1, 2, 3)?; false } catch {
+            std.sys.IoError { kind, .. } => kind == .NotFound
+            _ => ?
+        }
+        std.sys.Fs.create_dir("/model/1_Dense")?
+        std.sys.Fs.write(dense, [2,3,4])?
+        assert try { let _ = load_folder("/model", 1, 2, 3)?; false } catch { embeddings.AssetError.WrongDense => true, _ => ? }
+        std.sys.Fs.write(dense, [2,3])?
+        std.sys.Fs.write(base, [4,5])?
+        assert try { let _ = load_folder("/model", 1, 2, 3)?; false } catch { embeddings.AssetError.WrongBase => true, _ => ? }
+        std.sys.Fs.write(base, [4,5,6])?
+        // All example lengths now fit. The real loader still requires its pinned projection.
+        assert try { let _ = load_folder("/model", 1, 2, 3)?; false } catch { embeddings.AssetError.WrongDense => true, _ => ? }
+        assert std.sys.Fs.read(tokenizer)? == [1]
+        assert std.sys.Fs.read(dense)? == [2,3]
+        assert std.sys.Fs.read(base)? == [4,5,6]
+    }
+}
