@@ -13,7 +13,7 @@ test "parent tags include descendants at a slash boundary" {
     assert !matches("home", "")
 }
 
-priv const HELP: str = "create REV file|url|draft|app NAMESPACE ACCOUNT KEY\ncreate-tag REV ID TAG | assign REV ID TAG | remove REV ID TAG | alias REV TAG ALIAS\nrename REV TAG NAME | merge REV TAG SURVIVOR\nget ID | find PATH | demo | kitchen | rerank-demo | help | quit\npreview EDIT | confirm | cancel\ncollection ABSOLUTE_DIR | allow ID RELATIVE.md | revoke [ID]\nsearch TAG QUERY | search-all QUERY | start TAG QUERY | start-all QUERY | finish GENERATION | abort | more | show NUMBER\nexit status 0: every command accepted; 5: at least one refused, though other edits may be saved"
+priv const HELP: str = "create REV file|url|draft|app NAMESPACE ACCOUNT KEY\ncreate-tag REV ID TAG | assign REV ID TAG | remove REV ID TAG | alias REV TAG ALIAS\nrename REV TAG NAME | merge REV TAG SURVIVOR\nget ID | find PATH | demo | kitchen | rerank-demo | help | quit\npreview EDIT | confirm | cancel\ncollection ABSOLUTE_DIR | allow ID RELATIVE.md | revoke [ID]\nsearch TAG QUERY | search-all QUERY | start TAG QUERY | start-all QUERY | finish GENERATION | abort | more | show NUMBER\nPlain replies show controls as escapes like \\u{0007}. The history command prints JSON lines verbatim.\nexit status 0: every command accepted; 5: at least one refused, though other edits may be saved"
 
 priv fn catalogue_command(mut c: Catalogue, line: str) -> str fails { Refusal } {
     let args = line.trim().split(" ").filter { word => !word.is_empty() }
@@ -98,6 +98,23 @@ priv fn dispatch(mut search: Search, mut session: Session, line: str, path: str)
     result
 }
 
+// Keep literal backslashes and the original LF or CRLF between passage lines.
+priv fn plain_reply(text: str) -> str {
+    let out = ""
+    let start: u64 = 0
+    for i in 0..text.len() {
+        let .Some(hazard) = std.text.term_hazard_at(text, i) else { continue }
+        if hazard.c == 10 || (hazard.c == 13 && i + 1 < text.len() && text.byte(i + 1) == 10) { continue }
+        out.push(text[start..i])
+        out.push("\\u{")
+        std.text.push_hex_u64(mut out, hazard.c.to_u64(), 4)
+        out.push("}")
+        start = i + hazard.len
+    }
+    out.push(text[start..])
+    out
+}
+
 priv fn respond(mut search: Search, mut session: Session, bytes: std.bytes.Bytes, path: str) -> bool needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, StoreFailure } {
     let line = bytes.to_str() ?? {
         revoke(mut search)
@@ -105,12 +122,15 @@ priv fn respond(mut search: Search, mut session: Session, bytes: std.bytes.Bytes
         std.sys.Stdio.write_out("error: invalid UTF-8 · collection revoked\n")?
         return true
     }
-    if line.trim() == "quit" { return false }
-    let result = dispatch(mut search, mut session, line.trim(), path) catch {
+    let request = line.trim()
+    if request == "quit" { return false }
+    let result = dispatch(mut search, mut session, request, path) catch {
         Refusal { reason } => { session.refused = true; reason },
         _ => ?,
     }
-    std.sys.Stdio.write_out("$result\nrev ${session.catalogue.revision}\n")?
+    // History already contains JSON lines. Display escapes would change their bytes.
+    let reply = if request == "history" { move result } else { plain_reply(result) }
+    std.sys.Stdio.write_out("$reply\nrev ${session.catalogue.revision}\n")?
     true
 }
 

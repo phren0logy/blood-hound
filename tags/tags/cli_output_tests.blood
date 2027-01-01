@@ -1,0 +1,94 @@
+namespace tags
+
+test "plain get, find and preview spell out controls without editing the catalogue" {
+    for (key, tag, visible_key, visible_tag) in [
+        ("iris\\bed", "bloom/été", "iris\\bed", "bloom/été"),
+        ("iris\u{7}bed", "bloom/\u{1b}[31mété", "iris\\u{0007}bed", "bloom/\\u{001b}[31mété")
+    ] {
+        provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+            let c = offline(17)
+            assert command(mut c, "create 0 file local - $key") == "created #0"
+            assert command(mut c, "create-tag 1 0 $tag") == "ok"
+            let session = Session { catalogue: c.clone() }
+            let search = Search {}
+            for line in ["get 0", "find bloom", "preview rename 3 $tag spring"] {
+                assert respond(mut search, mut session, typed(line), "")?
+            }
+            let detail = "#0 file local - $visible_key [$visible_tag]\nrev 3\n"
+            let rows = "#0 file [$visible_tag]\nrev 3\npending: rename 3 $visible_tag spring -> ok\nrev 3\n"
+            assert std.sys.Stdio.Capture.stdout_text()? == "$detail$rows"
+            assert session.pending == ["rename", "3", tag.clone(), "spring"]
+            assert outcome(session) == 0
+            assert respond(mut search, mut session, typed("get 9"), "")?
+            assert outcome(session) == 5
+            assert respond(mut search, mut session, typed("get 0"), "")?
+            assert std.sys.Stdio.Capture.stdout_text()?.ends_with("error: unknown object\nrev 3\n$detail")
+            assert outcome(session) == 5 && session.catalogue == c
+        }
+    }
+}
+
+test "search and show keep the granted byte range and digest when displaying controls" {
+    for (file, label, mark, visible) in [
+        ("marigold.md", "marigold.md", "🌱", "🌱"),
+        ("marigold\u{1b}[2J.md", "marigold\\u{001b}[2J.md", "\u{7}\u{9b}\u{202e}\r\t", "\\u{0007}\\u{009b}\\u{202e}\\u{000d}\\u{0009}")
+    ] {
+        provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+            std.sys.Fs.make_dir_all("/garden")?
+            let path = "/garden/catalogue.fibril"
+            let header = "# East$mark bed\r\n"
+            let body = "marigold $mark opens\r\ncafé \\n 👩‍🌾"
+            let source = "$header$body\r\n"
+            std.sys.write_text("/garden/$file", source)?
+            let c = offline(17)
+            assert command(mut c, "create 0 file local - seed") == "created #0"
+            assert command(mut c, "create-tag 1 0 garden") == "ok"
+            assert publish(path, c) == .Saved
+            let session = Session {}
+            let search = Search {}
+            for line in ["collection /garden", "allow 0 $file", "search garden marigold", "show 1"] {
+                assert respond(mut search, mut session, typed(line), path)?
+            }
+            assert outcome(session) == 0 && search.previews.len() == 1
+            let loc = search.previews[0].location
+            let reopened = std.sys.Fs.read_text("/garden/$file")?
+            assert loc.relative == file && open_store(path) == .Some(move c)
+            assert reopened == source && reopened[loc.section.start..loc.section.end] == body
+            let digest = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(source)))
+            assert loc.digest == digest && loc.section.text == body
+            let range = "[${header.len()}..${header.len() + body.len()}]"
+            let summary_row = "marigold $visible opens café \\n 👩‍🌾\nrev 3\n"
+            let passage = "$label · East$visible bed $range marigold $visible opens\r\ncafé \\n 👩‍🌾"
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert out.ends_with("$summary_row$passage\nSHA-256 $digest\nrev 3\n")
+            for ch in out.replace("\r\n", "\n").chars() {
+                assert ch == 10 || !std.text.is_term_hazard(ch)
+            }
+        }
+    }
+}
+
+test "history and editor API keep JSON escapes and raw Unicode byte for byte" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/garden")?
+        let c = offline(17)
+        assert command(mut c, "create 0 file local - bulb") == "created #0"
+        assert command(mut c, "create-tag 1 0 violet\u{7}\\\u{202e}blue") == "ok"
+        let path = "/garden/catalogue.fibril"
+        assert publish(path, c) == .Saved
+        let session = Session {}
+        let search = Search {}
+        let lines = std.text.join(c.journal.replica.lines(DOCUMENT), "\n")
+        assert respond(mut search, mut session, typed("  history  "), path)?
+        assert std.sys.Stdio.Capture.stdout_text()? == "$lines\nrev 3\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Env.Test.push_arg("--api")
+        std.sys.Env.Test.push_arg("/garden")
+        let request = "{\"version\":1,\"op\":\"get\",\"id\":\"${c.objects[0].id}\"}"
+        std.sys.Stdio.Capture.feed_text(request)
+        assert run_cli()? == 0
+        let expected = ask("/garden", request)
+        assert expected.contains("violet\\u0007\\\\\u{202e}blue")
+        assert std.sys.Stdio.Capture.stdout_text()? == "$expected\n"
+    }
+}
