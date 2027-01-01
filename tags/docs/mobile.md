@@ -15,6 +15,7 @@ for what has and has not been checked on Apple systems. Android is untested.
 | Touch | Result |
 | --- | --- |
 | A row | Selects it. Nothing is attached or opened. |
+| **Next results** at the bottom or **Previous 60 results** at the top | Moves through the same search results. Tap a row to select it, then **Open** to read it. |
 | The list, while it is still gliding | Only stops the list. Nothing is selected any more, and the action buttons are hidden until you tap a row. |
 | The space between two rows | Selects nothing and drops the earlier selection, in the same way |
 | **Attach** | Attaches the selected tag. It appears only after you select one. |
@@ -28,9 +29,19 @@ Every button is at least 48 points high and means the same in all three
 layouts. Return on the keyboard searches when browsing. It never attaches.
 While an input method is composing, the action buttons are hidden.
 
-On a sideways phone with the keyboard open, the buttons move beside the search
-field, and the heading, layout buttons and tag links are hidden until there is
-room. After anything but a tap on a row, the list scrolls to the selected row.
+The browser shows up to 60 rows at a time. Moving between groups keeps the
+query and tag scope without running another search. You can still type to
+narrow the results. When two passages have the same words, check their byte
+ranges. Changing layouts keeps the selected occurrence. **Back** from a
+passage returns to its row. A changed note or closed grant removes stale
+results. A tag alone never gives access to a note.
+
+On a sideways phone with the keyboard open, the main actions move beside the
+search field. The heading, layout buttons and tag links hide until there is
+room. In the shortest views the status line scrolls with the results to leave
+room for a full button. The [paging tests](../mobile/touch_tests.blood) use
+synthetic touches on Linux, including 874 × 175 and 568 × 120 points above
+the keyboard. Paging has not been tested on a device or in a simulator.
 
 If the catalogue changed, nothing is attached and the screen says so.
 **Reload** keeps what you typed, reads the catalogue again and asks for a new

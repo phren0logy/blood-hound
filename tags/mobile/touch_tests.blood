@@ -153,13 +153,13 @@ test "browsing by touch opens, follows, returns, reads and hides notes" {
         tap(mut t, ["actions", "main"])
         assert t.model.p.query == "#home"
         // The buttons that follow a tag belong to the selected row too.
-        t.model.missed = true
+        t.model.unpicked = .Some(t.model.p.cursor)
         t.surface.window.invalidate()
         t.frame(0)
         assert spot(t, ["link0"]).is_none()
         apply(mut t.model, .Act(.Follow(0)))
         assert t.model.p.query == "#home"
-        t.model.missed = false
+        t.model.unpicked = .None
         t.surface.window.invalidate()
         t.frame(0)
         tap(mut t, ["link0"])
@@ -224,6 +224,166 @@ priv fn in_list(t: Touch, row: str) -> bool {
     let .Some(view) = spot(t, ["rows"]) else { return false }
     let .Some(r) = spot(t, ["rows", row.clone()]) else { return false }
     r.y >= view.y - 0.5 && r.y + r.h <= view.y + view.h + 0.5
+}
+
+priv fn repeated_note(count: u64, bell: bool = false) needs { std.sys.Fs } fails { std.sys.IoError, std.os.Errno, tags.StoreFailure, std.Malformed } {
+    std.sys.Fs.make_dir_all("/db")?
+    std.sys.Fs.make_dir_all("/notes")?
+    let lines = Vec.filled(count, "red gate")
+    if bell { lines[8].push(" bell") }
+    std.sys.write_text("/notes/bay.md", std.text.join(lines, "\n\n"))?
+    assert cli("--init", "")? == ""
+    assert cli("--store", "create 0 file local - bay\ncreate-tag 1 0 cove\nquit\n")?.ends_with("rev 3\n")
+}
+
+priv fn scroll_to_end(mut t: Touch) needs { ui.WindowHost } fails { std.NotFound } {
+    let view = spot(t, ["rows"]) ?? { fail std.NotFound {} }
+    let end = spot(t, ["rows", "more"]) ?? { fail std.NotFound {} }
+    let by = end.y + end.h - view.y - view.h
+    let _ = t.surface.window.eph.scroll_by(ui.key("picker").child("rows"), by, std.f32.MAX, 1000)
+    t.surface.window.invalidate()
+    t.frame(0)
+    assert in_list(t, "more")
+}
+
+test "touch paging opens identical passages on opposite sides of the row limit" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        repeated_note(61)?
+        let t = open(["/db", "--notes", "/notes", "0", "bay.md"])?
+        type_line(mut t, "#cove red gate")
+        tap(mut t, ["actions", "main"])
+        assert t.model.p.results is .Some(r) && r.passages == 61 && r.rows[60].place == "bay.md [80..88]"
+        assert spot(t, ["rows", "row60"]).is_none()
+        scroll_to_end(mut t)?
+        assert in_list(t, "row59")
+        tap(mut t, ["rows", "row59"])
+        tap(mut t, ["rows", "more"])
+        assert in_list(t, "row60") && spot(t, ["rows", "row59"]).is_none()
+        assert spot(t, ["rows", "more"]).is_none() && spot(t, ["actions", "main"]).is_none()
+        assert t.model.p.query == "#cove red gate" && t.model.p.preview.is_none()
+        tap(mut t, ["rows", "row60"])
+        assert t.model.p.cursor == 60 && t.model.p.preview.is_none()
+        for layout in [picker.Layout.Press, .Relay, .Sonar] {
+            tap(mut t, ["head", "looks", "layout"])
+            assert t.layouts().browse == layout && in_list(t, "row60") && t.model.p.cursor == 60
+        }
+        tap(mut t, ["actions", "main"])
+        assert (t.model.p.preview ?? "") == "bay.md · (unheaded) [80..88] red gate"
+        tap(mut t, ["actions", "back"])
+        assert in_list(t, "row60") && t.model.p.cursor == 60
+        tap(mut t, ["rows", "previous"])
+        assert in_list(t, "row59") && spot(t, ["actions", "main"]).is_none()
+        tap(mut t, ["rows", "row59"])
+        tap(mut t, ["actions", "main"])
+        assert (t.model.p.preview ?? "") == "bay.md · (unheaded) [70..78] red gate"
+    }
+}
+
+test "touch paging stops at exactly sixty and narrows from a third block above the keyboard" {
+    for (count, width, height) in [(60u64, 320.0f32, 560.0f32), (121, 874.0, 175.0), (121, 568.0, 120.0)] {
+        provide { std.sys.MemFs, ui.WindowHost } {
+            repeated_note(count, true)?
+            let t = open(["/db", "--notes", "/notes", "0", "bay.md"])?
+            type_line(mut t, "red")
+            tap(mut t, ["actions", "main"])
+            assert t.model.p.results is .Some(r) && r.rows.len() == count
+            assert spot(t, ["rows", "row59"]).is_some() && spot(t, ["rows", "previous"]).is_none()
+            if count == 60 {
+                assert spot(t, ["rows", "more"]).is_none()
+                continue
+            }
+            tap(mut t, ["entry", "query"])
+            t.event(wire(ui.engine.EV_RESIZE, width, height), [])
+            t.frame(0)
+            assert typing(t)
+            scroll_to_end(mut t)?
+            tap(mut t, ["rows", "more"])
+            assert in_list(t, "row60") && spot(t, ["rows", "row120"]).is_none()
+            scroll_to_end(mut t)?
+            tap(mut t, ["rows", "more"])
+            assert in_list(t, "row120") && spot(t, ["rows", "more"]).is_none()
+            tap(mut t, ["rows", "row120"])
+            assert t.model.p.cursor == 120 && t.model.p.preview.is_none()
+            type_line(mut t, "#cove bell")
+            tap(mut t, ["entry", "actions", "main"])
+            assert t.model.p.cursor == 0 && in_list(t, "row0") && spot(t, ["rows", "previous"]).is_none()
+            tap(mut t, ["rows", "row0"])
+            tap(mut t, ["entry", "actions", "main"])
+            assert (t.model.p.preview ?? "") == "bay.md · (unheaded) [80..93] red gate bell"
+        }
+    }
+}
+
+test "touch paging leaves no old action after a miss and waits for composition" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        repeated_note(61)?
+        let t = open(["/db", "--notes", "/notes", "0", "bay.md"])?
+        type_line(mut t, "red gate")
+        tap(mut t, ["actions", "main"])
+        flick(mut t)
+        scroll_to_end(mut t)?
+        let more = spot(t, ["rows", "more"]) ?? { fail std.NotFound {} }
+        glide_ends(mut t, .Cancelled, 9000)
+        point(mut t, ui.engine.EV_DOWN, more.x + 20.0, more.y + 20.0, 9000)
+        point(mut t, ui.engine.EV_UP, more.x + 20.0, more.y + 20.0, 10000)
+        assert in_list(t, "more") && t.model.unpicked == .Some(0)
+        assert spot(t, ["actions", "main"]).is_none() && spot(t, ["link0"]).is_none()
+        tap(mut t, ["rows", "more"])
+        assert spot(t, ["link0"]).is_none()
+        tap(mut t, ["rows", "row60"])
+        tap(mut t, ["link0"])
+        assert t.model.p.scoped == .Some("cove")
+        tap(mut t, ["actions", "back"])
+        assert t.model.p.cursor == 60 && in_list(t, "row60")
+        let row = spot(t, ["rows", "row60"]) ?? { fail std.NotFound {} }
+        point(mut t, ui.engine.EV_DOWN, row.x + 20.0, row.y - 1.0, 9000)
+        point(mut t, ui.engine.EV_UP, row.x + 20.0, row.y - 1.0, 10000)
+        tap(mut t, ["head", "looks", "layout"])
+        tap(mut t, ["entry", "query"])
+        t.event(wire(ui.engine.EV_KEY, 0.0, 0.0, ui.engine.HOST_KEY_ENTER), [])
+        t.frame(0)
+        assert in_list(t, "row60") && spot(t, ["actions", "main"]).is_none() && spot(t, ["link0"]).is_none()
+        assert t.model.p.query == "red gate" && t.model.p.preview.is_none()
+        t.event(wire(ui.engine.EV_PREEDIT), std.bytes.of_str("れ"))
+        t.frame(0)
+        assert spot(t, ["rows", "previous"]).is_none()
+        tap(mut t, ["rows", "row60"])
+        assert t.model.p.selection == .Composing && t.model.p.cursor == 60
+        assert t.model.p.preview.is_none() && t.model.unpicked == .Some(60)
+    }
+}
+
+test "touch paging never grants a tagged note or opens a changed or revoked passage" {
+    for revoke in [false, true] {
+        provide { std.sys.MemFs, ui.WindowHost } {
+            repeated_note(61)?
+            std.sys.write_text("/notes/gull.md", "red gate whistle")?
+            assert cli("--store", "create 3 file local - gull\nassign 4 1 cove\nquit\n")?.ends_with("rev 5\n")
+            let store = std.sys.Fs.read("/db/catalogue.fibril")?
+            let t = open(["/db", "--notes", "/notes", "0", "bay.md"])?
+            type_line(mut t, "#cove red gate")
+            tap(mut t, ["actions", "main"])
+            scroll_to_end(mut t)?
+            tap(mut t, ["rows", "more"])
+            assert t.model.p.results is .Some(r) && r.passages == 61 && r.rows.len() == 62 &&
+                r.rows[61].item == .Some(1) && picker.row_label(r.rows[61]) == "file · cove"
+            tap(mut t, ["rows", "row61"])
+            assert spot(t, ["actions", "main"]).is_none()
+            tap(mut t, ["rows", "row60"])
+            if revoke {
+                tap(mut t, ["actions", "revoke"])
+            } else {
+                std.sys.write_text("/notes/bay.md", "red gate changed")?
+                tap(mut t, ["actions", "main"])
+                assert t.model.p.results is .Some(stale) && stale.refused
+            }
+            assert !t.model.p.notes && t.model.p.preview.is_none() && t.model.p.matches.is_empty()
+            assert spot(t, ["rows", "row60"]).is_none() && spot(t, ["rows", "previous"]).is_none()
+            tap(mut t, ["actions", "main"])
+            assert t.model.p.results is .Some(after) && after.passages == 0 && t.model.p.preview.is_none()
+            assert std.sys.Fs.read("/db/catalogue.fibril")? == store
+        }
+    }
 }
 
 test "the selected row is in sight after going back in a long list" {
@@ -315,7 +475,7 @@ priv fn stop_on_row(mut t: Touch) -> (f32, f32) needs { std.sys.Fs, ui.WindowHos
     tap(mut t, ["rows", "row1"])
     tap(mut t, ["entry", "query"])
     flick(mut t, true)
-    assert !t.model.pressed && !t.model.missed && t.model.p.cursor == 1 && t.model.p.selection == .Selected
+    assert !t.model.pressed && t.model.unpicked.is_none() && t.model.p.cursor == 1 && t.model.p.selection == .Selected
     assert typing(t) && in_list(t, "row8")
     let r = spot(t, ["rows", "row8"]) ?? { fail std.NotFound {} }
     let (x, y) = (r.x + 20.0, r.y + 20.0)
@@ -337,7 +497,7 @@ test "Attach during a glide stop leaves the draft unchanged until a deliberate r
         assert cli("--store", "get 0\nquit\n")?.ends_with("[]\nrev 62\n")
         assert t.result().is_empty() && t.model.p.cursor == 1
         point(mut t, ui.engine.EV_UP, x, y, 10000)
-        assert t.model.missed
+        assert t.model.unpicked.is_some()
         tap(mut t, ["rows", "row8"])
         press(mut t, attach)
         assert t.result() == "attached"
@@ -416,7 +576,7 @@ test "a tap that only stops a gliding list leaves nothing to open or attach" {
                 let at: u64 = if gliding { 9000 } else { 9000000 }
                 point(mut t, ui.engine.EV_DOWN, x, y, at)
                 point(mut t, ui.engine.EV_UP, x, y, at + 1000)
-                assert t.model.missed == gliding && spot(t, ["actions", "main"]).is_none() == gliding
+                assert t.model.unpicked.is_some() == gliding && spot(t, ["actions", "main"]).is_none() == gliding
                 if gliding {
                     // Where the button was, and Return, do nothing either.
                     point(mut t, ui.engine.EV_DOWN, main.x + 20.0, main.y + 20.0, 20000000)
@@ -424,12 +584,12 @@ test "a tap that only stops a gliding list leaves nothing to open or attach" {
                     tap(mut t, ["entry", "query"])
                     t.event(wire(ui.engine.EV_KEY, 0.0, 0.0, ui.engine.HOST_KEY_ENTER), [])
                     tap(mut t, ["head", "looks", "layout"])
-                    assert t.model.missed && t.model.p.query.is_empty() && t.result().is_empty()
+                    assert t.model.unpicked.is_some() && t.model.p.query.is_empty() && t.result().is_empty()
                     assert std.sys.Fs.read("/db/catalogue.fibril")? == store
                     assert in_list(t, "row8")
                     tap(mut t, ["rows", "row8"])
                 }
-                assert t.model.p.cursor == 8 && !t.model.missed
+                assert t.model.p.cursor == 8 && t.model.unpicked.is_none()
                 tap(mut t, ["actions", "main"])
                 if attaching {
                     assert t.result() == "attached" && cli("--store", "get 0\nquit\n")?.contains("[tag18]")
@@ -451,7 +611,7 @@ test "a tap beside the rows never hides the way to search" {
             let .Some(r) = spot(t, ["rows"]) else { assert false; return }
             point(mut t, ui.engine.EV_DOWN, r.x + 20.0, r.y + r.h - 20.0, 9000000)
             point(mut t, ui.engine.EV_UP, r.x + 20.0, r.y + r.h - 20.0, 9001000)
-            assert !t.model.missed && spot(t, ["actions", "main"]).is_some()
+            assert t.model.unpicked.is_none() && spot(t, ["actions", "main"]).is_some()
         }
     }
 }

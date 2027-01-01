@@ -1,8 +1,8 @@
 namespace mobile
 
-priv enum Tap { Act(picker.Act), Reload }
+priv enum Tap { Act(picker.Act), Page(u64), Reload }
 
-// Longer lists ask for more of the name instead of growing without limit.
+// Mount at most one block of rows at a time.
 priv const ROWS: u64 = 60
 
 pub struct Touch {
@@ -30,10 +30,12 @@ priv struct Model {
     reveal: bool = false
     // A finger is down on the list. Lifting it should choose a row.
     pressed: bool = false
-    // It chose nothing, for example because it only stopped a gliding list. The
-    // earlier choice is not what the person meant, so nothing may act on it.
-    missed: bool = false
+    // After a missed tap or a page turn, keep a row in view without choosing
+    // it. Only a real row tap may replace the picker's earlier selection.
+    unpicked: Option<u64> = .None
 }
+
+priv fn anchor(m: Model) -> u64 { m.unpicked ?? m.p.cursor }
 
 // Takes the window picker's arguments without its search workers: DIR, DIR
 // DRAFT_ID, or DIR --notes ROOT HANDLE FILE and more pairs. The host supplies
@@ -96,7 +98,7 @@ pub fn Touch.event(mut t: Touch, ev: ui.engine.HostEvent, text: [u8]) needs { st
         ui.ios.route_with(mut t.surface.window, mut t.model, ev, draw) { mut m, move tap, move cmds => m.taps.push(move tap); cmds }
         // Drag and cancellation have no lift. Keep the previous choice then.
         if ev.kind == ui.engine.EV_UP {
-            if t.model.pressed && t.model.taps.is_empty() { t.model.missed = true }
+            if t.model.pressed && t.model.taps.is_empty() { t.model.unpicked = .Some(anchor(t.model)) }
             t.model.pressed = false
         } else if ev.kind == ui.engine.EV_BLUR || ev.kind == ui.engine.EV_SCROLL ||
             (ev.kind == ui.engine.EV_RESIZE && ev.mods == 0) {
@@ -104,7 +106,7 @@ pub fn Touch.event(mut t: Touch, ev: ui.engine.HostEvent, text: [u8]) needs { st
         }
     }
     // A query edit or an expired note can remove the rows before the next frame.
-    if !has_rows(t.model) { t.model.pressed = false; t.model.missed = false }
+    if !has_rows(t.model) { t.model.pressed = false; t.model.unpicked = .None }
     let taps = std.mem.take(mut t.model.taps)
     for tap in taps { if t.model.done.is_empty() { apply(mut t.model, tap.clone()) } }
     t.surface.window.invalidate()
@@ -120,12 +122,19 @@ priv fn over_rows(t: Touch, x: f32, y: f32) -> bool {
     let rows = ui.key("picker").child("rows")
     let .Some(view) = t.surface.window.rect_of(rows) else { return false }
     // Without rows there is nothing to choose, and Search must stay.
-    let first = "row${t.model.p.cursor / ROWS * ROWS}"
+    let first = "row${anchor(t.model) / ROWS * ROWS}"
     t.surface.window.rect_of(rows.child(first)).is_some() && x >= view.x && x <= view.x + view.w && y >= view.y && y <= view.y + view.h
 }
 
 priv fn apply(mut m: Model, move tap: Tap) needs { std.sys.Fs } {
     match move tap {
+        .Page(row) => {
+            if m.pressed || m.p.selection == .Composing || m.p.preview.is_some() { return }
+            let .Some(r) = m.p.results else { return }
+            if row >= r.rows.len() { return }
+            m.unpicked = .Some(row)
+            m.reveal = true
+        },
         .Reload => {
             if m.refused.is_none() { return }
             // A fresh selection reads the current revision. Nothing is armed.
@@ -138,12 +147,14 @@ priv fn apply(mut m: Model, move tap: Tap) needs { std.sys.Fs } {
         .Act(act) => {
             let leaving = act is .Dismiss
             if m.refused.is_some() && !leaving && !(act is .Layout) && !(act is .LayoutAll) { return }
-            if (m.pressed || m.missed) && (act is .Accept || act is .Apply || act is .Follow(_)) { return }
-            if !(act is .Layout) && !(act is .LayoutAll) { m.missed = false }
+            if m.p.selection == .Composing && !(act is .Revoke) { return }
+            if (m.pressed || m.unpicked.is_some()) && (act is .Accept || act is .Apply || act is .Follow(_)) { return }
+            if act is .Pick(row) && row / ROWS != anchor(m) / ROWS { return }
+            if !(act is .Layout) && !(act is .LayoutAll) { m.unpicked = .None }
             let before = m.p.query.clone()
             let typed = act is .Changed(_)
             // A tapped row is already in sight, and after a missed one there is none to show.
-            if !(act is .Pick(_)) && !m.missed { m.reveal = true }
+            if !(act is .Pick(_)) && m.unpicked.is_none() { m.reveal = true }
             let _ = picker.act(mut m.p, move act)
             if !picker.settle(mut m.p, mut m.browser) { m.done = "closed"; return }
             if !typed && before != m.p.query { m.rev += 1 }
@@ -166,7 +177,7 @@ pub fn Touch.frame(mut t: Touch, handle: u64) needs { ui.WindowHost } {
     t.model.reveal = false
     let rows = ui.key("picker").child("rows")
     let .Some(view) = t.surface.window.rect_of(rows) else { return }
-    let .Some(row) = t.surface.window.rect_of(rows.child("row${t.model.p.cursor}")) else { return }
+    let .Some(row) = t.surface.window.rect_of(rows.child("row${anchor(t.model)}")) else { return }
     let above = row.y - view.y
     let below = row.y + row.h - view.y - view.h
     let by = if above < 0.0 { above } else if below > 0.0 { std.num.min(below, above) } else { return }

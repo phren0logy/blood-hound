@@ -41,7 +41,9 @@ priv fn short(m: Model) -> bool { m.height > 0.0 && m.height < 290.0 && m.width 
 priv fn draw(m: Model, mut v: ui.View<Tap>) {
     let p = m.p
     let paper = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(p.look.palette.bg, 1.0)) })
-    v.col("picker", ui.Box { h: .Fill, gap: 8.0, style: paper }.with_pad_all(12.0)) { mut v =>
+    // At 120 points high, leave 52 each for the entry and a list button.
+    let compact = short(m) && m.height < 165.0 && p.source.is_none()
+    v.col("picker", ui.Box { h: .Fill, gap: 8.0, style: paper }.with_pad_xy(12.0, if compact { 4.0 } else { 12.0 })) { mut v =>
         let s = pens(m, mut v)
         if !m.done.is_empty() {
             v.text("done", match m.done { "attached" => "Tag attached", "cancelled" => "Nothing changed", _ => "Closed" }, s.head)
@@ -64,14 +66,14 @@ priv fn draw(m: Model, mut v: ui.View<Tap>) {
             v.platform_field_with_hint("query", "Search", hint, p.query, end, m.rev, false, ui.FieldSpec { h: .Fixed(48.0), font: .Some(ui.Font { size_pt: 16.0 }) })
             if tight { draw_actions(m, s, mut v) }
         }
-        if p.source is .Some(src) { draw_choices(m, src, s, mut v) } else { draw_results(m, s, mut v) }
+        if p.source is .Some(src) { draw_choices(m, src, s, mut v) } else { draw_results(m, s, compact, mut v) }
         if !tight { draw_actions(m, s, mut v) }
     }
 }
 
 priv fn draw_row(m: Model, j: u64, armed: bool, id: str, label: str, s: Pens, mut v: ui.View<Tap>) {
     let p = m.p
-    let unmarked = m.missed || p.needs_pick
+    let unmarked = m.unpicked.is_some() || p.needs_pick
     let here = j == p.cursor && !unmarked
     let mark = if unmarked { "" } else if here { if armed { "●" } else { "○" } } else if s.mode != .Sonar { "" } else if j < p.cursor { "−${p.cursor - j}" } else { "+${j - p.cursor}" }
     v.row("row$j", ui.Box { min_h: 48.0, gap: 6.0, align: .Center, style: if here { s.bar } else { s.row } }.with_pad_xy(8.0, 6.0)) { mut v =>
@@ -93,7 +95,7 @@ priv fn draw_choices(m: Model, source: tags.Selection, s: Pens, mut v: ui.View<T
     let status = if m.refused is .Some(code) { refusal(code) }
         else if p.selection == .Composing { "Finish composing before selecting a tag" }
         else if picker.notice(p) is .Some((title, _)) { title }
-        else if m.missed { MISSED }
+        else if m.unpicked.is_some() { MISSED }
         else if armed { "Attach ${tags.tag_label(source.choices[p.matches[p.cursor]].name)}?" }
         else if count > ROWS { "Tap a tag · showing ${std.num.min(ROWS, count - start)} of $count, type to narrow" }
         else { "Tap a tag to select it" }
@@ -117,34 +119,41 @@ priv fn refusal(code: str) -> str {
     }
 }
 
-priv fn draw_results(m: Model, s: Pens, mut v: ui.View<Tap>) {
+priv fn draw_results(m: Model, s: Pens, compact: bool, mut v: ui.View<Tap>) {
     let p = m.p
     let composing = p.selection == .Composing
     let status = if composing { "Finish composing before searching" }
-        else if m.missed { MISSED }
+        else if m.unpicked.is_some() { "Tap a row or type to narrow" }
         else if p.results is .Some(r) {
             if r.suggestions && !r.rows.is_empty() { "Tag suggestions · Tap a tag, then Open" }
             else if p.query.trim().is_empty() && !r.rows.is_empty() { "Tap a tag, then Open" }
             else { picker.result_status(p, r) }
         }
         else { "Type a #tag or words, then Search" }
-    v.text("status", status, s.mark)
+    let scroll_status = compact && has_rows(m) && !composing
+    if !scroll_status { v.text("status", status, s.mark) }
     if p.preview is .Some(text) {
         v.scroll("passage", ui.Box { h: .Fill }) { mut v => v.text("text", text, s.passage) }
     } else {
         v.scroll("rows", ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
+            if scroll_status { v.text("status", status, s.mark) }
             if !composing && picker.notice(p) is .Some((_, help)) { v.text("help", help, s.ink) }
             if p.results is .Some(r) {
-                let start = p.cursor / ROWS * ROWS
-                for i in start..start+ROWS {
-                    if i >= r.rows.len() { break }
+                let start = anchor(m) / ROWS * ROWS
+                let end = std.num.min(start + ROWS, r.rows.len())
+                if !composing && start > 0 {
+                    button(mut v, "previous", "Previous $ROWS results", .Fill, s.side, s.side_ink, .Page(start - 1))
+                }
+                for i in start..end {
                     draw_row(m, i, true, picker.row_id(r.rows[i]), picker.row_label(r.rows[i]), s, mut v)
                 }
-                if r.rows.len() > ROWS { v.text("more", "Showing ${std.num.min(ROWS, r.rows.len() - start)} of ${r.rows.len()} · type to narrow", s.quiet) }
+                if !composing && end < r.rows.len() {
+                    button(mut v, "more", "Next results · ${r.rows.len() - end} left", .Fill, s.side, s.side_ink, .Page(end))
+                }
             }
         }
     }
-    if s.mode == .Sonar && !composing && !m.missed {
+    if s.mode == .Sonar && !composing && m.unpicked.is_none() {
         let names = picker.links(p)
         // Links take only the room that a row and the buttons leave.
         let room: u64 = if m.height >= 470.0 { 3 } else if m.height >= 410.0 { 2 } else if m.height >= 350.0 { 1 } else { 0 }
@@ -161,14 +170,14 @@ priv fn draw_actions(m: Model, s: Pens, mut v: ui.View<Tap>) {
         if p.source.is_some() {
             button(mut v, "back", "Cancel", .Fixed(104.0), s.side, s.side_ink, .Act(.Dismiss))
             if m.refused.is_some() { button(mut v, "reload", "Reload", wide, s.main, s.main_ink, .Reload) }
-            else if p.selection == .Selected && !m.missed { button(mut v, "main", "Attach", wide, s.main, s.main_ink, .Act(.Apply)) }
+            else if p.selection == .Selected && m.unpicked.is_none() { button(mut v, "main", "Attach", wide, s.main, s.main_ink, .Act(.Apply)) }
             return
         }
         if p.selection == .Composing { return }
         let root = p.preview.is_none() && p.trail.is_empty() && (p.results.is_none() || p.query.is_empty())
         button(mut v, "back", if root { "Close" } else { "Back" }, .Fixed(80.0), s.side, s.side_ink, .Act(.Dismiss))
         if p.notes { button(mut v, "revoke", "Close notes", .Fixed(104.0), s.side, s.side_ink, .Act(.Revoke)) }
-        if p.preview.is_some() || m.missed { return }
+        if p.preview.is_some() || m.unpicked.is_some() { return }
         let action = if p.results is .Some(r) {
             if r.rows.is_empty() { "Search" } else if picker.opens_row(p) || picker.can_preview(p) { "Open" } else { "" }
         } else { "Search" }
