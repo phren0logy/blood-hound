@@ -1,5 +1,27 @@
 # Hound tags verification ledger
 
+## Returning from a tag link after a model search
+
+**Observed** on the change based on `3463133` with Blood 0.0.29
+(`60aab0c7`). The [picker tests](picker/link_tests.blood) grant a note
+containing `swim`, a blank line and `pool`. For `#home swim`, a fixed
+reply ranks `pool` first. After following `#urgent` and going back,
+word search lists only `swim`. Before the fix, Enter opened `swim`
+at byte range `[0, 4)` in place of `pool` at `[6, 10)`. Now the picker reports
+the missing row and Enter opens nothing until the reader selects
+`swim`. The request count stays at one.
+
+With two notes sharing a heading, Back finds the original passage
+even when its title, rank and position change. Requiring an unchanged
+title made that check fail. Editing the note while away drops its grant.
+The other note remains searchable. The [desktop](desktop/preview_tests.blood),
+[terminal](console/console_tests.blood) and [touch](mobile/touch_tests.blood)
+checks failed against the old views and passed with the selection
+controls updated. The four test files passed 50 native tests.
+These checks use invented data and simulated input. The phone test
+supplies the return location directly. No physical device, model or
+online service was used.
+
 ## Read-only tag prefix suggestions
 
 **Observed** on the change based on `aead048` with Blood 0.0.29

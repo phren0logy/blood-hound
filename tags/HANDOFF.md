@@ -47,3 +47,11 @@ into search words, keeps `OPEN` available on nonempty incoming tag-file
 listings and returns to the suggestions on Back or Escape across the
 desktop, terminal and phone views. `#prefix words`, carry and model
 requests remain exact and never broaden across suggested tags.
+
+When a reader follows a tag link, the [picker](picker/state.blood) remembers
+the query and scope, plus the tag name or the item and its passage location.
+Back looks up the words again with current grants. A missing passage leaves
+the other rows visible with no selection. Keep Enter, Open and tag links
+inactive until the reader chooses a row. The [link tests](picker/link_tests.blood)
+use scored job replies to exercise both a missing passage and a surviving
+passage whose rank and displayed title change.

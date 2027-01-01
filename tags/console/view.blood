@@ -54,8 +54,8 @@ priv fn draw(p: picker.State, mut s: Screen, mut v: tui.View<picker.Act>) {
 // The marker says which row the action key would use, in every layout: ○ is
 // only suggested and ● is selected. Sonar adds each other row's distance.
 priv fn draw_row(p: picker.State, j: u64, marker: str, id: str, label: str, c: Pens, mut v: tui.View<picker.Act>) {
-    let here = j == p.cursor
-    let mark = if here { marker } else if c.mode != .Sonar { "" } else if j < p.cursor { "-${p.cursor - j}" } else { "+${j - p.cursor}" }
+    let here = !p.needs_pick && j == p.cursor
+    let mark = if here { marker } else if p.needs_pick || c.mode != .Sonar { "" } else if j < p.cursor { "-${p.cursor - j}" } else { "+${j - p.cursor}" }
     let ink = if here { c.picked } else { c.ink }
     let side = if here { c.picked } else { c.quiet }
     v.row(tui.Box { width: .Fill, height: tui.Sizing.fixed(1), background: if here { c.bar } else { c.paper }, padding: tui.Insets.x(1), clip: true }) { mut v =>
@@ -133,13 +133,14 @@ priv fn draw_search(p: picker.State, mut s: Screen, c: Pens, room: u16, mut v: t
         }
         return
     }
-    v.text(r.status, mark)
+    v.text(picker.result_status(p, r), mark)
     v.spacer(.Fill, tui.Sizing.fixed(1))
     v.row(tui.Box { width: .Fill, gap: 3 }) { mut v =>
         v.col(tui.Box { width: .Fill }) { mut v => draw_results(p, r, c, if side { room - 37 } else { room }, mut v) }
         if side { draw_map(p, c, mut v) }
     }
     v.spacer(.Fill, tui.Sizing.fixed(1))
+    if p.needs_pick { v.text("↑ ↓ Select  ·  Esc ${picker.escape(p)}", quiet); return }
     let rank = if p.cursor < r.passages { "  ·  ${r.rows[p.cursor].rank}" } else { "" }
     v.text("${p.cursor + 1} / ${r.rows.len()}$rank  ·  ↑ ↓ Move  ·  PgUp/PgDn Jump${if p.job.is_some() { "  ·  Enter Review" } else if picker.suggesting(p) { "  ·  Enter Open" } else if picker.carriable(p).is_some() { "  ·  Ctrl+S Carry tag" } else { "" }}${if picker.receivable(p) { "  ·  Ctrl+O Tag files" } else { "" }}  ·  Esc ${picker.escape(p)}", quiet)
 }

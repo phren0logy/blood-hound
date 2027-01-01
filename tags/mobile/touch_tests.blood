@@ -456,6 +456,24 @@ test "a tap beside the rows never hides the way to search" {
     }
 }
 
+test "phone Back hides Open until a fresh tap chooses a replacement passage" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        std.sys.Fs.make_dir_all("/db")?
+        std.sys.write_text("/db/lake.md", "swim\n\npool")?
+        assert cli("--init", "")? == ""
+        assert cli("--store", "create 0 file local - lake\ncreate-tag 1 0 home\nquit\n")?.ends_with("rev 3\n")
+        let t = open(["/db", "--notes", "/db", "0", "lake.md"])?
+        type_line(mut t, "#home swim")
+        // The phone has no model worker. Exercise the shared missing-row state.
+        t.model.p.restore = .Some(picker.Step { query: "#home swim", item: .Some(0), place: "lake.md [6..10]" })
+        tap(mut t, ["actions", "main"])
+        assert t.model.p.needs_pick && spot(t, ["actions", "main"]).is_none()
+        tap(mut t, ["rows", "row0"])
+        tap(mut t, ["actions", "main"])
+        assert (t.model.p.preview ?? "") == "lake.md · (unheaded) [0..4] swim"
+    }
+}
+
 test "phone tag prefix suggestions keep Open available and return from the chosen tag" {
     provide { std.sys.MemFs, ui.WindowHost } {
         std.sys.Fs.make_dir_all("/db")?

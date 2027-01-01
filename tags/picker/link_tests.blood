@@ -89,7 +89,7 @@ test "returning to a row that has gone says so" {
         std.sys.Fs.make_dir_all("/db")?
         seed("create 0 file local - one\ncreate-tag 1 0 home")?
         let b = tags.browser("/db", [])
-        let p = State { active: true, query: "#home", pending: true, restore: .Some(Step { query: "#home", row: tags.Row { item: .Some(7), title: "file" } }) }
+        let p = State { active: true, query: "#home", pending: true, restore: .Some(Step { query: "#home", item: .Some(7) }) }
         assert settle(mut p, mut b)
         let .Some(r) = p.results else { assert false; return }
         assert p.cursor == 0 && r.status.ends_with(" · The earlier row is no longer listed")
@@ -136,6 +136,82 @@ test "going back returns to the same passage of a note" {
             assert settle(mut p, mut b)
             assert (p.preview ?? "").ends_with("south")
         }
+    }
+}
+
+test "Back from a semantic passage never previews another passage of the same note" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/db")?
+        std.sys.write_text("/db/lake.md", "swim\n\npool")?
+        seed("create 0 file local - lake\ncreate-tag 1 0 home\ncreate-tag 3 0 urgent")?
+        let .Some(granted) = tags.browser("/db", ["/db", "0", "lake.md"]) else { assert false; return }
+        let p = State { active: true, notes: true, worker: "/w", query: "#home swim" }
+        let _ = act(mut p, .Semantic)
+        let job = tags.prepare(mut granted, p.query)?
+        assert job.input == "swim\np1 swim\np2 pool\n"
+        let ranked = tags.finish_job(mut granted, move job, .Local, ["p2 1\np1 0\n"])?
+        assert ranked.passages == 2 && ranked.rows[0].place == "lake.md [6..10]" && ranked.rows[0].text == "pool"
+        complete_model(mut p, p.serial, .Some(move ranked))
+        let b: Option<tags.Browser> = .Some(move granted)
+        let _ = act(mut p, .Pick(0))
+        let _ = act(mut p, .Follow(0))
+        assert settle(mut p, mut b) && p.query == "#urgent"
+        assert act(mut p, .Dismiss) == .None && settle(mut p, mut b)
+        assert p.query == "#home swim" && !p.running && p.serial == 1
+        assert p.results is .Some(r) && r.passages == 1 && r.rows[0].place == "lake.md [0..4]"
+        let _ = act(mut p, .Accept)
+        assert settle(mut p, mut b)
+        assert (p.preview ?? "") == ""
+        assert p.needs_pick && p.preview.is_none() && links(p).is_empty()
+        assert p.results is .Some(returned) && result_status(p, returned).contains("no longer listed")
+        // An invalid pick, a link shortcut and a pending focus event cannot authorize a preview.
+        let _ = act(mut p, .Pick(1))
+        let _ = act(mut p, .Follow(0))
+        let _ = act(mut p, .Focus)
+        assert settle(mut p, mut b) && p.query == "#home swim" && p.preview.is_none() && p.needs_pick
+        let _ = act(mut p, .Pick(0))
+        assert links(p) == ["urgent"]
+        let _ = act(mut p, .Accept)
+        assert settle(mut p, mut b) && (p.preview ?? "") == "lake.md · (unheaded) [0..4] swim"
+    }
+}
+
+test "Back matches a semantic passage after its title and rank change and respects a lost grant" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/db")?
+        std.sys.write_text("/db/lake.md", "# Plan\nswim")?
+        std.sys.write_text("/db/dock.md", "# Plan\npool")?
+        seed("create 0 file local - lake\ncreate 1 file local - dock\ncreate-tag 2 0 home\nassign 4 1 home\ncreate-tag 5 0 urgent")?
+        let .Some(granted) = tags.browser("/db", ["/db", "0", "lake.md", "1", "dock.md"]) else { assert false; return }
+        let job = tags.prepare(mut granted, "#home swim")?
+        let ranked = tags.finish_job(mut granted, move job, .Local, ["p2 1\np1 0\n"])?
+        assert ranked.rows[1].title == "lake.md · Plan" && ranked.rows[1].rank.starts_with("MaxSim")
+        let p = State { active: true, notes: true, query: "#home swim", results: .Some(move ranked) }
+        let b: Option<tags.Browser> = .Some(move granted)
+        let _ = act(mut p, .Pick(1))
+        let _ = act(mut p, .Follow(0))
+        assert settle(mut p, mut b) && p.query == "#urgent"
+        assert act(mut p, .Dismiss) == .None && settle(mut p, mut b)
+        assert p.cursor == 0 && can_preview(p)
+        assert p.results is .Some(r) && r.rows[0].title == "Plan" && r.rows[0].rank == "1 word matches"
+        let _ = act(mut p, .Accept)
+        assert settle(mut p, mut b) && (p.preview ?? "") == "lake.md · Plan [7..11] swim"
+        // Leave the passage again. A same-length edit while away must still revoke it.
+        let _ = act(mut p, .Follow(0))
+        assert settle(mut p, mut b) && p.query == "#urgent"
+        std.sys.write_text("/db/lake.md", "# Plan\nsail")?
+        assert act(mut p, .Dismiss) == .None && settle(mut p, mut b)
+        assert notice(p) is .Some((title, _)) && title == "Tags or notes changed" && p.preview.is_none()
+        let _ = act(mut p, .Accept)
+        assert settle(mut p, mut b) && p.needs_pick && p.results is .Some(items) && items.passages == 0
+        let _ = act(mut p, .Accept)
+        assert settle(mut p, mut b) && p.preview.is_none()
+        assert act(mut p, .Dismiss) == .None && !p.needs_pick && p.results.is_none()
+        let _ = act(mut p, .Changed("#home pool"))
+        let _ = act(mut p, .Accept)
+        assert settle(mut p, mut b) && can_preview(p)
+        let _ = act(mut p, .Accept)
+        assert settle(mut p, mut b) && (p.preview ?? "") == "dock.md · Plan [7..11] pool"
     }
 }
 

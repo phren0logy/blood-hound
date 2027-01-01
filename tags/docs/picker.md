@@ -85,9 +85,15 @@ A layout changes only how things look. The query, selection and any running
 search stay as they were, and every key except the numbered links means the
 same in each. The links work wherever they are shown: in every layout of a wide
 window, and only in Sonar in a terminal. Windows under 800 by 420 points show
-one column without links. Following one opens that
-tag, and Escape returns to the row you left, or says that it is no longer
-listed. Layouts cannot change while an input method is composing.
+one column without links. Layouts cannot change while an input method is composing.
+
+Following a link opens that tag. Escape goes back to the row you left.
+After a model search, Back searches by words without asking the model or
+sending anything online. A passage can disappear from that list even when
+another passage from the same note matches. If the passage is missing, the
+picker says so and leaves the list unselected. Press Down to select the
+first row or choose a row directly. To read a selected passage, press
+Enter or tap **Open**.
 
 The choice is saved in `layouts.json` beside the catalogue, with an empty
 `.layouts.json.lock`. Apart from a [tag file](#carry-a-tag-to-another-device) you confirm or accept, these are

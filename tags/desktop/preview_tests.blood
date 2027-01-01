@@ -358,6 +358,23 @@ test "multilingual lookup covers every allowed note, keeps ties in order and rep
     }
 }
 
+test "desktop Back shows a missing passage without highlighting or offering to read a substitute" {
+    let p = picker.State { active: true, query: "#home swim", needs_pick: true,
+        results: .Some(tags.Results { status: "Enter previews a passage", passages: 1,
+            rows: [tags.Row { title: "lake.md", text: "swim", item: .Some(0) }] }) }
+    for layout in [picker.Layout.Relay, .Sonar, .Press] {
+        p.look.layouts.browse = layout
+        for width in [540.0f32, 920.0] {
+            let shown = texts_at(p, width, 520.0)
+            assert shown.contains("The earlier row is no longer listed. Choose a row.")
+            assert shown.contains("lake.md · swim") && !shown.contains("›") && !shown.contains("READ  Enter")
+        }
+    }
+    let _ = picker.act(mut p, .Down)
+    let selected = texts_at(p, 920.0, 520.0)
+    assert selected.contains("›") && selected.contains("READ  Enter") && selected.contains("Enter previews a passage")
+}
+
 test "desktop prefix suggestions show safe labels and OPEN without offering carry" {
     provide { std.sys.MemFs, ui.WindowHost } {
         std.sys.Fs.make_dir_all("/db")?

@@ -440,6 +440,31 @@ test "a letter whose last byte is 0x8A survives any split and starts nothing" {
     }
 }
 
+test "terminal Back requires a new choice before Enter previews a different passage" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/db")?
+        std.sys.write_text("/db/lake.md", "swim\n\npool")?
+        assert cli("--init", "")? == ""
+        assert cli("--store", "create 0 file local - lake\ncreate-tag 1 0 home\ncreate-tag 3 0 urgent\nquit\n")?.ends_with("rev 5\n")
+        let .Some(b) = tags.browser("/db", ["/db", "0", "lake.md"]) else { assert false; return }
+        let job = tags.prepare(mut b, "#home swim")?
+        let ranked = tags.finish_job(mut b, move job, .Local, ["p2 1\np1 0\n"])?
+        let browser: Option<tags.Browser> = .Some(move b)
+        let p = picker.State { active: true, notes: true, query: "#home swim", results: .Some(move ranked) }
+        let s = screen(p)
+        let app = tui.TestApp.new<picker.Act>(110, 26)
+        feed(mut p, mut s, mut app, "\u{1b}1", mut browser)
+        assert p.query == "#urgent"
+        feed(mut p, mut s, mut app, "\u{1b}[27u\r", mut browser)
+        assert p.preview.is_none() && app.contains("The earlier row is no longer listed. Choose a row.")
+        assert !app.contains("●") && !app.contains("MaxSim") && !app.contains("Alt+1")
+        feed(mut p, mut s, mut app, DOWN, mut browser)
+        assert app.contains("●") && app.contains("Enter previews a passage")
+        feed(mut p, mut s, mut app, "\r", mut browser)
+        assert (p.preview ?? "") == "lake.md · (unheaded) [0..4] swim"
+    }
+}
+
 test "terminal prefix suggestions open the chosen canonical tag and return on Escape" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/db")?

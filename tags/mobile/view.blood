@@ -71,8 +71,9 @@ priv fn draw(m: Model, mut v: ui.View<Tap>) {
 
 priv fn draw_row(m: Model, j: u64, armed: bool, id: str, label: str, s: Pens, mut v: ui.View<Tap>) {
     let p = m.p
-    let here = j == p.cursor && !m.missed
-    let mark = if m.missed { "" } else if here { if armed { "●" } else { "○" } } else if s.mode != .Sonar { "" } else if j < p.cursor { "−${p.cursor - j}" } else { "+${j - p.cursor}" }
+    let unmarked = m.missed || p.needs_pick
+    let here = j == p.cursor && !unmarked
+    let mark = if unmarked { "" } else if here { if armed { "●" } else { "○" } } else if s.mode != .Sonar { "" } else if j < p.cursor { "−${p.cursor - j}" } else { "+${j - p.cursor}" }
     v.row("row$j", ui.Box { min_h: 48.0, gap: 6.0, align: .Center, style: if here { s.bar } else { s.row } }.with_pad_xy(8.0, 6.0)) { mut v =>
         v.col("at", ui.Box { w: .Fixed(30.0) }) { mut v => v.text("mark", mark, if here { s.picked } else { s.quiet }) }
         if !id.is_empty() { v.col("id", ui.Box { w: .Fixed(44.0) }) { mut v => v.text("number", id, if here { s.picked } else { s.quiet }) } }
@@ -124,7 +125,7 @@ priv fn draw_results(m: Model, s: Pens, mut v: ui.View<Tap>) {
         else if p.results is .Some(r) {
             if r.suggestions && !r.rows.is_empty() { "Tag suggestions · Tap a tag, then Open" }
             else if p.query.trim().is_empty() && !r.rows.is_empty() { "Tap a tag, then Open" }
-            else { r.status.clone() }
+            else { picker.result_status(p, r) }
         }
         else { "Type a #tag or words, then Search" }
     v.text("status", status, s.mark)
@@ -169,7 +170,7 @@ priv fn draw_actions(m: Model, s: Pens, mut v: ui.View<Tap>) {
         if p.notes { button(mut v, "revoke", "Close notes", .Fixed(104.0), s.side, s.side_ink, .Act(.Revoke)) }
         if p.preview.is_some() || m.missed { return }
         let action = if p.results is .Some(r) {
-            if r.rows.is_empty() { "Search" } else if picker.opens_row(p) || p.cursor < r.passages { "Open" } else { "" }
+            if r.rows.is_empty() { "Search" } else if picker.opens_row(p) || picker.can_preview(p) { "Open" } else { "" }
         } else { "Search" }
         if !action.is_empty() { button(mut v, "main", action, wide, s.main, s.main_ink, .Act(.Accept)) }
     }

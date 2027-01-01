@@ -159,13 +159,13 @@ priv fn entry(p: picker.State, c: Paint, mut v: ui.View<picker.Act>, hint: str, 
 
 // › is selected and ○ is only suggested. Sonar adds each other row's distance.
 priv fn draw_row(p: picker.State, j: u64, chosen: bool, label: str, meta: str, tall: bool, c: Paint, mut v: ui.View<picker.Act>) {
-    let here = j == p.cursor
+    let here = !p.needs_pick && j == p.cursor
     let lit = here && chosen
     let press = c.mode == .Press
     let bg = if !lit { ui.Color.clear() } else if press { c.ink } else { c.glow }
     let ink = if !lit { c.ink } else if press { c.bg } else { c.accent }
     let quiet = pen(mut v, if lit && press { c.bg } else { c.dim }, MONO, 10.0)
-    let mark = if here { if chosen { "›" } else { "○" } } else if c.mode != .Sonar { "" } else if j < p.cursor { "−${p.cursor - j}" } else { "+${j - p.cursor}" }
+    let mark = if here { if chosen { "›" } else { "○" } } else if p.needs_pick || c.mode != .Sonar { "" } else if j < p.cursor { "−${p.cursor - j}" } else { "+${j - p.cursor}" }
     v.row("row$j", ui.Box { style: v.style(ui.Style { bg: .Some(bg) }) }) { mut v =>
         v.rect("bar", ui.Box { w: .Fixed(3.0), h: .Fill, style: v.style(ui.Style { bg: .Some(if lit { c.accent } else { ui.Color.clear() }) }) })
         v.row("item", ui.Box { gap: 6.0 }.with_pad_xy(11.0, if tall { 9.0 } else { 4.0 })) { mut v =>
@@ -334,7 +334,7 @@ priv fn heading(p: picker.State, c: Paint, count: u64) -> str {
     if p.preview.is_some() { return "PASSAGE" }
     if count == 0 { return "TAGS AND PASSAGES" }
     let what = if picker.suggesting(p) { "SUGGESTIONS" } else if p.query.trim().is_empty() { "TAGS" } else { "RESULTS" }
-    match c.mode { .Relay => "[ $what ]", .Sonar => "MAP  /  $count $what", .Press => "$what  ${p.cursor + 1} / $count" }
+    match c.mode { .Relay => "[ $what ]", .Sonar => "MAP  /  $count $what", .Press => if p.needs_pick { "$count $what" } else { "$what  ${p.cursor + 1} / $count" } }
 }
 
 // Model and online search. The host is named before anything can be sent.
@@ -366,7 +366,7 @@ priv fn action(p: picker.State) -> str {
     if p.job.is_some() { return "REVIEW" }
     let .Some(r) = p.results else { return "SEARCH" }
     if r.rows.is_empty() { return "SEARCH" }
-    if picker.opens_row(p) { "OPEN" } else if p.cursor < r.passages { "READ" } else { "" }
+    if picker.opens_row(p) { "OPEN" } else if picker.can_preview(p) { "READ" } else { "" }
 }
 
 priv fn enter_button(p: picker.State, c: Paint, mut v: ui.View<picker.Act>) {
@@ -409,7 +409,7 @@ priv fn draw_article(p: picker.State, c: Paint, list: bool, mut v: ui.View<picke
         enter_button(p, c, mut v)
         return
     }
-    if p.cursor < r.rows.len() {
+    if !p.needs_pick && p.cursor < r.rows.len() {
         let row = r.rows[p.cursor]
         let place = "${p.cursor + 1} OF ${r.rows.len()}"
         if r.suggestions { place = "SUGGESTED TAG  /  $place" }
@@ -424,12 +424,13 @@ priv fn draw_article(p: picker.State, c: Paint, list: bool, mut v: ui.View<picke
         v.scroll("excerpt", ui.Box { h: .Fill }) { mut v => v.text("passage", text, body_pen(mut v, c)) }
         return
     }
-    v.text("status", r.status, pen(mut v, c.dim, MONO, 11.0))
+    let status = picker.result_status(p, r)
+    v.text("status", status, pen(mut v, c.dim, MONO, 11.0))
     if list {
         let width = v.width() * 0.45
         let title = if p.cursor < r.rows.len() { row_title(r, p.cursor).len() } else { 0 }
-        let head = if title > LONG { 0.0 } else if title > 28 { lines(title, 20.0, width) * 26.0 + 12.0 } else { 58.0 }
-        draw_results(p, r, width, body_height(p, v.height()) - 160.0 - head - lines(r.status.len(), 11.0, width) * 16.0, false, c, mut v)
+        let head = if p.needs_pick || title > LONG { 0.0 } else if title > 28 { lines(title, 20.0, width) * 26.0 + 12.0 } else { 58.0 }
+        draw_results(p, r, width, body_height(p, v.height()) - 160.0 - head - lines(status.len(), 11.0, width) * 16.0, false, c, mut v)
     }
     enter_button(p, c, mut v)
 }
@@ -479,7 +480,7 @@ priv fn draw_press(p: picker.State, c: Paint, mut v: ui.View<picker.Act>) {
     let count = if p.results is .Some(r) { r.rows.len() } else { 0 }
     v.col("rail", ui.Box { w: .Fixed(74.0), h: .Fill, align: .Center, justify: .Center, style: fill(mut v, c.accent) }) { mut v =>
         let big = pen(mut v, c.bg, ui.FACE_BOLD, 34.0)
-        v.text("at", if count == 0 { "0" } else { "${p.cursor + 1}" }, big)
+        v.text("at", if p.needs_pick { "–" } else if count == 0 { "0" } else { "${p.cursor + 1}" }, big)
         v.text("of", "/", big)
         v.text("count", "$count", big)
     }
@@ -581,10 +582,11 @@ priv fn draw_narrow(p: picker.State, c: Paint, mut v: ui.View<picker.Act>) {
         let shown = p.results is .Some(some) && !some.rows.is_empty()
         if !shown { v.col("empty", ui.Box { h: .Fill, gap: 14.0 }.with_pad_xy(15.0, 8.0)) { mut v => draw_article(p, c, false, mut v) }; return }
         let .Some(r) = p.results else { return }
+        let status = picker.result_status(p, r)
         v.row("about", ui.Box { gap: 12.0, align: .Center }.with_pad_xy(14.0, 0.0)) { mut v =>
-            v.col("line", ui.Box {}) { mut v => v.text("status", r.status, pen(mut v, c.dim, MONO, 10.0)) }
-            v.text("place", "${p.cursor + 1} / ${r.rows.len()}", pen(mut v, c.accent, STRONG, 10.0))
+            v.col("line", ui.Box {}) { mut v => v.text("status", status, pen(mut v, c.dim, MONO, 10.0)) }
+            if !p.needs_pick { v.text("place", "${p.cursor + 1} / ${r.rows.len()}", pen(mut v, c.accent, STRONG, 10.0)) }
         }
-        draw_results(p, r, v.width(), body_height(p, v.height()) - 28.0 - lines(r.status.len(), 10.0, v.width() - 120.0) * 16.0, false, c, mut v)
+        draw_results(p, r, v.width(), body_height(p, v.height()) - 28.0 - lines(status.len(), 10.0, v.width() - 120.0) * 16.0, false, c, mut v)
     }
 }

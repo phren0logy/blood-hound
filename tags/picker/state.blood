@@ -59,10 +59,17 @@ struct State {
     relayout: Option<Relayout> = .None
     trail: Vec<Step> = []
     restore: Option<Step> = .None
+    // Back found other rows. The cursor anchors the list until the reader chooses one.
+    needs_pick: bool = false
 }
 
-// Where to return after opening a tag from the list or following a link.
-struct Step { query: str, scoped: Option<str> = .None, row: tags.Row }
+// Remember a tag name or an item and its passage location, never the excerpt.
+struct Step { query: str, scoped: Option<str> = .None, item: Option<u64>, place: str = "", tag: str = "" }
+
+priv fn remember(p: State, row: tags.Row) -> Step {
+    Step { query: p.query.clone(), scoped: p.scoped.clone(), item: row.item, place: row.place.clone(),
+        tag: if row.item.is_none() { row.title.clone() } else { "" } }
+}
 
 priv fn begins(tag: tags.Choice, text: str) -> bool {
     tag.name.starts_with(text) || tag.aliases.any { alias => alias.starts_with(text) }
@@ -106,9 +113,8 @@ fn navigate(mut p: State, msg: Act) {
     let last = count - 1
     p.cursor = match msg {
         .Up => if p.cursor > 0 { p.cursor - 1 } else { 0 },
-        // A visible search row is already highlighted. Only attachment
-        // requires a first Down to arm the suggested tag.
-        .Down => if (p.source.is_none() || p.selection == .Selected) && p.cursor < last { p.cursor + 1 } else { p.cursor },
+        // Down selects the first row if Back left the list without a selection.
+        .Down => if !p.needs_pick && (p.source.is_none() || p.selection == .Selected) && p.cursor < last { p.cursor + 1 } else { p.cursor },
         .Previous => if p.cursor >= PAGE { p.cursor - PAGE } else { 0 },
         .Next => if last - p.cursor >= PAGE { p.cursor + PAGE } else { last },
         .First => 0,
@@ -116,6 +122,7 @@ fn navigate(mut p: State, msg: Act) {
         .Pick(row) => if row <= last { row } else { return },
         _ => return,
     }
+    p.needs_pick = false
     p.selection = .Selected
     p.navigated = true
 }
@@ -179,6 +186,14 @@ fn notice(p: State) -> Option<(str, str)> {
 
 fn layout(p: State) -> Layout { p.look.layouts.for_task(task(p)) }
 
+fn result_status(p: State, r: tags.Results) -> str {
+    if p.needs_pick { "The earlier row is no longer listed. Choose a row." } else { r.status.clone() }
+}
+
+fn can_preview(p: State) -> bool {
+    !p.needs_pick && p.results is .Some(r) && p.cursor < r.passages
+}
+
 // Whether the highlighted row is a tag that Enter or Open can browse.
 fn browses_tag(p: State) -> bool {
     let .Some(r) = p.results else { return false }
@@ -199,7 +214,7 @@ fn suggesting(p: State) -> bool {
 // Tag links for the highlighted row, without the tag already being browsed.
 fn links(p: State) -> Vec<str> {
     let .Some(r) = p.results else { return [] }
-    if p.cursor >= r.rows.len() { return [] }
+    if p.needs_pick || p.cursor >= r.rows.len() { return [] }
     let here = if p.scoped is .Some(tag) { "#$tag" } else {
         let query = p.query.trim()
         query[..query.find(" ") ?? query.len()].clone()
@@ -261,6 +276,7 @@ fn blur(mut p: State) {
 
 fn clear_results(mut p: State) {
     p.running = false
+    p.needs_pick = false
     p.results = .None
     p.listing = false
     close_preview(mut p)
@@ -318,7 +334,8 @@ fn search_input(mut p: State, move msg: Act) -> Effect {
             let names = links(p)
             let .Some(r) = p.results else { return .None }
             if p.running || i >= names.len() { return .None }
-            p.trail.push(Step { query: p.query.clone(), scoped: p.scoped.clone(), row: r.rows[p.cursor].clone() })
+            let step = remember(p, r.rows[p.cursor])
+            p.trail.push(move step)
             p.scoped = .Some(names[i].clone())
             p.query = "#${names[i]}"
             clear_results(mut p)
@@ -342,7 +359,7 @@ fn search_input(mut p: State, move msg: Act) -> Effect {
                     if p.cursor < r.rows.len() { p.errand = .Open(std.path.join(p.folder, r.rows[p.cursor].title)); p.pending = true }
                     return .None
                 }
-                if !browses_tag(p) && p.cursor >= r.passages { return .None }
+                if !browses_tag(p) && !can_preview(p) { return .None }
             }
             p.pending = true
         },
@@ -408,6 +425,7 @@ fn search_now(mut p: State, mut b: tags.Browser) needs { std.sys.Fs } {
     }
     if run_errand(mut p, mut b) { return }
     if p.results is .Some(r) {
+        if p.needs_pick { return }
         if !browses_tag(p) {
             p.preview = tags.read_passage(mut b, p.cursor + 1)
             if p.preview.is_none() { refuse(mut p, b) }
@@ -417,9 +435,10 @@ fn search_now(mut p: State, mut b: tags.Browser) needs { std.sys.Fs } {
             refuse(mut p, b)
             return
         }
-        let row = r.rows[p.cursor].clone()
+        let row = r.rows[p.cursor]
         let tag = if row.title.starts_with("#") { row.title[1..].clone() } else { row.title.clone() }
-        p.trail.push(Step { query: p.query.clone(), scoped: p.scoped.clone(), row })
+        let step = remember(p, row)
+        p.trail.push(move step)
         p.query = "#$tag"
         p.scoped = .Some(move tag)
         clear_results(mut p)
@@ -429,16 +448,15 @@ fn search_now(mut p: State, mut b: tags.Browser) needs { std.sys.Fs } {
     // A refusal shows nothing to return to. The next search still can.
     let back: Option<Step> = if found.refused { .None } else { std.mem.take(mut p.restore) }
     if back is .Some(step) {
-        let at: Option<u64> = .None
-        for i in 0..found.rows.len() {
-            let row = found.rows[i]
-            if row.item != step.row.item { continue }
-            // The rank and the note's name depend on the other results.
-            if row.place == step.row.place && (row.title == step.row.title || !row.place.is_empty()) { at = .Some(i); break }
-            if at.is_none() && row.item.is_some() { at = .Some(i) }
+        // Titles and ranks can change. A different passage or a tag-only row
+        // from the same item is not the passage the reader left.
+        let at = found.rows.find_index { row =>
+            row.item == step.item && row.place == step.place && (row.item.is_some() || row.title == step.tag)
         }
-        if at is .Some(i) { p.cursor = i } else { found.status.push(" · The earlier row is no longer listed") }
+        if at is .Some(i) { p.cursor = i }
+        else if !step.place.is_empty() && !found.rows.is_empty() { p.needs_pick = true }
+        else { found.status.push(" · The earlier row is no longer listed") }
     }
     p.results = .Some(move found)
-    p.selection = .Selected
+    p.selection = if p.needs_pick { .Suggested } else { .Selected }
 }
