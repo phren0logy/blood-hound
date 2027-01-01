@@ -43,23 +43,44 @@ priv fn markdown(object: str, relative: str, raw: str, proposal_root: bool = fal
         if raw.contains(label) || relative.contains(label) { return note }
     }
     let lines = raw.split("\n")
-    if fenced(lines) { return note }
+    if needs_review(lines) { return note }
     let .Some((lifecycle, first)) = front_matter(lines) else { return note }
     note.lifecycle = move lifecycle
     if note.lifecycle == "Current" { collect(mut note, raw, lines, first) }
     note
 }
 
-// Check before collecting any headings, including ones before a fence.
-// Front matter must open on the first line.
-priv fn fenced(lines: Vec<str>) -> bool {
+// Only check the margins of a possible delimiter. Spaces inside a
+// thematic rule like "- - -" must keep the dashes separate.
+priv fn looks_blank(text: str) -> bool {
+    for c in text.chars() {
+        if std.text.is_whitespace(c) || std.text.is_term_hazard(c) || hidden_control(c, true) { continue }
+        if c != 0x200c && c != 0x200d { return false }
+    }
+    true
+}
+
+// Check the whole note before collecting even the first heading.
+priv fn needs_review(lines: Vec<str>) -> bool {
     let leading = true
     for i in 0..lines.len() {
-        let text = lines[i].trim()
+        let line = lines[i]
+        // Splitting on LF leaves the CR of CRLF only at the end of a nonfinal part.
+        if (try line.find("\r")) is .Ok(at) {
+            if i + 1 == lines.len() || at + 1 != line.len() { return true }
+        }
+        let text = line.trim()
         if text.is_empty() { continue }
-        if leading && i > 0 && text == "---" { return true }
-        leading = false
         if text.starts_with("```") || text.starts_with("~~~") { return true }
+        // A separator alone can be a heading underline. Either edge is enough.
+        if text == "<<<<<<<" || text.starts_with("<<<<<<< ") ||
+            text == ">>>>>>>" || text.starts_with(">>>>>>> ") { return true }
+        if !leading || looks_blank(text) { continue }
+        leading = false
+        if i == 0 && text == "---" { continue }
+        if (try text.find("---")) is .Ok(at) {
+            if looks_blank(text[..at]) && looks_blank(text[at+3..]) { return true }
+        }
     }
     false
 }

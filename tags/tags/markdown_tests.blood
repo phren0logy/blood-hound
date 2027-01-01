@@ -188,6 +188,79 @@ test "blank lines before front matter cannot hide draft status" {
     assert markdown("x", "Try.md", "\n\nordinary").sections[0].start == 2
 }
 
+test "Weftbook disguised drafts and unfinished merges stay out of garden search and prepared input" {
+    provide { std.sys.MemFs } {
+        let c = offline(7)
+        assert command(mut c, "create 0 file local - bed") == "created #0"
+        assert command(mut c, "create 1 file local - plot") == "created #1"
+        assert command(mut c, "create-tag 2 0 garden") == "ok"
+        assert command(mut c, "assign 4 1 garden") == "ok"
+        std.sys.Fs.make_dir_all("/plot")?
+        assert publish("/plot/catalogue.fibril", c) == .Saved
+        let current = "# Rows\r\nPlant iris\r\nin shade\r\n"
+        std.sys.write_text("/plot/Rows.md", current)?
+        let draft = "---\nstatus: draft\n---\nmarigold"
+        for raw in ["\u{200b}\n$draft", "\u{a0}\n$draft", "\u{200b}$draft", "\u{a0}$draft",
+            "\u{200b}\r\n---\r\nstatus: draft\r\n---\r\nmarigold", "---\rstatus: draft\r---\rmarigold",
+            "# Beds\nmulch\n\n<<<<<<< left\nmarigold\n=======\nzinnia\n>>>>>>> right\n",
+            "# Beds\nmulch\n\n<<<<<<< left\nmarigold\n=======\nzinnia\n"] {
+            std.sys.write_text("/plot/Beds.md", raw)?
+            let .Some(b) = browser("/plot", ["/plot", "0", "Beds.md", "1", "Rows.md"]) else { assert false; return }
+            let grants = b.search.notes.clone()
+            let grant = b.search.grant
+            let hidden = lookup(mut b, "#garden marigold mulch zinnia")
+            assert hidden.passages == 0 && !hidden.refused
+            assert hidden.rows.len() == 2
+            for row in hidden.rows { assert row.text == "garden" && row.place.is_empty() }
+            assert read_passage(mut b, 1).is_none()
+            let found = lookup(mut b, "#garden iris")
+            assert found.passages == 1 && found.rows[0].place == "Rows.md [8..28]"
+            assert (read_passage(mut b, 1) ?? "").ends_with("[8..28] Plant iris\r\nin shade")
+            assert read_passage(mut b, 2).is_none()
+            assert prepare(mut b, "#garden iris")?.input == "iris\np1 Plant iris in shade\n"
+            assert b.search.grant == grant && b.search.notes == grants
+            let .Some(alone) = browser("/plot", ["/plot", "0", "Beds.md"]) else { assert false; return }
+            assert (try prepare(mut alone, "#garden iris")) is .Err(.Unsupported)
+            let note = grants[0]
+            assert note.lifecycle == "Review" && note.headings.is_empty() && note.sections.is_empty()
+            assert note.digest == std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(raw)))
+            assert std.sys.Fs.read_text("/plot/Beds.md")? == raw
+            assert std.sys.Fs.read_text("/plot/Rows.md")? == current
+            assert open_store("/plot/catalogue.fibril") == .Some(c.clone())
+        }
+    }
+}
+
+test "Weftbook hidden characters around a front matter delimiter cannot disguise a draft" {
+    for marker in ["\u{200d}---", "---\u{200b}", "\u{200e}---\u{a0}", "\u{fe0f}\n---"] {
+        let note = markdown("x", "Beds.md", "$marker\nstatus: draft\n---\nmarigold")
+        assert note.lifecycle == "Review" && note.sections.is_empty()
+    }
+}
+
+test "Weftbook checks lone carriage returns before trimming and keeps CRLF intact" {
+    for raw in ["\r---\nstatus: draft\n---\nmarigold", "mulch\r\r\niris", "# Beds\nmulch\r"] {
+        let note = markdown("x", "Beds.md", raw)
+        assert note.lifecycle == "Review" && note.headings.is_empty() && note.sections.is_empty()
+    }
+    let note = markdown("x", "Beds.md", "---\r\nstatus: stable\r\n---\r\niris\r\n")
+    assert note.lifecycle == "Current" && note.sections[0].start == 26
+}
+
+test "Weftbook keeps spaced thematic rules and heading underlines searchable" {
+    for raw in ["- - -\n\niris", "Beds\r\n=======\r\niris\r\n", "Beds\n---\niris", "iris <<<<<<< fern", "\u{a0}\niris"] {
+        let note = markdown("x", "Beds.md", raw)
+        assert note.lifecycle == "Current" && note.sections[0].start == 0
+    }
+}
+
+test "Weftbook holds either edge of a merge even without the matching marker" {
+    for marker in ["<<<<<<< left", ">>>>>>> right", "<<<<<<<", ">>>>>>>"] {
+        let note = markdown("x", "Beds.md", "# Beds\nmulch\n\n$marker\niris")
+        assert note.lifecycle == "Review" && note.headings.is_empty() && note.sections.is_empty()
+    }
+}
+
 test "fenced headings do not become link targets or passages" {
     for fence in ["```", "~~~"] {
         let note = markdown("x", "Try.md", "# Real\ntext\n  ${fence}md\n# False\ncopper\n$fence")

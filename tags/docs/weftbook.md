@@ -34,6 +34,16 @@ Treat `deprecated` and `superseded` as history. The reader cannot detect
 every conflict or interpret arbitrary YAML. If sources disagree, identify
 the relevant revisions, withhold disputed conclusions and ask for review.
 
+Start front matter on the first line. A blank line before the opening
+`---` or an invisible character such as a zero-width space or nonbreaking
+space hiding that delimiter keeps the entire note in Review. Use LF or
+CRLF for line breaks. A lone carriage return also triggers Review.
+
+Resolve merge markers before using a note as evidence. A line beginning
+with `<<<<<<<` or `>>>>>>>` after trimming, alone or followed by a space
+and a label, keeps even the paragraphs above it in Review. A heading
+underline such as `=======` or a spaced rule like `- - -` is fine on its own.
+
 Describe which files and results were checked. Inspect other pages and
 tied alternatives before claiming agreement. A miss says nothing about
 unavailable files. Verify the original passage and its relative path,
@@ -179,8 +189,8 @@ including the selected collection root or an ancestor. Matching ignores
 ASCII case. Even `status: approved` cannot override that rule. Lists and
 quoted front matter values also keep a note in Review. The reader accepts
 [plain flat properties](../DESIGN.md#disposable-weftbook-reader).
-Start front matter on the first line. Fenced code and literal copies of
-the reader’s link or heading annotations also keep the whole file in Review.
+Fenced code and literal copies of the reader’s link or heading annotations
+also keep the whole file in Review.
 
 Use a fresh, trusted copy of [the invented inputs](../integration/weftbook).
 Start with Decision.md, Pond.md and sources/pond-received.json only.
