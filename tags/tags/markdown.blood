@@ -13,6 +13,7 @@ priv struct Section {
 priv struct Heading {
     title: str
     at: u64
+    level: u64
 }
 
 @derive(Eq)
@@ -129,9 +130,25 @@ priv fn collect(mut note: Note, raw: str, lines: Vec<str>, first: u64) {
         }
         if title {
             heading = text[level..].trim()
-            note.headings.push(Heading { title: heading.clone(), at: start + (line.find(text) ?? 0) })
+            note.headings.push(Heading { title: heading.clone(), at: start + (line.find(text) ?? 0), level })
         }
     }
+}
+
+// Walking back from the paragraph, each parent has fewer # marks than its child.
+priv fn heading_path(note: Note, start: u64) -> Vec<str> {
+    let path: Vec<str> = []
+    let level: u64 = 7
+    let i = note.headings.len()
+    while i > 0 && level > 1 {
+        i -= 1
+        let h = note.headings[i]
+        if h.at >= start || h.level >= level { continue }
+        path.push(h.title.clone())
+        level = h.level
+    }
+    path.reverse()
+    move path
 }
 
 priv fn directory(path: str) -> bool needs { std.sys.Fs } {

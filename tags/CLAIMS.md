@@ -1,5 +1,21 @@
 # Hound tags verification ledger
 
+## Reading the headings above a cited paragraph
+
+**Observed** on the change based on `d769f60` with Blood 0.0.29
+(`60aab0c7`). The [garden check](lab/worker/open_tests.blood) uses
+identical text under two “Water” headings with CRLF line endings. At
+zero text bytes, both citations remain available. The original and
+updated commands produced byte-identical search and default open output
+on this example. With `--headings`, the paths distinguish “East bed”
+at `[39..48]` from “West bed” at `[75..84]`.
+
+Changing just “West” to “Rear” gave status 5 and empty stdout. The
+[reader checks](tags/markdown_tests.blood) cover unheaded text, skipped
+levels and a new top-level heading. Keeping a closed branch, ignoring the
+original digest or returning a result after [revocation](tags/answers_tests.blood)
+failed the checks. Titles can repeat even along the entire path.
+
 ## Opening one cited omission
 
 **Observed** on the change based on `b814ada` with Blood 0.0.29

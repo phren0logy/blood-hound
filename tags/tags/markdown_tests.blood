@@ -8,6 +8,14 @@ test "duplicate headings preserve original UTF-8 byte offsets including CRLF" {
     assert markdown("x", "a.md", "abc").digest == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
 }
 
+test "heading paths start empty and drop closed branches" {
+    let note = markdown("x", "map.md", "Welcome\n# Café\n###### Seats\nTable\n## Menu\nTea\n# Shop\nCup")
+    assert heading_path(note, note.sections[0].start).is_empty()
+    assert heading_path(note, note.sections[1].start) == ["Café", "Seats"]
+    assert heading_path(note, note.sections[2].start) == ["Café", "Menu"]
+    assert heading_path(note, note.sections[3].start) == ["Shop"]
+}
+
 test "unmarked proposals conflicts drafts and malformed metadata never supply evidence" {
     assert markdown("x", "Proposals/a.md", "sink").lifecycle == "Review"
     assert markdown("x", "a (conflict copy).md", "sink").lifecycle == "Review"

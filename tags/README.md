@@ -51,6 +51,9 @@ budget fits that passage and leaves out “bicycle shed”.
    grant for that file in the same store and collection. Pass the citation
    to `tags.read_citation`. It returns the whole paragraph or `.None` if the
    source or scope no longer matches. The earlier selection stays intact.
+   If the reader also wants the [enclosing titles](lab/README.md#which-section-does-the-paragraph-belong-to),
+   use `tags.read_citation_with_headings` instead. It returns the paragraph
+   and a list of titles, outermost first, with the same refusal checks.
 
 The browser checks access and revisions before ranking and again before
 the callback. A changed note or revoked grant prevents delivery. Discard

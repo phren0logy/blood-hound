@@ -39,15 +39,27 @@ pub fn citation<T>(row: Cited<T>) -> Option<Citation> {
     })
 }
 
-/// Read a whole paragraph from the current grants without changing the ranked results.
-pub fn read_citation(mut b: Browser, c: Citation) -> Option<str> needs { std.sys.Fs } {
+priv fn checked_citation(mut b: Browser, c: Citation) -> Option<(view Note, view Section)>
+    from { b } needs { std.sys.Fs } {
     if !current(mut b) || !valid(c.tag) || !find_objects(b.catalogue, c.tag).contains(c.item) { return .None }
     let object = b.catalogue.objects[c.item].id
     let .Some(note) = granted_note(b.search, object, c.relative, c.digest) else { return .None }
     for section in note.sections {
-        if section.start == c.start && section.end == c.end { return .Some(section.text.clone()) }
+        if section.start == c.start && section.end == c.end { return .Some((note, section)) }
     }
     .None
+}
+
+/// Read a whole paragraph from the current grants without changing the ranked results.
+pub fn read_citation(mut b: Browser, c: Citation) -> Option<str> needs { std.sys.Fs } {
+    let .Some((_, section)) = checked_citation(mut b, c) else { return .None }
+    .Some(section.text.clone())
+}
+
+/// Read the same paragraph and its enclosing headings, outermost first.
+pub fn read_citation_with_headings(mut b: Browser, c: Citation) -> Option<(str, Vec<str>)> needs { std.sys.Fs } {
+    let .Some((note, section)) = checked_citation(mut b, c) else { return .None }
+    .Some((section.text.clone(), heading_path(note, section.start)))
 }
 
 priv fn check_sources(mut b: Browser, job: Job) -> Vec<u64> needs { std.sys.Fs } fails { ModelError } {

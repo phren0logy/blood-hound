@@ -11,3 +11,7 @@ with a fresh grant. Default search output stays the same.
 The reader shares the preview’s grant and revision checks. Keep the
 original store and collection. The caller still decides which file to
 allow and which citation to inspect. The picker score protocol is unchanged.
+
+For repeated section titles, [open with headings](lab/README.md#which-section-does-the-paragraph-belong-to).
+The reader keeps heading levels in memory and builds the path only on
+request from the same checked note. The citation format stays the same.

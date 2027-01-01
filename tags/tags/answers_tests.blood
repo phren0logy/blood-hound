@@ -48,6 +48,7 @@ test "tagged answers find a library by meaning and withhold late results" {
         assert (read_passage(mut reader, 1) ?? "").ends_with("library desk")
         revoke_notes(mut reader)
         assert read_citation(mut reader, citation).is_none()
+        assert read_citation_with_headings(mut reader, citation).is_none()
 
         let edited = prepare(mut b, query)?
         std.sys.write_text("/notes/b.md", "# Room\nlibrary desk\n\nbicycle rack")?

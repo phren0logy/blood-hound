@@ -65,3 +65,44 @@ test "open one omission with a fresh grant and the original whole note revision"
         assert std.sys.Fs.read_text("/notes/sign.md")? == note.replace("open", "shut")
     }
 }
+
+test "open shows only the enclosing headings on request for identical passages" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/db")?
+        std.sys.Fs.make_dir_all("/notes")?
+        let note = "# Glasshouse\r\n## East bed\r\n#### Water\r\nUse mist.\r\n## West bed\r\n#### Water\r\nUse mist.\r\n"
+        std.sys.write_text("/notes/fern.md", note)?
+        assert tags.create_store("/db") is .Created
+        std.sys.Env.Test.push_arg("--store")
+        std.sys.Env.Test.push_arg("/db")
+        std.sys.Stdio.Capture.feed_text("create 0 file local - fern\ncreate-tag 1 0 garden\nquit\n")
+        assert tags.run_cli()? == 0
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.feed_text("#garden mist\n")
+        assert answers(["--citations", "words", "/db", "0", "/notes", "0", "fern.md"])? == 0
+        let search = std.sys.Stdio.Capture.stdout_text()?
+        assert search.contains("[39..48] \"Water\"") && search.contains("[75..84] \"Water\"")
+        assert !search.contains("bed") && !search.contains("Use mist.")
+        let parts = search.split("\nCitation ")
+        assert parts.len() == 3
+        let request = ["open", "--headings", "/db", "/notes", "0", "fern.md"]
+        for (i, parent) in [(1u64, "East bed"), (2, "West bed")] {
+            let citation = parts[i].lines()[0].clone()
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.feed_text(citation)
+            assert answers(["open", "/db", "/notes", "0", "fern.md"])? == 0
+            assert std.sys.Stdio.Capture.stdout_text()? == "Citation $citation\n\"Use mist.\"\n"
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.feed_text(citation)
+            assert answers(request)? == 0
+            assert std.sys.Stdio.Capture.stdout_text()? ==
+                "Citation $citation\nHeadings [\"Glasshouse\",\"$parent\",\"Water\"]\n\"Use mist.\"\n"
+        }
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.write_text("/notes/fern.md", note.replace("West", "Rear"))?
+        std.sys.Stdio.Capture.feed_text(parts[2].lines()[0])
+        assert answers(request)? == 5
+        assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+        assert !std.sys.Stdio.Capture.stderr_text()?.contains("bed")
+    }
+}

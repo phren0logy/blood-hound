@@ -119,6 +119,22 @@ revision, removed tag, mismatched grant or invalid citation gives status 5
 and empty stdout. Check access and search again. Missing or extra file
 arguments give usage and status 2.
 
+### Which section does the paragraph belong to?
+
+If two sections use the same title, put `--headings` immediately after
+`open`. This reveals the enclosing titles from the same checked note.
+The [garden example](worker/open_tests.blood) has two “Water” sections
+that both say “Use mist.” The extra line for the second passage reads
+`Headings ["Glasshouse","West bed","Water"]`. The first says “East bed”
+in place of “West bed”. An unheaded passage gives `Headings []`.
+
+The titles follow the [reader’s Markdown rules](../DESIGN.md#source-and-handoff-rules).
+Even a full path can repeat. Keep the citation’s file digest and byte
+range to identify the passage. A change to a parent heading invalidates
+the old citation. See `local-search --help` for argument order.
+
+### Check other matches
+
 In the [ferry example](worker/fixture_tests.blood), two notices tie for
 first place. A 12-byte search shows “Ferry runs.” and points to the Dock
 section in `radio.md` at bytes 7 through 33. Open that revision or repeat

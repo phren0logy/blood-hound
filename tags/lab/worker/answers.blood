@@ -5,18 +5,27 @@ priv fn refused() -> u8 needs { std.sys.Stdio } {
     5
 }
 
-priv fn open_citation(args: [str]) -> Option<str> needs { std.sys.Stdio, std.sys.Fs } {
+priv fn open_citation(args: [str], headings: bool) -> Option<str> needs { std.sys.Stdio, std.sys.Fs } {
     let raw = std.sys.Stdio.read_all_bytes(65536) ?? { return .None }
     let citation = std.json.decode_bytes<tags.Citation>(raw) ?? { return .None }
-    let b = tags.browser(args[1], args[2..]) ?? { return .None }
-    let text = tags.read_citation(mut b, citation) ?? { return .None }
-    .Some("Citation ${std.json.encode(citation)}\n${std.json.encode(text)}\n")
+    let b = tags.browser(args[0], args[1..]) ?? { return .None }
+    let output = "Citation ${std.json.encode(citation)}\n"
+    if headings {
+        let .Some((text, path)) = tags.read_citation_with_headings(mut b, citation) else { return .None }
+        output.push("Headings ${std.json.encode(path)}\n${std.json.encode(text)}\n")
+    } else {
+        let text = tags.read_citation(mut b, citation) ?? { return .None }
+        output.push("${std.json.encode(text)}\n")
+    }
+    .Some(move output)
 }
 
 priv fn answers(raw: [str]) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks }
     fails { std.sys.IoError, std.Malformed } {
-    if raw.len() == 5 && raw[0] == "open" {
-        let .Some(output) = open_citation(raw) else {
+    let headings = raw.len() > 1 && raw[1] == "--headings"
+    let start: u64 = if headings { 2 } else { 1 }
+    if raw.len() == start + 4 && raw[0] == "open" {
+        let .Some(output) = open_citation(raw[start..], headings) else {
             std.sys.Stdio.eprintln("No passage delivered. Check the citation and current file grant, then search again.")
             return 5
         }
@@ -29,8 +38,11 @@ priv fn answers(raw: [str]) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs
         std.sys.Stdio.eprintln("usage: local-search [--citations] (words|answers) STORE TEXT_BYTES NOTES ID FILE [ID FILE ...] < query")
         std.sys.Stdio.eprintln("TEXT_BYTES limits whole passage text. Omitted matches still show source details.")
         std.sys.Stdio.eprintln("Use --citations to include JSON for opening an omitted passage.")
-        std.sys.Stdio.eprintln("       local-search open STORE NOTES ID FILE < citation.json")
-        std.sys.Stdio.eprintln("Grant one file again and supply the JSON after Citation to read that passage separately.")
+        std.sys.Stdio.eprintln("       local-search open [--headings] STORE NOTES ID FILE < citation.json")
+        std.sys.Stdio.eprintln("Grant one file again in the same store and notes folder. Supply the JSON after Citation (up to 65,536 bytes).")
+        std.sys.Stdio.eprintln("Open prints the checked citation and paragraph. A changed note or mismatched grant gives exit 5 and no output on stdout.")
+        std.sys.Stdio.eprintln("--headings also prints the enclosing titles as a JSON array, outermost first, or [] if none.")
+        std.sys.Stdio.eprintln("  local-search open --headings /demo/store /demo/notes 0 fern.md < citation.json")
         return if raw.len() == 1 && raw[0] == "--help" { 0 } else { 2 }
     }
     let budget = std.num.parse_u64(args[2]) ?? { return refused() }
