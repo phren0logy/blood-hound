@@ -6,7 +6,7 @@ const LINKS: u64 = 6
 // `Pick` selects a displayed row by touch. `Follow` opens a displayed tag link.
 enum Act {
     Focus, Changed(str), Up, Down, Previous, Next, First, Last, Pick(u64), Accept, Apply, Dismiss, Revoke,
-    Semantic, Method, Layout, LayoutAll, Follow(u64), Carry, Files, Approve
+    Semantic, Method, Layout, LayoutAll, Follow(u64), Carry, Files, Approve, StartBrowse, RemoveFilter
 }
 
 // What the screen must do after an act.
@@ -32,8 +32,11 @@ struct State {
     // Whether any note can still be searched.
     notes: bool = false
     query: str = ""
-    // Canonical tag selected from a list, suggestion or link, before free-text edits.
+    // A screen with a separate filter edits only words while a tag is open.
+    separate_filter: bool = false
     scoped: Option<str> = .None
+    // Forget cached passages at settlement without issuing a new request.
+    discard: bool = false
     matches: Vec<u64> = []
     cursor: u64 = 0
     active: bool = false
@@ -161,7 +164,7 @@ fn task(p: State) -> Task {
 
 // Call after each painted frame with whether it showed the search itself.
 fn painted(mut p: State, visible: bool) {
-    p.offered = if visible { .Some(p.method) } else { .None }
+    p.offered = if visible && !filtered(p) { .Some(p.method) } else { .None }
     p.shown = if visible && p.file is .Some(f) { f.code.clone() } else { "" }
 }
 
@@ -197,7 +200,7 @@ fn can_preview(p: State) -> bool {
 // Whether the highlighted row is a tag that Enter or Open can browse.
 fn browses_tag(p: State) -> bool {
     let .Some(r) = p.results else { return false }
-    !p.listing && p.job.is_none() && p.cursor < r.rows.len() && (p.query.trim().is_empty() || r.suggestions)
+    !p.listing && p.job.is_none() && p.scoped.is_none() && p.cursor < r.rows.len() && (p.query.trim().is_empty() || r.suggestions)
 }
 
 // Whether Enter or Open opens a listed tag, tag suggestion or tag file.
@@ -290,11 +293,37 @@ priv fn close_preview(mut p: State) {
     p.errand = .None
 }
 
+fn filtered(p: State) -> bool { p.separate_filter && p.scoped.is_some() }
+
+priv fn open_tag(mut p: State, move tag: str, move prior: Step) {
+    p.trail.push(move prior)
+    p.query = if p.separate_filter { "" } else { "#$tag" }
+    p.scoped = .Some(move tag)
+    clear_results(mut p)
+}
+
 fn search_input(mut p: State, move msg: Act) -> Effect {
     if p.job.is_some() { return job_input(mut p, move msg) }
+    if filtered(p) && (msg is .Semantic || msg is .Method || msg is .Carry || msg is .Files || msg is .Approve) { return .None }
     match move msg {
         .Focus => { p.active = true; p.pending = true; return .Focus },
-        .Changed(text) => { p.query = move text; p.scoped = .None; p.trail.clear(); p.restore = .None; clear_results(mut p) },
+        .StartBrowse => { p.separate_filter = true; p.active = true; p.pending = true; return .Focus },
+        .Changed(text) => {
+            p.query = move text
+            if !p.separate_filter { p.scoped = .None }
+            if p.scoped.is_none() { p.trail.clear() }
+            p.restore = .None
+            clear_results(mut p)
+        },
+        .RemoveFilter => {
+            if !filtered(p) { return .None }
+            p.scoped = .None
+            p.trail.clear()
+            p.restore = .None
+            clear_results(mut p)
+            p.pending = p.revoke
+            p.discard = true
+        },
         .Revoke => {
             clear_results(mut p)
             p.trail.clear()
@@ -335,10 +364,7 @@ fn search_input(mut p: State, move msg: Act) -> Effect {
             let .Some(r) = p.results else { return .None }
             if p.running || i >= names.len() { return .None }
             let step = remember(p, r.rows[p.cursor])
-            p.trail.push(move step)
-            p.scoped = .Some(names[i].clone())
-            p.query = "#${names[i]}"
-            clear_results(mut p)
+            open_tag(mut p, names[i].clone(), move step)
             p.pending = true
         },
         .Method => {
@@ -388,9 +414,10 @@ fn settle(mut p: State, mut browser: Option<tags.Browser>) -> bool needs { std.s
         p.relayout = .None
         relayout(mut p.look, task(p), change)
     }
-    if !p.pending { return true }
+    if !p.pending && !p.discard { return true }
     let .Some(b) = std.mem.take(mut browser) else { return false }
-    search_now(mut p, mut b)
+    if p.discard { tags.discard_search(mut b); p.discard = false }
+    if p.pending { search_now(mut p, mut b) }
     browser = .Some(move b)
     true
 }
@@ -438,12 +465,11 @@ fn search_now(mut p: State, mut b: tags.Browser) needs { std.sys.Fs } {
         let row = r.rows[p.cursor]
         let tag = if row.title.starts_with("#") { row.title[1..].clone() } else { row.title.clone() }
         let step = remember(p, row)
-        p.trail.push(move step)
-        p.query = "#$tag"
-        p.scoped = .Some(move tag)
-        clear_results(mut p)
+        open_tag(mut p, move tag, move step)
     }
-    let found = if p.scoped is .Some(tag) { tags.lookup_tag(mut b, tag) } else { tags.lookup(mut b, p.query) }
+    let found = if p.scoped is .Some(tag) {
+        tags.lookup_tag(mut b, tag, if p.separate_filter { p.query } else { "" })
+    } else { tags.lookup(mut b, p.query) }
     p.notes = tags.has_notes(b)
     // A refusal shows nothing to return to. The next search still can.
     let back: Option<Step> = if found.refused { .None } else { std.mem.take(mut p.restore) }

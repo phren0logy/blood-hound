@@ -345,6 +345,29 @@ test "tag-only prefix lookup offers unique sorted canonical tags and preserves u
     }
 }
 
+test "a chosen tag limits words to eligible descendants and retires the last preview" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/db")?
+        std.sys.write_text("/db/path.md", "lantern outside")?
+        std.sys.write_text("/db/yard.md", "lantern inside")?
+        let c = notes_catalogue()
+        for line in ["create-tag 4 0 yardstick", "create-tag 6 1 yard/path", "alias 8 yard/path lane"] {
+            assert command(mut c, line) == "ok"
+        }
+        assert publish("/db/catalogue.fibril", c) == .Saved
+        let .Some(b) = browser("/db", ["/db", "0", "path.md", "1", "yard.md"]) else { assert false; return }
+        for tag in ["yard", "yard/path", "lane"] {
+            assert shown(lookup_tag(mut b, tag, " lantern ")) == ["yard.md: lantern inside"]
+            assert (read_passage(mut b, 1) ?? "").ends_with("lantern inside")
+            discard_search(mut b)
+            assert read_passage(mut b, 1).is_none() && has_notes(b)
+        }
+        assert command(mut c, "remove 9 1 yard/path") == "ok"
+        assert publish("/db/catalogue.fibril", c) == .Saved
+        assert lookup_tag(mut b, "yard", "lantern").refused && !has_notes(b)
+    }
+}
+
 test "lookup_tag preserves an imported tag with a space instead of searching the prefix tag" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/db")?

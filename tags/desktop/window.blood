@@ -11,7 +11,7 @@ priv fn present_picker(p: picker.State, mut sh: ui.Window, mut scene: ui.Scene<p
 priv fn frame(mut p: picker.State, mut sh: ui.Window, mut scene: ui.Scene<picker.Act>, mut events: Vec<ui.engine.HostEvent>, mut browser: Option<tags.Browser>) needs { ui.WindowHost, std.sys.Fs } {
     if picker.refresh_look(mut p.look, std.perf.now_ns()) { scene.invalidate() }
     present_picker(p, mut sh, mut scene)
-    // Each pass reads the open notes again while their text shows.
+    // Recheck displayed note text even when no input arrives.
     let wait = if picker.reading(p) { 250 } else { 16 }
     let n = sh.poll_window(wait, mut events.items.slice_mut(0, 128), mut scene, ui.OutlineText {})
     route_batch(mut p, mut sh, mut scene, events.items.slice(0, n), mut browser)
@@ -19,9 +19,10 @@ priv fn frame(mut p: picker.State, mut sh: ui.Window, mut scene: ui.Scene<picker
 
 priv fn route_batch(mut p: picker.State, mut sh: ui.Window, mut scene: ui.Scene<picker.Act>, events: [ui.engine.HostEvent], mut browser: Option<tags.Browser>) needs { ui.WindowHost, std.sys.Fs } {
     let query = field_id(p)
-    let reading = picker.reading(p)
-    if !picker.expire(mut p, mut browser) { p.closed = true; return }
-    if reading && !picker.reading(p) { scene.invalidate() }
+    // Editing words retires the filtered page. Recheck it only if it survives
+    // to the next paint, so an edit cannot swallow a changed-note refusal.
+    let deferred = picker.filtered(p) && picker.reading(p)
+    if !deferred && !check_display(mut p, mut scene, mut browser) { return }
     // What the last painted frame offered to run.
     picker.painted(mut p, p.active)
     for event in events {
@@ -30,6 +31,7 @@ priv fn route_batch(mut p: picker.State, mut sh: ui.Window, mut scene: ui.Scene<
         // Otherwise it could send the notes again or step through layouts and tags.
         if event.kind == ui.engine.EV_KEY && event.mods & 1 != 0 && event.mods & ui.engine.MOD_REPEAT != 0 && single(event.a) { continue }
         let was_active = p.active
+        let filtered = picker.filtered(p)
         let composing = p.selection == .Composing
         if event.kind == ui.engine.EV_BLUR || (p.active && p.source.is_some() && scene.focused() != query && !clicking(event.kind, scene)) {
             picker.blur(mut p)
@@ -47,7 +49,9 @@ priv fn route_batch(mut p: picker.State, mut sh: ui.Window, mut scene: ui.Scene<
             continue
         }
         if !sh.route_event_with(event, mut scene, mut p, draw, update) { p.closed = true; break }
-        let changed = p.pending || p.relayout.is_some()
+        // Search and preview check their own sources at settlement.
+        if p.pending { deferred = false }
+        let changed = p.pending || p.discard || p.relayout.is_some()
         if !picker.settle(mut p, mut browser) { p.closed = true; return }
         if changed { scene.invalidate() }
         // A click can move field focus without blurring the window.
@@ -55,9 +59,11 @@ priv fn route_batch(mut p: picker.State, mut sh: ui.Window, mut scene: ui.Scene<
             picker.blur(mut p)
             scene.invalidate()
         }
-        // Mount the field or refresh composition-dependent shortcuts
-        // before the next event, even within a single poll.
-        if was_active != p.active || composing != (p.selection == .Composing) {
+        // Refresh the field and shortcuts before queued input follows a tag,
+        // returns via Back, or finishes composition in the same poll.
+        if was_active != p.active || composing != (p.selection == .Composing) || (changed && (filtered || picker.filtered(p))) {
+            if deferred && !check_display(mut p, mut scene, mut browser) { return }
+            deferred = false
             present_picker(p, mut sh, mut scene)
             if p.active && p.source.is_some() && scene.focused() != query {
                 p.closed = true
@@ -65,6 +71,14 @@ priv fn route_batch(mut p: picker.State, mut sh: ui.Window, mut scene: ui.Scene<
             }
         }
     }
+    if deferred { let _ = check_display(mut p, mut scene, mut browser) }
+}
+
+priv fn check_display(mut p: picker.State, mut scene: ui.Scene<picker.Act>, mut browser: Option<tags.Browser>) -> bool needs { std.sys.Fs } {
+    if !picker.reading(p) { return true }
+    if !picker.expire(mut p, mut browser) { p.closed = true; return false }
+    if !picker.reading(p) { scene.invalidate() }
+    true
 }
 
 // A held button keeps the selection until release. Its act then returns the
@@ -73,9 +87,9 @@ priv fn clicking(kind: u32, scene: ui.Scene<picker.Act>) -> bool {
     (kind == ui.engine.EV_DOWN || kind == ui.engine.EV_MOVE || kind == ui.engine.EV_UP) && scene.pressed() != ui.Id.none()
 }
 
-// Enter, O, S, T, L and the digits of tag links.
+// Enter, F, O, S, T, L and the digits of tag links.
 priv fn single(code: i32) -> bool {
-    code == 13 || code == 111 || code == 115 || code == 116 || code == 108 || code == 76 || (code >= 49 && code < 49 + picker.LINKS.to_i32())
+    code == 13 || code == 102 || code == 111 || code == 115 || code == 116 || code == 108 || code == 76 || (code >= 49 && code < 49 + picker.LINKS.to_i32())
 }
 
 priv fn field_id(p: picker.State) -> ui.Id {

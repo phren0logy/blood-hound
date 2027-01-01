@@ -124,16 +124,24 @@ The API resolves exact canonical names and aliases independently of usage.
 Marrow reported its 3ea2a9c caller passed against ca7463d for unassigned tags,
 idle access and switching drafts before reconciliation.
 
-For the graphical picker, separate prefix suggestions from exact lookup.
-Keep one input and a removable scope filter. Group matches by stable ID and
-preserve selection by ID on refresh. Use safe local disambiguators and never
+The desktop picker separates prefix suggestions from exact lookup.
+Opening a tag from the list, a suggestion or a link sets a removable
+filter. The single field then edits words. Tags receives the canonical
+name and words separately and applies the scope before ranking. Removing
+the filter keeps the words, retires the page and waits for submission.
+Back restores the previous scope, words and row when still available.
+The [headless window checks](desktop/preview_tests.blood) cover keyboard
+and pointer input. Terminal and phone keep inline queries.
+
+Group matches by stable ID and preserve selection by ID on refresh.
+Use safe local disambiguators and never
 ingest titles automatically. Keep labels out of the API and replay. Recheck
 source access before display and preview, outside the typing path. In
 read-only browse mode, submitting a valid tag-only `#prefix` without an exact
 name, alias or whole-segment parent scope lists unique canonical tag
 suggestions from matching name or alias beginnings, rechecks the catalogue
 before opening a chosen tag and never broadens `#prefix words`, carry or model
-requests. A removable scope filter remains open.
+requests. A selected desktop filter offers word search only.
 
 The attachment picker formats names and aliases only when drawing them.
 [One formatter](picker/names.blood) escapes terminal hazards, non-ASCII

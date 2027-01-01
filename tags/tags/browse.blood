@@ -200,7 +200,7 @@ priv fn ambiguous_tag_marker(query: str) -> bool {
 }
 
 pub fn lookup(mut b: Browser, text: str) -> Results needs { std.sys.Fs } {
-    invalidate(mut b.search)
+    discard_search(mut b)
     if !current(mut b) { return changed(b) }
     let query = text.trim()
     let scope: Scope = .All
@@ -231,19 +231,28 @@ pub fn lookup(mut b: Browser, text: str) -> Results needs { std.sys.Fs } {
     lookup_scoped(mut b, move scope, query)
 }
 
-// Browse one chosen canonical tag directly, without reparsing spaces into words.
-pub fn lookup_tag(mut b: Browser, tag: str) -> Results needs { std.sys.Fs } {
+// Retire the last search without reading the catalogue or notes.
+pub fn discard_search(mut b: Browser) {
     invalidate(mut b.search)
+}
+
+// Keep the selected name intact, even when it contains spaces.
+pub fn lookup_tag(mut b: Browser, tag: str, words: str = "") -> Results needs { std.sys.Fs } {
+    discard_search(mut b)
     if !current(mut b) { return changed(b) }
     if !valid(tag) { return Results { status: "Type a tag after #", help: "For example, #home or #home sink." } }
-    lookup_scoped(mut b, .Tagged(tag.clone()), "")
+    let query = words.trim()
+    if ambiguous_tag_marker(query) {
+        return Results { status: "Check the tag marker", help: "Enter words only, or remove the filter before typing a #tag." }
+    }
+    lookup_scoped(mut b, .Tagged(tag.clone()), query)
 }
 
 priv fn lookup_scoped(mut b: Browser, move scope: Scope, query: str) -> Results needs { std.sys.Fs } {
     let result = Results { status: "" }
     let tagged = tagged_objects(b.catalogue, scope)
     if tagged.is_empty() && scope is .Tagged(_) {
-        return Results { status: "Nothing has that tag", help: "Check the spelling and capitals, or clear the search to list every tag." }
+        return Results { status: "Nothing has that tag", help: "Check the spelling and capitals, or choose another tag." }
     }
     let seen: Vec<u64> = []
     let gap = ("", "")

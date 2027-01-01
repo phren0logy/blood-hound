@@ -348,17 +348,21 @@ priv fn spaced_tag_file(name: str) -> str {
     file
 }
 
+priv fn seed_pier() needs { std.sys.Fs } fails { std.sys.IoError, std.os.Errno, tags.StoreFailure, std.Malformed } {
+    for dir in ["/db", "/home", "/notes"] { std.sys.Fs.make_dir_all(dir)? }
+    std.sys.write_text("/notes/bay.md", "# Bay\npier lantern at dawn")?
+    seed("create 0 file local - bay\ncreate 1 file local - jetty\ncreate-tag 2 0 sea")?
+    let parcel = spaced_tag_file("sea pier")
+    std.sys.write_text("/home/fibril-tags-spaced.txt", parcel)?
+    let .Some(import_browser) = tags.browser("/db", []) else { assert false; return }
+    let .Ok(review) = tags.incoming(mut import_browser, "/home/fibril-tags-spaced.txt") else { assert false; return }
+    let (outcome, _) = tags.approve(mut import_browser, review)
+    assert outcome == .Done
+}
+
 test "opening an imported tag with a space from a suggestion preserves exact scope and hides passages under the prefix tag" {
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.SystemProcess } {
-        for dir in ["/db", "/home", "/notes"] { std.sys.Fs.make_dir_all(dir)? }
-        std.sys.write_text("/notes/bay.md", "# Bay\npier open at dawn")?
-        seed("create 0 file local - bay\ncreate 1 file local - jetty\ncreate-tag 2 0 sea")?
-        let parcel = spaced_tag_file("sea pier")
-        std.sys.write_text("/home/fibril-tags-spaced.txt", parcel)?
-        let .Some(import_browser) = tags.browser("/db", []) else { assert false; return }
-        let .Ok(review) = tags.incoming(mut import_browser, "/home/fibril-tags-spaced.txt") else { assert false; return }
-        let (outcome, _) = tags.approve(mut import_browser, review)
-        assert outcome == .Done
+        seed_pier()?
         let store = std.sys.Fs.read("/db/catalogue.fibril")?
         let b = tags.browser("/db", ["/notes", "0", "bay.md"])
         let p = State { active: true, notes: true, worker: "/w" }
@@ -428,5 +432,61 @@ test "opening an imported tag with a space from a suggestion preserves exact sco
         assert q.results is .Some(listed) && listed.passages == 0 && row(q) == "#2 draft · sea, sea pier" && listed.rows.len() == 1
         assert act(mut q, .Dismiss) == .None && settle(mut q, mut b2) && row(q) == "#sea pier"
         assert std.sys.Fs.read("/db/catalogue.fibril")? == assigned_store
+    }
+}
+
+test "a separate tag filter keeps spaced names intact through words, links and Back" {
+    provide { std.sys.MemFs } {
+        seed_pier()?
+        let filtered = State { separate_filter: true, active: true, query: "#se", pending: true, worker: "/w", folder: "/home" }
+        let empty = tags.browser("/db", ["/notes", "0", "bay.md"])
+        assert settle(mut filtered, mut empty) && suggesting(filtered) && filtered.scoped.is_none()
+        let _ = act(mut filtered, .Pick(1))
+        let _ = act(mut filtered, .Accept)
+        assert settle(mut filtered, mut empty) && filtered.scoped == .Some("sea pier")
+        let _ = act(mut filtered, .Changed("lantern"))
+        // Even a queued action from the old footer cannot replace the filter.
+        let _ = act(mut filtered, .Files)
+        assert !filtered.pending && !filtered.listing && filtered.scoped == .Some("sea pier") && filtered.query == "lantern"
+        let _ = act(mut filtered, .Semantic)
+        assert !filtered.running && filtered.serial == 0 && !filtered.pending
+        let _ = act(mut filtered, .Accept)
+        assert settle(mut filtered, mut empty)
+        assert filtered.results is .Some(none) && none.rows.is_empty() && none.status == "Nothing has that tag"
+        assert act(mut filtered, .Dismiss) == .None && settle(mut filtered, mut empty)
+        assert filtered.scoped.is_none() && filtered.query == "#se" && filtered.cursor == 1 && row(filtered) == "#sea pier"
+
+        // Follow a link from a second file, then return to the exact filtered passage.
+        seed_more("create-tag 5 1 dock")?
+        let dock = cli("--api", r#"{"version":1,"op":"find","name":"dock"}"#)?
+        let file = std.json.Cursor.new(dock).field("objects")?.index(0)?.field("id")?.as_str()?.clone()
+        assert cli("--api", "{\"version\":1,\"op\":\"assign\",\"revision\":7,\"id\":\"$file\",\"tag\":\"22:1\"}")?.contains("\"code\":\"ok\"")
+        std.sys.write_text("/notes/jetty.md", "# Jetty\nlantern north\n\nlantern south")?
+        let both = tags.browser("/db", ["/notes", "0", "bay.md", "1", "jetty.md"])
+        let s = State { separate_filter: true, active: true, query: "#dock", pending: true }
+        assert settle(mut s, mut both) && links(s) == ["sea pier"]
+        let _ = act(mut s, .Follow(0))
+        assert settle(mut s, mut both) && s.scoped == .Some("sea pier") && s.query.is_empty()
+        for marker in ["#sea lantern", "＃sea lantern"] {
+            let _ = act(mut s, .Changed(marker.clone()))
+            let _ = act(mut s, .Accept)
+            assert settle(mut s, mut both) && s.scoped == .Some("sea pier")
+            assert s.results is .Some(blocked) && blocked.rows.is_empty() && blocked.status == "Check the tag marker"
+        }
+        let _ = act(mut s, .Changed("lantern"))
+        let _ = act(mut s, .Accept)
+        assert settle(mut s, mut both)
+        assert s.results is .Some(hits) && hits.passages == 2 && hits.rows[0].text == "lantern north" && hits.rows[1].text == "lantern south"
+        let _ = act(mut s, .Pick(1))
+        let _ = act(mut s, .Follow(0))
+        assert settle(mut s, mut both) && s.scoped == .Some("dock")
+        assert act(mut s, .Dismiss) == .None && settle(mut s, mut both)
+        assert s.scoped == .Some("sea pier") && s.query == "lantern" && s.cursor == 1
+        let _ = act(mut s, .Accept)
+        assert settle(mut s, mut both) && (s.preview ?? "").ends_with("lantern south")
+        std.sys.write_text("/notes/jetty.md", "lantern moved")?
+        assert expire(mut s, mut both) && s.preview.is_none() && s.results is .Some(stale) && stale.refused
+        let _ = act(mut s, .Accept)
+        assert settle(mut s, mut both) && s.results is .Some(retry) && retry.passages == 0
     }
 }
