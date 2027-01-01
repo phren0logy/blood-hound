@@ -1,5 +1,20 @@
 # Hound tags verification ledger
 
+## Selecting a shown match for Gather
+
+**Observed** on the change based on `3422381` with Blood 0.0.29
+(`60aab0c7`). At 22 bytes, the [pool search](lab/README.md#preview-a-handoff)
+showed the hours and omitted the towel paragraph. Default and
+`--citations` output each matched the earlier binary byte for byte.
+`--all-citations` added the reference for the hours. Gather accepted that
+reference alone and both references in reverse order. Changing only the
+towel sentence made both previews exit 5 with empty stdout.
+
+The [worker test](lab/worker/gather_tests.blood) failed when the shown
+match lost its citation. A fresh clone passed 12 native worker tests and
+the tags workflow with 265 tests. The process checks used `words` only.
+`answers` shares the renderer. No model ran in the pool example.
+
 ## Previewing selected references
 
 **Observed** on the change based on `dd91cfe` with Blood 0.0.29

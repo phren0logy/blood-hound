@@ -16,8 +16,16 @@ test "gather checks every selection before revealing any reference" {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.feed_text("#studio brush\n")
         assert answers(["--citations", "words", "/db", "0", "/notes", "0", "loft.md", "1", "hall.md"])? == 0
-        let parts = std.sys.Stdio.Capture.stdout_text()?.split("\nCitation ")
+        let omitted = std.sys.Stdio.Capture.stdout_text()?.split("\nCitation ")
+        assert omitted.len() == 4
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.feed_text("#studio brush\n")
+        assert answers(["--all-citations", "words", "/db", "10", "/notes", "0", "loft.md", "1", "hall.md"])? == 0
+        let mixed = std.sys.Stdio.Capture.stdout_text()?
+        assert mixed.contains("\"Brush red.\"") && !mixed.contains("Brush spare.") && !mixed.contains("Brush blue.")
+        let parts = mixed.split("\nCitation ")
         assert parts.len() == 4
+        for i in 1..4 { assert parts[i].lines()[0] == omitted[i].lines()[0] }
         let loft = parts[1].lines()[0].clone()
         let hall = parts[3].lines()[0].clone()
         let fields = "\"task\":\"Plan murals\",\"constraints\":\"No spray\",\"gaps\":\"Cost\",\"return_to\":\"Art desk\""

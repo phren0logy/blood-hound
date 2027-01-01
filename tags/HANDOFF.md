@@ -16,6 +16,10 @@ For repeated section titles, [open with headings](lab/README.md#which-section-do
 The reader keeps heading levels in memory and builds the path only on
 request from the same checked note. The citation format stays the same.
 
+Use `--all-citations` to select shown and omitted matches at the original
+text budget. Both use `tags.citation(row)` in the checked callback.
+`--citations` still emits JSON only for omissions.
+
 [`local-search gather`](lab/README.md#preview-a-handoff) checks each
 selected reference through the same reader. `tags.citation_headings`
 keeps paragraph text out of the preview builder. The worker holds the

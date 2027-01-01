@@ -48,6 +48,9 @@ priv fn gather(args: [str]) -> Option<str> needs { std.sys.Stdio, std.sys.Fs } {
     .Some(move output)
 }
 
+@derive(Copy)
+priv enum Citations { Off, Omitted, All }
+
 priv fn answers(raw: [str]) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks }
     fails { std.sys.IoError, std.Malformed } {
     if raw.len() >= 5 && raw.len() % 2 == 1 && raw[0] == "gather" {
@@ -68,12 +71,15 @@ priv fn answers(raw: [str]) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs
         std.sys.Stdio.write_out(output)?
         return 0
     }
-    let citations = !raw.is_empty() && raw[0] == "--citations"
-    let args = if citations { raw[1..] } else { raw }
+    let citations: Citations = if raw.is_empty() { .Off } else {
+        match raw[0] { "--citations" => .Omitted, "--all-citations" => .All, _ => .Off }
+    }
+    let args = if citations is .Off { raw } else { raw[1..] }
     if args.len() < 6 || (args[0] != "answers" && args[0] != "words") || args.len() % 2 != 0 {
-        std.sys.Stdio.eprintln("usage: local-search [--citations] (words|answers) STORE TEXT_BYTES NOTES ID FILE [ID FILE ...] < query")
-        std.sys.Stdio.eprintln("TEXT_BYTES limits whole passage text. Omitted matches still show source details.")
-        std.sys.Stdio.eprintln("Use --citations to include JSON for opening an omitted passage.")
+        std.sys.Stdio.eprintln("usage: local-search [--citations|--all-citations] (words|answers) STORE TEXT_BYTES NOTES ID FILE [ID FILE ...] < query")
+        std.sys.Stdio.eprintln("Read one #tag question from stdin. TEXT_BYTES limits whole passage text. Omitted matches still show source details.")
+        std.sys.Stdio.eprintln("By default there is no Citation JSON. Use --citations for omitted matches only or --all-citations for shown and omitted matches.")
+        std.sys.Stdio.eprintln("  local-search --all-citations words /demo/store 22 /demo/notes 0 visit.md < query")
         std.sys.Stdio.eprintln("       local-search open [--headings] STORE NOTES ID FILE < citation.json")
         std.sys.Stdio.eprintln("Grant one file again in the same store and notes folder. Supply the JSON after Citation (up to 65,536 bytes).")
         std.sys.Stdio.eprintln("Open prints the checked citation and paragraph. A changed note or mismatched grant gives exit 5 and no output on stdout.")
@@ -81,10 +87,10 @@ priv fn answers(raw: [str]) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs
         std.sys.Stdio.eprintln("  local-search open --headings /demo/store /demo/notes 0 fern.md < citation.json")
         std.sys.Stdio.eprintln("       local-search gather STORE NOTES ID FILE [ID FILE ...] < plan.json")
         std.sys.Stdio.eprintln("Use the same store and notes folder. Grant each selected file once. Supply one JSON object (up to 65,536 bytes).")
-        std.sys.Stdio.eprintln("Give task, constraints, gaps and return_to as nonblank strings, and citations as an array of 1 to 8 Citation objects from --citations.")
+        std.sys.Stdio.eprintln("Give task, constraints, gaps and return_to as nonblank strings. For citations, select 1 to 8 JSON objects after Citation and put them in an array.")
         std.sys.Stdio.eprintln("Gather prints a local preview with relative paths, revisions, ranges and headings. It includes no paragraphs and sends nothing.")
         std.sys.Stdio.eprintln("An invalid plan or a single failed check gives exit 5 and empty stdout.")
-        std.sys.Stdio.eprintln("  local-search gather /demo/store /demo/notes 0 fern.md < plan.json")
+        std.sys.Stdio.eprintln("  local-search gather /demo/store /demo/notes 0 visit.md < plan.json")
         return if raw.len() == 1 && raw[0] == "--help" { 0 } else { 2 }
     }
     let budget = std.num.parse_u64(args[2]) ?? { return refused() }
@@ -113,8 +119,15 @@ priv fn source<T>(mut output: str, row: tags.Cited<T>, id: str, word: Option<u64
     if meaning is .Some(n) { output.push("Meaning rank $n\n") }
 }
 
+priv fn revision<T>(mut output: str, row: tags.Cited<T>, include_citation: bool) {
+    output.push("SHA-256 ${row.digest}\n")
+    if include_citation && tags.citation(row) is .Some(c) {
+        output.push("Citation ${std.json.encode(c)}\n")
+    }
+}
+
 priv fn render(mut b: tags.Browser, move job: tags.Job, semantic: Option<retrieval.Semantic>, budget: u64,
-    citations: bool = false)
+    citations: Citations = .Off)
     -> str needs { std.sys.Fs } fails { tags.ModelError } {
     let output = ""
     tags.with_answers(mut b, move job, semantic, budget) { rows, omitted =>
@@ -122,16 +135,14 @@ priv fn render(mut b: tags.Browser, move job: tags.Job, semantic: Option<retriev
         for row in rows {
             let p = row.hit.passage
             source(mut output, row, p.id, row.hit.word_rank, row.hit.semantic_rank)
-            output.push("${std.json.encode(p.text)}\nSHA-256 ${row.digest}\n")
+            output.push("${std.json.encode(p.text)}\n")
+            revision(mut output, row, citations is .All)
         }
         for row in omitted {
             let gap = row.hit
             output.push("Omitted for budget (${gap.text_bytes} bytes needed, ${gap.remaining_bytes} left)\n")
             source(mut output, row, gap.id, gap.word_rank, gap.semantic_rank)
-            output.push("SHA-256 ${row.digest}\n")
-            if citations && tags.citation(row) is .Some(c) {
-                output.push("Citation ${std.json.encode(c)}\n")
-            }
+            revision(mut output, row, !(citations is .Off))
         }
         if !omitted.is_empty() {
             output.push("Open the cited source or rerun with a larger text budget before drawing a conclusion.\n")
@@ -140,7 +151,7 @@ priv fn render(mut b: tags.Browser, move job: tags.Job, semantic: Option<retriev
     move output
 }
 
-priv fn deliver(mut b: tags.Browser, move job: tags.Job, semantic: Option<retrieval.Semantic>, budget: u64, citations: bool)
+priv fn deliver(mut b: tags.Browser, move job: tags.Job, semantic: Option<retrieval.Semantic>, budget: u64, citations: Citations)
     -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
     let output = render(mut b, move job, semantic, budget, citations) catch {
         tags.ModelError.Changed | tags.ModelError.Superseded => {

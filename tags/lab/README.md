@@ -135,11 +135,19 @@ the old citation. See `local-search --help` for argument order.
 
 ### Preview a handoff
 
-To plan a visit, you might want to point someone to the hours without
-including the paragraph. In the pool example, save this JSON as
-`$demo/plan.json`. The object inside `citations` is the one printed
-by the 21-byte search above. For other notes, select the objects you
-want from your own results.
+To select a passage you can already see, use `--all-citations` before
+`words` or `answers`. Keep the same text budget. Each shown or omitted
+match gets a `Citation` line. Use `--citations` for omissions alone.
+
+```sh
+printf '#trip pool towels\n' |
+  ./build/local-search --all-citations words "$demo/store" 22 "$demo/notes" 0 visit.md 1 other.md
+```
+
+The opening time fits. The towel paragraph does not. To point someone
+to the hours alone, take the JSON after the first `Citation` and put it
+in the `citations` array. Save this example as `$demo/plan.json`. To
+select both, add the second object after a comma in the same array.
 
 ```json
 {
