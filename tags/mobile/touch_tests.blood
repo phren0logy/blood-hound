@@ -285,9 +285,14 @@ priv fn point(mut t: Touch, kind: u32, x: f32, y: f32, t_ns: u64, mods: u32 = 0)
 }
 
 // What the phone sends for a flick. The list is still gliding afterwards.
-priv fn flick(mut t: Touch) needs { std.sys.Fs, ui.WindowHost } {
+priv fn flick(mut t: Touch, from_gap: bool = false) needs { std.sys.Fs, ui.WindowHost } {
     let .Some(r) = spot(t, ["rows"]) else { assert false; return }
-    let (x, y) = (r.x + r.w * 0.5, r.y + r.h * 0.5)
+    let x = r.x + r.w * 0.5
+    let y = r.y + r.h * 0.5
+    if from_gap {
+        let .Some(first) = spot(t, ["rows", "row0"]) else { assert false; return }
+        y = first.y + first.h + 1.0
+    }
     point(mut t, ui.engine.EV_DOWN, x, y, 1000)
     point(mut t, ui.engine.EV_BLUR, x, y, 2000)
     for (finger, glide, by) in [(ui.ScrollPhase.Began, ui.ScrollPhase.None, -40.0f32), (.Ended, .None, 0.0), (.None, .Began, -90.0), (.None, .Changed, -90.0)] {
@@ -297,6 +302,94 @@ priv fn flick(mut t: Touch) needs { std.sys.Fs, ui.WindowHost } {
 
 priv fn glide_ends(mut t: Touch, how: ui.ScrollPhase, t_ns: u64) needs { std.sys.Fs, ui.WindowHost } {
     point(mut t, ui.engine.EV_SCROLL, 0.0, 0.0, t_ns, ui.engine.pack_wheel_mods(ui.Mods {}, .None, how, true))
+}
+
+priv fn press(mut t: Touch, id: ui.Id) needs { std.sys.Fs } {
+    t.event(ui.engine.HostEvent {
+        kind: ui.engine.EV_A11Y_ACTION, mods: ui.engine.A11Y_ACT_PRESS,
+        a: id.bits.to_i32(), b: (id.bits >> 32).to_i32(), t_ns: 9500
+    }, [])
+}
+
+priv fn stop_on_row(mut t: Touch) -> (f32, f32) needs { std.sys.Fs, ui.WindowHost } fails { std.NotFound } {
+    tap(mut t, ["rows", "row1"])
+    tap(mut t, ["entry", "query"])
+    flick(mut t, true)
+    assert !t.model.pressed && !t.model.missed && t.model.p.cursor == 1 && t.model.p.selection == .Selected
+    assert typing(t) && in_list(t, "row8")
+    let r = spot(t, ["rows", "row8"]) ?? { fail std.NotFound {} }
+    let (x, y) = (r.x + 20.0, r.y + 20.0)
+    glide_ends(mut t, .Cancelled, 9000)
+    point(mut t, ui.engine.EV_DOWN, x, y, 9000)
+    assert typing(t)
+    (x, y)
+}
+
+test "Attach during a glide stop leaves the draft unchanged until a deliberate retap" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        let id = draft(["tag${i + 10}" for i in 0..30])?
+        let store = std.sys.Fs.read("/db/catalogue.fibril")?
+        let t = open(["/db", id])?
+        let (x, y) = stop_on_row(mut t)?
+        let attach = ui.key("picker").child("actions").child("main")
+        press(mut t, attach)
+        assert std.sys.Fs.read("/db/catalogue.fibril")? == store
+        assert cli("--store", "get 0\nquit\n")?.ends_with("[]\nrev 62\n")
+        assert t.result().is_empty() && t.model.p.cursor == 1
+        point(mut t, ui.engine.EV_UP, x, y, 10000)
+        assert t.model.missed
+        tap(mut t, ["rows", "row8"])
+        press(mut t, attach)
+        assert t.result() == "attached"
+        assert cli("--store", "get 0\nquit\n")?.ends_with("[tag18]\nrev 63\n")
+    }
+}
+
+test "Return and Follow cannot open the old tag during a glide stop" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        let names = ["tag${i + 10}" for i in 0..30]
+        names.push("tag11/map")
+        let _ = draft(names)?
+        let t = open(["/db"])?
+        let (x, y) = stop_on_row(mut t)?
+        t.event(wire(ui.engine.EV_KEY, 0.0, 0.0, ui.engine.HOST_KEY_ENTER), [])
+        assert t.model.p.query.is_empty()
+        let link = ui.key("picker").child("link0")
+        press(mut t, link)
+        assert t.model.p.query.is_empty()
+        point(mut t, ui.engine.EV_BLUR, x, y, 10000)
+        press(mut t, link)
+        assert t.model.p.query == "#tag11/map"
+    }
+}
+
+test "Search survives rows disappearing between down and up" {
+    for expire in [false, true] {
+        provide { std.sys.MemFs, ui.WindowHost } {
+            let _ = draft(["port", "ship"])?
+            std.sys.Fs.make_dir_all("/notes")?
+            std.sys.write_text("/notes/bay.md", "pier open\n\npier hours")?
+            let t = open(["/db", "--notes", "/notes", "1", "bay.md"])?
+            if expire {
+                type_line(mut t, "pier")
+                tap(mut t, ["actions", "main"])
+            }
+            tap(mut t, ["entry", "query"])
+            let r = spot(t, ["rows", "row0"]) ?? { fail std.NotFound {} }
+            let (x, y) = (r.x + 20.0, r.y + r.h + 1.0)
+            point(mut t, ui.engine.EV_DOWN, x, y, 9000)
+            if expire { std.sys.write_text("/notes/bay.md", "pier closed")? }
+            else { t.event(wire(ui.engine.EV_COMMIT), std.bytes.of_str("absent")) }
+            // The previous layout still contains rows when the lift arrives.
+            point(mut t, ui.engine.EV_UP, x, y, 400000000)
+            assert spot(t, ["rows", "row0"]).is_none() && spot(t, ["actions", "main"]).is_some()
+            if expire { assert t.model.p.results is .Some(stale) && stale.refused }
+            else { assert t.model.p.query == "absent" && t.model.p.results.is_none() }
+            if !typing(t) { tap(mut t, ["entry", "query"]) }
+            t.event(wire(ui.engine.EV_KEY, 0.0, 0.0, ui.engine.HOST_KEY_ENTER), [])
+            assert t.model.p.results is .Some(found) && !found.refused && found.rows.is_empty()
+        }
+    }
 }
 
 // The touch that stops a gliding list chooses nothing. Open or Attach used to go

@@ -94,12 +94,25 @@ pub fn Touch.event(mut t: Touch, ev: ui.engine.HostEvent, text: [u8]) needs { st
     } else {
         if ev.kind == ui.engine.EV_DOWN { t.model.pressed = over_rows(t, ev.a.to_f32() / 16.0, ev.b.to_f32() / 16.0) }
         ui.ios.route_with(mut t.surface.window, mut t.model, ev, draw) { mut m, move tap, move cmds => m.taps.push(move tap); cmds }
-        // The phone sends no lift after a drag, so scrolling keeps the choice.
-        if ev.kind == ui.engine.EV_UP && t.model.pressed && t.model.taps.is_empty() { t.model.missed = true }
+        // Drag and cancellation have no lift. Keep the previous choice then.
+        if ev.kind == ui.engine.EV_UP {
+            if t.model.pressed && t.model.taps.is_empty() { t.model.missed = true }
+            t.model.pressed = false
+        } else if ev.kind == ui.engine.EV_BLUR || ev.kind == ui.engine.EV_SCROLL ||
+            (ev.kind == ui.engine.EV_RESIZE && ev.mods == 0) {
+            t.model.pressed = false
+        }
     }
+    // A query edit or an expired note can remove the rows before the next frame.
+    if !has_rows(t.model) { t.model.pressed = false; t.model.missed = false }
     let taps = std.mem.take(mut t.model.taps)
     for tap in taps { if t.model.done.is_empty() { apply(mut t.model, tap.clone()) } }
     t.surface.window.invalidate()
+}
+
+priv fn has_rows(m: Model) -> bool {
+    if m.p.source.is_some() { return m.refused.is_none() && !m.p.matches.is_empty() }
+    m.p.preview.is_none() && m.p.results is .Some(r) && !r.rows.is_empty()
 }
 
 // The gaps between rows count too. A tap there also stops a gliding list.
@@ -125,7 +138,7 @@ priv fn apply(mut m: Model, move tap: Tap) needs { std.sys.Fs } {
         .Act(act) => {
             let leaving = act is .Dismiss
             if m.refused.is_some() && !leaving && !(act is .Layout) && !(act is .LayoutAll) { return }
-            if m.missed && (act is .Accept || act is .Apply || act is .Follow(_)) { return }
+            if (m.pressed || m.missed) && (act is .Accept || act is .Apply || act is .Follow(_)) { return }
             if !(act is .Layout) && !(act is .LayoutAll) { m.missed = false }
             let before = m.p.query.clone()
             let typed = act is .Changed(_)
