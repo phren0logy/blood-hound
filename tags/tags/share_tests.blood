@@ -387,3 +387,55 @@ test "tags opens a Fibril catalogue and carries its original tag file unchanged"
         assert sent("/desk", "sky")? == file
     }
 }
+
+test "a blocked rename is explained before every item that changes, in both reviews" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let count: u64 = 3
+        device("/a", 11, ["create 0 file local - one", "create-tag 1 0 sea", "create-tag 3 0 pine"])?
+        device("/b", 22, ["create 0 file local - two", "create-tag 1 0 ocean", "create 3 file local - three"])?
+        assert carried("/a", "/b", "sea pine")?.starts_with("new tag sea\nnew tag pine\ncode ")
+        let b = store("/b")
+        assert command(mut b, "assign ${b.revision} 1 sea") == "ok"
+        for i in 0..count {
+            assert command(mut b, "create ${b.revision} file local - leaf-$i") == "created #${i + 2}"
+            assert command(mut b, "assign ${b.revision} ${i + 2} pine") == "ok"
+        }
+        assert publish("/b/catalogue.fibril", b) == .Saved
+        let before = std.sys.Fs.read("/b/catalogue.fibril")?
+        let a = store("/a")
+        assert command(mut a, "rename ${a.revision} pine cedar") == "ok" && command(mut a, "rename ${a.revision} sea ocean") == "ok"
+        assert publish("/a/catalogue.fibril", a) == .Saved
+        let file = sent("/a", "ocean cedar")?
+        std.sys.write_text("/tide.txt", file)?
+
+        let expected: Vec<str> = ["pine becomes cedar (also pine)",
+            "The file renames sea to ocean. That name is taken here, so sea and ocean stay separate."]
+        for i in 0..count { expected.push("item #${i + 2} changes from [pine] to [cedar]") }
+        let cli = run("--receive /b", file)?
+        let .Some(browser_b) = browser("/b", []) else { assert false; return }
+        let .Ok(offer) = incoming(mut browser_b, "/tide.txt") else { assert false; return }
+        assert offer.review == std.text.join(expected, "\n")
+        assert cli == "${offer.review}\ncode ${offer.code}\n"
+        // Looking changes nothing.
+        assert std.sys.Fs.read("/b/catalogue.fibril")? == before && std.sys.Fs.read_text("/tide.txt")? == file
+
+        // Another edit makes both approvals stale.
+        let edited = store("/b")
+        assert command(mut edited, "create ${edited.revision} file local - later") == "created #${count + 2}"
+        assert publish("/b/catalogue.fibril", edited) == .Saved
+        let newer = std.sys.Fs.read("/b/catalogue.fibril")?
+        assert run("--accept /b ${offer.code}", file, 5)?.contains("review it again")
+        let (stale, _) = approve(mut browser_b, offer)
+        assert stale == .Refused && std.sys.Fs.read("/b/catalogue.fibril")? == newer
+
+        let .Some(again) = browser("/b", []) else { assert false; return }
+        let .Ok(fresh) = incoming(mut again, "/tide.txt") else { assert false; return }
+        assert fresh.review == offer.review && fresh.code != offer.code
+        assert approve(mut again, fresh).0 == .Done
+        let saved = store("/b")
+        assert saved.objects.len() == edited.objects.len() && saved.tags.len() == 3
+        assert tag_names(saved, 0) == "ocean" && tag_names(saved, 1) == "sea" && tag_names(saved, count + 2).is_empty()
+        for i in 0..count { assert tag_names(saved, i + 2) == "cedar" }
+        assert run("--receive /b", file)?.starts_with("nothing new\ncode ")
+    }
+}

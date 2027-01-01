@@ -103,7 +103,7 @@ priv fn tag_names(c: Catalogue, i: u64) -> str {
 
 // Compare the two results, not the changes in the file. That also shows a
 // received rename or merge that alters tags already in use here.
-priv fn effects(before: Catalogue, after: Catalogue) -> Vec<str> {
+priv fn tag_changes(before: Catalogue, after: Catalogue) -> Vec<str> {
     let lines: Vec<str> = []
     for tag in after.tags {
         let ids = known_ids(tag)
@@ -119,11 +119,16 @@ priv fn effects(before: Catalogue, after: Catalogue) -> Vec<str> {
         else if mine[0] != now { lines.push("${mine[0]} becomes $now") }
         else if had < ids.len() { lines.push("your $now is now the same tag as theirs") }
     }
+    lines
+}
+
+// One line for every item, however many. They come last, so a long list never
+// hides what happens to the tags themselves.
+priv fn item_changes(mut lines: Vec<str>, before: Catalogue, after: Catalogue) {
     for i in 0..before.objects.len() {
         let (old, now) = (tag_names(before, i), tag_names(after, i))
         if old != now { lines.push("item #$i changes from [$old] to [$now]") }
     }
-    lines
 }
 
 // A file carries old spellings too. Explain only a new rename to the sender's
@@ -156,11 +161,12 @@ priv fn received(c: Catalogue, text: str) -> Received fails { Refusal } {
     let batches = theirs.journal.replica.batches_for(c.journal.replica, theirs.journal.replica.entry_count()) ?? { fail conflict }
     let after = c.clone()
     for batch in batches { if deliver(mut after, batch).is_none() { fail conflict } }
-    let review = effects(c, after)
+    let review = tag_changes(c, after)
     if !batches.is_empty() && ops.any({ op => op.verb == "rename" }) {
         replay(mut theirs, ops)
         clashes(mut review, c, after, theirs, ops)
     }
+    item_changes(mut review, c, after)
     if review.is_empty() { review.push(if batches.is_empty() { "nothing new" } else { "history only, with no visible change" }) }
     Received { review: move review, code: code("${c.journal.replica.snapshot()}\n$text"), after: move after }
 }
