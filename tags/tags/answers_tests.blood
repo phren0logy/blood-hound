@@ -45,10 +45,12 @@ test "tagged answers find a library by meaning and withhold late results" {
         let .Some(reader) = browser("/db", grant) else { assert false; return }
         assert lookup(mut reader, "#home desk").passages == 1
         assert read_citation(mut reader, citation) == .Some("bicycle shed")
+        assert citation_headings(mut reader, citation) == .Some(["Room"])
         assert (read_passage(mut reader, 1) ?? "").ends_with("library desk")
         revoke_notes(mut reader)
         assert read_citation(mut reader, citation).is_none()
         assert read_citation_with_headings(mut reader, citation).is_none()
+        assert citation_headings(mut reader, citation).is_none()
 
         let edited = prepare(mut b, query)?
         std.sys.write_text("/notes/b.md", "# Room\nlibrary desk\n\nbicycle rack")?
@@ -68,5 +70,6 @@ test "tagged answers find a library by meaning and withhold late results" {
         assert publish("/db/catalogue.fibril", c) == .Saved
         let .Some(untagged) = browser("/db", grant) else { assert false; return }
         assert read_citation(mut untagged, citation).is_none()
+        assert citation_headings(mut untagged, citation).is_none()
     }
 }

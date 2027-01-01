@@ -20,8 +20,44 @@ priv fn open_citation(args: [str], headings: bool) -> Option<str> needs { std.sy
     .Some(move output)
 }
 
+@derive(std.Json)
+priv struct Gather {
+    task: str
+    constraints: str
+    citations: Vec<tags.Citation>
+    gaps: str
+    return_to: str
+}
+
+priv fn gather(args: [str]) -> Option<str> needs { std.sys.Stdio, std.sys.Fs } {
+    let raw = std.sys.Stdio.read_all_bytes(65536) ?? { return .None }
+    let plan = std.json.decode_bytes<Gather>(raw) ?? { return .None }
+    // Keep the same passage bound as a local search, including repeated selections.
+    if plan.task.trim().is_empty() || plan.constraints.trim().is_empty() ||
+        plan.gaps.trim().is_empty() || plan.return_to.trim().is_empty() ||
+        plan.citations.is_empty() || plan.citations.len() > 8 { return .None }
+    let b = tags.browser(args[0], args[1..]) ?? { return .None }
+    let output = "Local preview only\nTask ${std.json.encode(plan.task)}\nConstraints ${std.json.encode(plan.constraints)}\n"
+    for c in plan.citations {
+        let headings = tags.citation_headings(mut b, c) ?? { return .None }
+        output.push("Citation ${std.json.encode(c)}\nHeadings ${std.json.encode(headings)}\n")
+    }
+    output.push("Gaps ${std.json.encode(plan.gaps)}\nReturn to ${std.json.encode(plan.return_to)}\n")
+    // Discard even the first reference if a grant changed during assembly.
+    if !tags.current(mut b) { return .None }
+    .Some(move output)
+}
+
 priv fn answers(raw: [str]) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks }
     fails { std.sys.IoError, std.Malformed } {
+    if raw.len() >= 5 && raw.len() % 2 == 1 && raw[0] == "gather" {
+        let .Some(output) = gather(raw[1..]) else {
+            std.sys.Stdio.eprintln("No preview. Check the plan and current file grants, then search again and reselect the citations.")
+            return 5
+        }
+        std.sys.Stdio.write_out(output)?
+        return 0
+    }
     let headings = raw.len() > 1 && raw[1] == "--headings"
     let start: u64 = if headings { 2 } else { 1 }
     if raw.len() == start + 4 && raw[0] == "open" {
@@ -43,6 +79,12 @@ priv fn answers(raw: [str]) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs
         std.sys.Stdio.eprintln("Open prints the checked citation and paragraph. A changed note or mismatched grant gives exit 5 and no output on stdout.")
         std.sys.Stdio.eprintln("--headings also prints the enclosing titles as a JSON array, outermost first, or [] if none.")
         std.sys.Stdio.eprintln("  local-search open --headings /demo/store /demo/notes 0 fern.md < citation.json")
+        std.sys.Stdio.eprintln("       local-search gather STORE NOTES ID FILE [ID FILE ...] < plan.json")
+        std.sys.Stdio.eprintln("Use the same store and notes folder. Grant each selected file once. Supply one JSON object (up to 65,536 bytes).")
+        std.sys.Stdio.eprintln("Give task, constraints, gaps and return_to as nonblank strings, and citations as an array of 1 to 8 Citation objects from --citations.")
+        std.sys.Stdio.eprintln("Gather prints a local preview with relative paths, revisions, ranges and headings. It includes no paragraphs and sends nothing.")
+        std.sys.Stdio.eprintln("An invalid plan or a single failed check gives exit 5 and empty stdout.")
+        std.sys.Stdio.eprintln("  local-search gather /demo/store /demo/notes 0 fern.md < plan.json")
         return if raw.len() == 1 && raw[0] == "--help" { 0 } else { 2 }
     }
     let budget = std.num.parse_u64(args[2]) ?? { return refused() }

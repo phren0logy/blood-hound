@@ -15,3 +15,10 @@ allow and which citation to inspect. The picker score protocol is unchanged.
 For repeated section titles, [open with headings](lab/README.md#which-section-does-the-paragraph-belong-to).
 The reader keeps heading levels in memory and builds the path only on
 request from the same checked note. The citation format stays the same.
+
+[`local-search gather`](lab/README.md#preview-a-handoff) checks each
+selected reference through the same reader. `tags.citation_headings`
+keeps paragraph text out of the preview builder. The worker holds the
+whole preview until it has checked the grants again. There is no excerpt
+permission or delivery step. The owning editor still needs to recheck
+returned work against current sources before accepting it.

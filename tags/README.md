@@ -54,6 +54,9 @@ budget fits that passage and leaves out “bicycle shed”.
    If the reader also wants the [enclosing titles](lab/README.md#which-section-does-the-paragraph-belong-to),
    use `tags.read_citation_with_headings` instead. It returns the paragraph
    and a list of titles, outermost first, with the same refusal checks.
+   For a [local handoff preview](lab/README.md#preview-a-handoff),
+   `tags.citation_headings` returns just those titles. An empty list means
+   the passage has no heading. `.None` means the reference failed its check.
 
 The browser checks access and revisions before ranking and again before
 the callback. A changed note or revoked grant prevents delivery. Discard

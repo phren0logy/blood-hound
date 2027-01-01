@@ -1,5 +1,26 @@
 # Hound tags verification ledger
 
+## Previewing selected references
+
+**Observed** on the change based on `dd91cfe` with Blood 0.0.29
+(`60aab0c7`). The [worker check](lab/worker/gather_tests.blood) selects
+two of three paragraphs in reverse order. Only their citations and
+heading paths appear alongside the caller's plan. Eight selections and
+65,536 input bytes passed together. Nine selections or one extra byte
+failed. The checks caught skipping a refused reference and returning
+an empty heading list after [revocation](tags/answers_tests.blood).
+
+The [pool example](lab/README.md#preview-a-handoff) ran with the built
+commands. The preview left the catalogue and notes byte-identical.
+Withholding the selected file or changing a different paragraph gave
+exit 5, identical diagnostics and zero bytes on stdout. The reader assumes
+a trusted directory and the same local catalogue and collection. A
+successful check cannot protect a saved preview against later changes.
+
+In a fresh clone, 13 focused native tests and the tags workflow passed
+with 265 tests, seeded VM checks, builds and process drills. The workflow
+still reports advice about adjacent string parameters in `sent_file`.
+
 ## Reading the headings above a cited paragraph
 
 **Observed** on the change based on `d769f60` with Blood 0.0.29

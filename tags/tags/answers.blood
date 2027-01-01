@@ -62,6 +62,12 @@ pub fn read_citation_with_headings(mut b: Browser, c: Citation) -> Option<(str, 
     .Some((section.text.clone(), heading_path(note, section.start)))
 }
 
+/// Check the same reference without handing the caller a paragraph.
+pub fn citation_headings(mut b: Browser, c: Citation) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let .Some((note, section)) = checked_citation(mut b, c) else { return .None }
+    .Some(heading_path(note, section.start))
+}
+
 priv fn check_sources(mut b: Browser, job: Job) -> Vec<u64> needs { std.sys.Fs } fails { ModelError } {
     recheck(mut b, job)?
     let r = job.request

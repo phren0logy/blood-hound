@@ -1,0 +1,63 @@
+namespace worker
+
+test "gather checks every selection before revealing any reference" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/db")?
+        std.sys.Fs.make_dir_all("/notes")?
+        let red = "# Loft\n## Paint\nBrush red.\n\n## Floor\nBrush spare.\n"
+        let blue = "# Hall\n## Paint\nBrush blue.\n"
+        std.sys.write_text("/notes/loft.md", red)?
+        std.sys.write_text("/notes/hall.md", blue)?
+        assert tags.create_store("/db") is .Created
+        std.sys.Env.Test.push_arg("--store")
+        std.sys.Env.Test.push_arg("/db")
+        std.sys.Stdio.Capture.feed_text("create 0 file local - loft\ncreate-tag 1 0 studio\ncreate 3 file local - hall\nassign 4 1 studio\nquit\n")
+        assert tags.run_cli()? == 0
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.feed_text("#studio brush\n")
+        assert answers(["--citations", "words", "/db", "0", "/notes", "0", "loft.md", "1", "hall.md"])? == 0
+        let parts = std.sys.Stdio.Capture.stdout_text()?.split("\nCitation ")
+        assert parts.len() == 4
+        let loft = parts[1].lines()[0].clone()
+        let hall = parts[3].lines()[0].clone()
+        let fields = "\"task\":\"Plan murals\",\"constraints\":\"No spray\",\"gaps\":\"Cost\",\"return_to\":\"Art desk\""
+        let request = "{$fields,\"citations\":[$hall,$loft]}"
+        let both = ["gather", "/db", "/notes", "0", "loft.md", "1", "hall.md"]
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.feed_text(request)
+        assert answers(both)? == 0
+        let expected = "Local preview only\nTask \"Plan murals\"\nConstraints \"No spray\"\n"
+        expected.push("Citation $hall\nHeadings [\"Hall\",\"Paint\"]\nCitation $loft\nHeadings [\"Loft\",\"Paint\"]\n")
+        expected.push("Gaps \"Cost\"\nReturn to \"Art desk\"\n")
+        assert std.sys.Stdio.Capture.stdout_text()? == expected
+
+        std.sys.Stdio.Capture.clear_stdout()
+        let eight = "$hall,$loft,$hall,$loft,$hall,$loft,$hall,$loft"
+        let full = "{$fields,\"citations\":[$eight]}"
+        let boundary = "$full${std.text.repeat(" ", 65536 - full.len())}"
+        std.sys.Stdio.Capture.feed_text(boundary)
+        assert answers(both)? == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.split("\nCitation ").len() == 9
+        std.sys.Stdio.Capture.clear_stdout()
+        assert answers(["gather", "/db", "/notes"])? == 2
+        assert answers(["gather", "/db", "/notes", "0", "loft.md", "1"])? == 2
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Stdio.Capture.feed_text(request)
+        assert answers(["gather", "/db", "/notes", "1", "hall.md"])? == 5
+        assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+        for bad in ["{}", "{$fields,\"citations\":[]}", "{$fields,\"citations\":[$eight,$hall]}", "$boundary ",
+            request.replace("Art desk", " "), request.replace("loft.md", "hall.md")] {
+            std.sys.Stdio.Capture.feed_text(bad)
+            assert answers(both)? == 5
+        }
+        std.sys.write_text("/notes/loft.md", red.replace("spare", "extra"))?
+        std.sys.Stdio.Capture.feed_text(request)
+        assert answers(both)? == 5
+        assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+        let error = std.sys.Stdio.Capture.stderr_text()?
+        assert error.contains("search again") && !error.contains(".md") && !error.contains("Paint") && !error.contains("murals")
+        assert !error.contains("/notes") && !error.contains("/db") && !error.contains("Brush")
+        assert std.sys.Fs.read_text("/notes/loft.md")? == red.replace("spare", "extra")
+        assert std.sys.Fs.read_text("/notes/hall.md")? == blue
+    }
+}

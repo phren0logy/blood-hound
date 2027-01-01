@@ -133,6 +133,48 @@ Even a full path can repeat. Keep the citation’s file digest and byte
 range to identify the passage. A change to a parent heading invalidates
 the old citation. See `local-search --help` for argument order.
 
+### Preview a handoff
+
+To plan a visit, you might want to point someone to the hours without
+including the paragraph. In the pool example, save this JSON as
+`$demo/plan.json`. The object inside `citations` is the one printed
+by the 21-byte search above. For other notes, select the objects you
+want from your own results.
+
+```json
+{
+  "task": "Plan a swim",
+  "constraints": "Stay within opening hours",
+  "citations": [{
+    "tag": "trip",
+    "item": 0,
+    "relative": "visit.md",
+    "digest": "5614711efcd27ae0b23d1fd36eede220ef2183d5a3702ec527ced41707ebe404",
+    "start": 8,
+    "end": 30
+  }],
+  "gaps": "Closing time unknown",
+  "return_to": "Trip planner"
+}
+```
+
+```sh
+./build/local-search gather "$demo/store" "$demo/notes" 0 visit.md < "$demo/plan.json"
+```
+
+The local preview shows your four text fields, the checked reference
+and `Headings ["Hours"]`. Use nonblank strings and one to eight citations
+in the order you want, within 65,536 bytes of JSON. Grant each selected
+file once, even if you chose several paragraphs from it. A grant alone
+never adds a reference.
+
+The destination is a label. Gather sends nothing and leaves the notes
+alone. Keep the plan and preview local. They reveal your own input,
+relative filenames and titles. Sharing requires separate permission.
+If any check fails, the command prints no preview and exits 5. Check
+the grants, repeat the search and select again. Even changing just the
+towel sentence invalidates the reference to the hours.
+
 ### Check other matches
 
 In the [ferry example](worker/fixture_tests.blood), two notices tie for

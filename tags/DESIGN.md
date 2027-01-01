@@ -373,8 +373,8 @@ end paragraphs. Keep the exact UTF-8 range across wrapped lines, including
 CRLF, so a line break cannot strip a preceding negation from the preview.
 Flatten wraps for the one-line worker protocol and CLI result summaries.
 See the [reader subset](#disposable-weftbook-reader) for metadata rules. A changed
-source requires a new grant. The CLI displays local excerpts only. Gather
-remains future work. In the read-only desktop picker, [online and combined
+source requires a new grant. The CLI displays excerpts locally. In the
+read-only desktop picker, [online and combined
 search](#online-and-combined-search) can send the query and granted
 passages to the configured service on explicit request.
 
@@ -390,9 +390,12 @@ approval. Keep proposals marked `status: draft`, missing markers in
 superseded material from current decisions. Preserve contradictory evidence
 with attribution.
 
-**Gather** previews only explicitly selected evidence for manual transfer.
-Show the task, constraints, source references, revisions, gaps and intended
-return destination. Require disclosure permission for excerpts. The user
+**Gather** [previews selected references](lab/README.md#preview-a-handoff)
+locally. The caller supplies the task, constraints, gaps, intended return
+destination and citations. The reader checks each citation and supplies
+its heading path. A final check of the catalogue and granted notes guards
+the whole preview. It contains no passage bodies. Sharing excerpts would
+require separate disclosure permission. The user
 controls copying and delivery. Recheck returned work against current sources
 before accepting it in the owning editor. Revocation cannot recall a copy
 already shared.
