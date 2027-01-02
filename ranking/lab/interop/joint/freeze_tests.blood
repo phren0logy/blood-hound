@@ -269,7 +269,7 @@ test "trial tokenizer positions and role limits include the prefix" {
     let d = tokenizer.encode(.Document, "a!1")?
     assert q.ids == [248077, 64, 0] && q.positions == [0, 1, 2]
     assert d.ids == [248078, 64, 0, 16] && d.positions == [0, 1, 3]
-    for role in [embeddings.Role.Query, embeddings.Role.Document] {
+    for role in [ranking.Role.Query, ranking.Role.Document] {
         let limit: u64 = if role is .Query { 1024 } else { 4096 }
         let text = std.text.repeat("7", limit - 1)
         let exact = tokenizer.encode(role, text)?

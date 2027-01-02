@@ -42,13 +42,13 @@ pub fn main() fails {
         std.text.push_scalar(mut decomposed, 0x301)
         let q = check_spelling(model, .Query, decomposed)?
         let d = check_spelling(model, .Document, decomposed)?
-        let _ = ranking.maxsim(borrowed(q), borrowed(d))?
+        let _ = ranking.maxsim(q.as_tokens(), d.as_tokens())?
         // Change only the space tag so failure cannot be caused by row data.
-        let invalid = borrowed(d)
+        let invalid = d.as_tokens()
         invalid.space_id = "pplx-embed-v2-late-0.6b:7bba8e7cf2075dec747fa8557f41eb90e70361ed:affinity-bidir-v1"
-        let mixed = [ranking.Candidate { id: "valid", document: borrowed(d) },
+        let mixed = [ranking.Candidate { id: "valid", document: d.as_tokens() },
             ranking.Candidate { id: "old", document: move invalid }]
-        assert try { let _ = ranking.rerank(borrowed(q), 1, mixed)?; false }
+        assert try { let _ = ranking.rerank(q.as_tokens(), 1, mixed)?; false }
             catch { ranking.VectorError.IncompatibleSpace => true, _ => ? }
 
         let docs = notes()
@@ -78,7 +78,7 @@ pub fn main() fails {
     }
 }
 
-priv fn check_spelling(model: embeddings.LateCpu, role: embeddings.Role, decomposed: str) -> embeddings.Embedding
+priv fn check_spelling(model: embeddings.LateCpu, role: ranking.Role, decomposed: str) -> embeddings.Embedding
     needs { std.tasks.Tasks }
     fails { embeddings.TokenError, embeddings.TensorError, embeddings.MatrixError,
         embeddings.GateError, embeddings.EmbeddingError, embeddings.ProjectionError } {

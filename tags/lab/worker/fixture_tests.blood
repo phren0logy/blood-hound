@@ -1,6 +1,6 @@
 namespace worker
 
-priv fn axis(role: embeddings.Role, x: f32) -> embeddings.Embedding
+priv fn axis(role: ranking.Role, x: f32) -> embeddings.Embedding
     fails { embeddings.MatrixError, embeddings.EmbeddingError } {
     let matrix = embeddings.Matrix.from_vec(1, 2, [x, 0.0], 8)?
     embeddings.Embedding.new(move matrix, embeddings.Metadata {
@@ -16,14 +16,14 @@ test "borrowed passage IDs order tied hits and reject a duplicate below the cuto
     let second = ranking.Passage { id: "p10", text: "west" }
     let last = ranking.Passage { id: "p1", text: "south" }
     let pool = [paired(first, high), paired(second, high), paired(last, low)]
-    let hits = ranking.rerank(borrowed(q), 3, pool)?
+    let hits = ranking.rerank(q.as_tokens(), 3, pool)?
     assert hits.len() == 3 && hits[0].id == "p10" && hits[1].id == "p9" && hits[2].id == "p1"
     assert hits[0].score == 1.0 && hits[1].score == 1.0 && hits[2].score == -1.0
-    let limited = ranking.rerank(borrowed(q), 1, pool)?
+    let limited = ranking.rerank(q.as_tokens(), 1, pool)?
     assert limited.len() == 1 && limited[0].id == "p10"
     let duplicate = ranking.Passage { id: first.id.clone(), text: "south" }
     let bad = [paired(first, high), paired(second, high), paired(duplicate, low)]
-    assert try { let _ = ranking.rerank(borrowed(q), 1, bad)?; false }
+    assert try { let _ = ranking.rerank(q.as_tokens(), 1, bad)?; false }
         catch { ranking.InputError.DuplicateId => true, _ => ? }
 }
 
@@ -40,7 +40,7 @@ test "nonadjacent equal documents retain all IDs and match independent scoring" 
     let x = axis(.Document, 1.0)?
     let y = axis(.Document, -1.0)?
     let z = axis(.Document, 1.0)?
-    let reference = ranking.rerank(borrowed(q), 3, [paired(pool[0], x), paired(pool[1], y), paired(pool[2], z)])?
+    let reference = ranking.rerank(q.as_tokens(), 3, [paired(pool[0], x), paired(pool[1], y), paired(pool[2], z)])?
     assert hits.len() == 3 && hits[0].id == "p10" && hits[1].id == "p2" && hits[2].id == "p3"
     for i in 0..3 {
         assert hits[i].id == reference[i].id && hits[i].score == reference[i].score

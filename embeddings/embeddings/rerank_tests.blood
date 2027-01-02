@@ -1,7 +1,7 @@
 namespace embeddings
 
 // The consumer borrows the checked embedding. Candidate IDs and scores stay outside the encoder.
-priv fn toy_output(late: Late, role: Role, text: str, move hidden: Vec<f32>, move space: str) -> Embedding fails { TokenError, MatrixError, ProjectionError, EmbeddingError } {
+priv fn toy_output(late: Late, role: ranking.Role, text: str, move hidden: Vec<f32>, move space: str) -> Embedding fails { TokenError, MatrixError, ProjectionError, EmbeddingError } {
     let sequence = late.encode(role, text)?
     let states = Matrix.from_vec(sequence.ids.len(), 2, move hidden, 32)?
     let info = Metadata {

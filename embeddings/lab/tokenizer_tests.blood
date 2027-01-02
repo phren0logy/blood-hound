@@ -15,7 +15,7 @@ priv fn complete_count(late: Late, input: str) -> u64 {
     count
 }
 
-priv fn deciding_digit(late: Late, role: Role) fails { TokenError } {
+priv fn deciding_digit(late: Late, role: ranking.Role) fails { TokenError } {
     let query = role is .Query
     let limit: u64 = if query { 1024 } else { 4096 }
     let repeats: u64 = if query { 114 } else { 455 }
@@ -201,7 +201,7 @@ test "pinned vocabulary smoke" {
             ("a\u{301}\u{327}b", [1886,136,100,65]),
             ("👩\u{200D}💻!", [9008,239,102,373,235,88995,119,0])
         ]
-        for role in [Role.Query,Role.Document] {
+        for role in [ranking.Role.Query,ranking.Role.Document] {
             for (input,ids) in cases {
                 let encoded = late.encode(role,input)?
                 assert !encoded.truncated && encoded.ids[1..] == ids

@@ -1,18 +1,7 @@
 namespace worker
 
-priv fn borrowed(e: embeddings.Embedding) -> ranking.TokenView from { e } {
-    let m = e.matrix()
-    let meta = e.metadata()
-    ranking.TokenView {
-        role: match meta.role { .Query => .Query, .Document => .Document },
-        rows: m.rows(), width: m.width(), values: m.values(),
-        positions: meta.positions.view_of(), truncated: meta.truncated,
-        model_revision: meta.model_revision, space_id: meta.space_id
-    }
-}
-
 priv fn paired(p: ranking.Passage, e: embeddings.Embedding) -> ranking.Candidate from { p, e } {
-    ranking.Candidate { id: p.id, document: borrowed(e) }
+    ranking.Candidate { id: p.id, document: e.as_tokens() }
 }
 
 // At most eight passages. Share only exact document inputs within one
@@ -44,7 +33,7 @@ priv fn candidates(passages: [ranking.Passage], docs: Documents, vectors: [embed
 
 priv fn rank(q: embeddings.Embedding, passages: [ranking.Passage], docs: Documents, vectors: [embeddings.Embedding])
     -> Vec<ranking.MaxSimHit> fails { ranking.InputError, ranking.VectorError } {
-    ranking.rerank(borrowed(q), passages.len(), candidates(passages, docs, vectors))?
+    ranking.rerank(q.as_tokens(), passages.len(), candidates(passages, docs, vectors))?
 }
 
 priv fn valid_id(id: str) -> bool {

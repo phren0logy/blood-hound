@@ -2,7 +2,7 @@ namespace joint
 
 @budget(max_heap_allocs: 0, max_buffer_copies: 0)
 priv fn score(q: embeddings.Embedding, d: embeddings.Embedding) -> f64 fails { ranking.VectorError } {
-    ranking.maxsim(borrowed(q), borrowed(d))?
+    ranking.maxsim(q.as_tokens(), d.as_tokens())?
 }
 
 test "checked local embeddings score in ranking and reject a different space" {
@@ -94,17 +94,17 @@ test "a masked punctuation row cannot win MaxSim after projection" {
         model_revision: "d-1", space_id: "rerank-toy-v2"
     }, 32)?
     let pool = [
-        ranking.Candidate { id: "a", document: borrowed(doc) },
-        ranking.Candidate { id: "b", document: borrowed(one) },
-        ranking.Candidate { id: "c", document: borrowed(two) },
-        ranking.Candidate { id: "d", document: borrowed(other) }
+        ranking.Candidate { id: "a", document: doc.as_tokens() },
+        ranking.Candidate { id: "b", document: one.as_tokens() },
+        ranking.Candidate { id: "c", document: two.as_tokens() },
+        ranking.Candidate { id: "d", document: other.as_tokens() }
     ]
-    let first = ranking.rerank(borrowed(query), 1, pool[0..3])?
+    let first = ranking.rerank(query.as_tokens(), 1, pool[0..3])?
     assert first.len() == 1 && first[0].id == "c" && first[0].score == 2.0
-    let all = ranking.rerank(borrowed(query), 3, pool[0..3])?
+    let all = ranking.rerank(query.as_tokens(), 3, pool[0..3])?
     assert all[1].id == "b" && all[1].score == 1.0
     assert all[2].id == "a" && all[2].score == -1.0
-    assert try { let _ = ranking.rerank(borrowed(query), 1, pool)?; false }
+    assert try { let _ = ranking.rerank(query.as_tokens(), 1, pool)?; false }
         catch { ranking.VectorError.IncompatibleSpace => true, _ => ? }
 }
 
@@ -128,7 +128,7 @@ test "the joint tokenizer composes accents but keeps post-Unicode-9 letters sepa
     let pair = ""
     std.text.push_scalar(mut pair, 0x11935)
     std.text.push_scalar(mut pair, 0x11930)
-    for role in [embeddings.Role.Query, embeddings.Role.Document] {
+    for role in [ranking.Role.Query, ranking.Role.Document] {
         let a = tokenizer.encode(role, "café")?
         let b = tokenizer.encode(role, decomposed)?
         assert a.ids == b.ids && a.positions == b.positions
@@ -162,10 +162,10 @@ test "identical embeddings keep distinct passage IDs across cutoffs and removal"
             if docs[i].id != "p10" { remaining.push(paired(docs[i], rows[i])) }
         }
         for limit in 1..=3 {
-            let hits = ranking.rerank(borrowed(q), limit, full)?
+            let hits = ranking.rerank(q.as_tokens(), limit, full)?
             assert hits.len() == limit
             for i in 0..limit { assert hits[i].id == ids[i] && hits[i].score == scores[i] }
-            let retry = ranking.rerank(borrowed(q), limit, remaining)?
+            let retry = ranking.rerank(q.as_tokens(), limit, remaining)?
             assert retry.len() == if limit == 1 { 1 } else { 2 }
             assert retry[0].id == "p2" && retry[0].score == 2.0
             if limit > 1 { assert retry[1].id == "a" && retry[1].score == 1.0 }
@@ -188,7 +188,7 @@ test "a scoped worker pool keeps all eight negative hits on a lexical miss" {
         else { pool.push(paired(docs[i], two)) }
     }
     let order = ["p10", "p2", "p4", "p5", "p6", "p7", "p8", "p9"]
-    let hits = ranking.rerank(borrowed(q), 8, pool)?
+    let hits = ranking.rerank(q.as_tokens(), 8, pool)?
     assert hits.len() == 8
     for i in 0..hits.len() {
         assert hits[i].id == order[i]
@@ -211,17 +211,17 @@ test "three retained 128-wide rows score three and reject a zero row" {
     for row in 0..3 {
         let damaged = values.clone()
         damaged[row * 128] = 0.0
-        let bad_doc = borrowed(d)
+        let bad_doc = d.as_tokens()
         bad_doc.values = damaged.view_of()
-        assert (try ranking.maxsim(borrowed(q), bad_doc)) is .Err(.NonUnit)
-        let bad_query = borrowed(q)
+        assert (try ranking.maxsim(q.as_tokens(), bad_doc)) is .Err(.NonUnit)
+        let bad_query = q.as_tokens()
         bad_query.values = damaged.view_of()
-        assert (try ranking.maxsim(bad_query, borrowed(d))) is .Err(.NonUnit)
+        assert (try ranking.maxsim(bad_query, d.as_tokens())) is .Err(.NonUnit)
         let pool = [
-            ranking.Candidate { id: "p1", document: borrowed(d) },
+            ranking.Candidate { id: "p1", document: d.as_tokens() },
             ranking.Candidate { id: "p2", document: bad_doc }
         ]
-        assert try { let _ = ranking.rerank(borrowed(q), 1, pool)?; false }
+        assert try { let _ = ranking.rerank(q.as_tokens(), 1, pool)?; false }
             catch { ranking.VectorError.NonUnit => true, _ => ? }
     }
     assert score(q, d)? == 3.0

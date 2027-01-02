@@ -56,8 +56,11 @@ and `width()`, borrow the flat slice with `values()` or one row with
 [Embedding.new](embeddings/embedding.blood) consumes a Matrix and Metadata.
 Read the validated pair through `matrix()` and `metadata()`. Invalid metadata
 or normalization returns `EmbeddingError`. No partial result is exposed.
+Call `as_tokens()` to borrow the matrix and metadata as a `ranking.TokenView`.
+The encoder and scorer share one role type. Ranking still validates views
+from every producer before scoring.
 
-- `role` is `Role.Query` or `Role.Document`. Each retained row has one
+- `role` is `ranking.Role.Query` or `ranking.Role.Document`. Each retained row has one
   strictly increasing u64 entry in `positions`. Count from zero in the
   role-formatted sequence before filtering, including prefixes and special
   tokens and excluding padding. Gaps are valid. `truncated` reports clipping.

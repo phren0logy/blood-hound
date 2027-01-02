@@ -207,7 +207,7 @@ priv fn format_answers(rows: [tags.Cited<retrieval.Match>], omitted: [tags.Cited
 priv fn deliver(mut b: tags.Browser, move job: tags.Job, passages: [ranking.Passage], e: Encoded, budget: u64, search: Search)
     -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
     let pool = candidates(passages, e.docs, e.vectors)
-    let semantic = retrieval.Semantic { query: borrowed(e.query), documents: pool.view_of(), depth: search.depth }
+    let semantic = retrieval.Semantic { query: e.query.as_tokens(), documents: pool.view_of(), depth: search.depth }
     let output = render(mut b, move job, .Some(move semantic), budget, search.citations) catch {
         tags.ModelError.Changed | tags.ModelError.Superseded => {
             std.sys.Stdio.eprintln("The catalogue or notes changed. Reopen the permitted notes and try again.")

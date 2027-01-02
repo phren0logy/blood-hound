@@ -91,12 +91,12 @@ test "restricting the full signed order agrees with directly reranking the same 
     let pool: Vec<ranking.Candidate> = []
     for id in ids {
         corpus.push(ranking.Passage { id: id.clone(), text: "blue" })
-        let doc = if id == "S01" || id == "S05" { borrowed(neg) } else { borrowed(pos) }
+        let doc = if id == "S01" || id == "S05" { neg.as_tokens() } else { pos.as_tokens() }
         pool.push(ranking.Candidate { id, document: doc })
     }
     let lex = ranking.lexical("blue", 12, corpus)?
-    let all = ranking.rerank(borrowed(q), 12, pool)?
-    let direct = ranking.rerank(borrowed(q), 5, pool[0..5])?
+    let all = ranking.rerank(q.as_tokens(), 12, pool)?
+    let direct = ranking.rerank(q.as_tokens(), 5, pool[0..5])?
     let t = Trial {}
     for i in 0..direct.len() {
         let row = judge(mut t, .Some(direct[i].id.clone()), lex, all)
