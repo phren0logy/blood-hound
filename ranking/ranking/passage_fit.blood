@@ -1,0 +1,181 @@
+namespace ranking
+
+/// Remaining UTF-8 passage text bytes for greedy whole-passage fitting.
+/// A skipped passage leaves the remaining budget unchanged for later passages.
+@derive(Copy, Eq)
+pub struct PassageBudget {
+    priv remaining: u64
+}
+
+/// Outcome of fitting one whole passage against a remaining UTF-8 byte budget.
+@derive(Copy, Eq)
+pub enum FitDecision {
+    Fits
+    Omitted { text_bytes: u64, remaining_bytes: u64 }
+}
+
+priv fn step_fit(remaining: u64, text_bytes: u64) -> (u64, FitDecision)
+    ensures { result =>
+        match result.1 {
+            .Fits => text_bytes <= remaining && result.0 == remaining - text_bytes
+            .Omitted { text_bytes: needed, remaining_bytes } =>
+                needed == text_bytes &&
+                remaining_bytes == remaining &&
+                text_bytes > remaining &&
+                result.0 == remaining
+        }
+    }
+{
+    if text_bytes > remaining {
+        return (remaining, .Omitted { text_bytes, remaining_bytes: remaining })
+    }
+    (remaining - text_bytes, .Fits)
+}
+
+/// Start a whole-passage UTF-8 byte budget.
+pub fn passage_budget(text_bytes: u64) -> PassageBudget
+    ensures { budget => budget.remaining == text_bytes }
+{
+    PassageBudget { remaining: text_bytes }
+}
+
+priv fn remaining_bytes(budget: PassageBudget) -> u64
+    ensures { bytes => bytes == budget.remaining }
+{
+    budget.remaining
+}
+
+priv fn fit_bytes(mut budget: PassageBudget, text_bytes: u64) -> FitDecision {
+    let (next, decision) = step_fit(budget.remaining, text_bytes)
+    budget.remaining = next
+    decision
+}
+
+/// Fit one whole passage's UTF-8 text into `budget`.
+/// Counts UTF-8 bytes without adding sizes or underflowing across all u64 limits.
+pub fn fit_passage(mut budget: PassageBudget, passage: Passage) -> FitDecision {
+    fit_bytes(mut budget, passage.text.len())
+}
+
+test "whole-passage fit skips oversized entries and counts UTF-8 bytes" {
+    let budget = passage_budget(10)
+    assert remaining_bytes(budget) == 10
+    assert fit_passage(mut budget, Passage { id: "a", text: "Café closed" }) ==
+        .Omitted { text_bytes: 12, remaining_bytes: 10 }
+    assert remaining_bytes(budget) == 10
+    assert fit_passage(mut budget, Passage { id: "b", text: "Café" }) == .Fits
+    assert remaining_bytes(budget) == 5
+    assert fit_passage(mut budget, Passage { id: "c", text: "東京" }) ==
+        .Omitted { text_bytes: 6, remaining_bytes: 5 }
+    assert remaining_bytes(budget) == 5
+    assert fit_passage(mut budget, Passage { id: "d", text: "🦆" }) == .Fits
+    assert remaining_bytes(budget) == 1
+    assert fit_passage(mut budget, Passage { id: "e", text: "ab" }) ==
+        .Omitted { text_bytes: 2, remaining_bytes: 1 }
+    assert fit_passage(mut budget, Passage { id: "f", text: "!" }) == .Fits
+    assert remaining_bytes(budget) == 0
+    assert fit_passage(mut budget, Passage { id: "g", text: "" }) == .Fits
+    assert remaining_bytes(budget) == 0
+    assert fit_passage(mut budget, Passage { id: "h", text: "x" }) ==
+        .Omitted { text_bytes: 1, remaining_bytes: 0 }
+}
+
+test "passage budget handles zero and u64 max boundaries without overflow or underflow" {
+    let max = std.u64.MAX
+    let values = [0u64, 1, 2, 10, max - 2, max - 1, max]
+    for initial in values {
+        for size in values {
+            let budget = passage_budget(initial)
+            let decision = fit_bytes(mut budget, size)
+            if size > initial {
+                assert decision == .Omitted { text_bytes: size, remaining_bytes: initial }
+                assert remaining_bytes(budget) == initial
+            } else {
+                assert decision == .Fits
+                assert remaining_bytes(budget) == initial - size
+            }
+        }
+    }
+
+    let wide = passage_budget(max)
+    assert fit_bytes(mut wide, max - 10) == .Fits
+    assert remaining_bytes(wide) == 10
+    assert fit_bytes(mut wide, 11) == .Omitted { text_bytes: 11, remaining_bytes: 10 }
+    assert fit_bytes(mut wide, max) == .Omitted { text_bytes: max, remaining_bytes: 10 }
+    assert remaining_bytes(wide) == 10
+    assert fit_bytes(mut wide, 10) == .Fits
+    assert remaining_bytes(wide) == 0
+    assert fit_bytes(mut wide, 0) == .Fits
+    assert fit_bytes(mut wide, 1) == .Omitted { text_bytes: 1, remaining_bytes: 0 }
+}
+
+test "exhaustive four-passage sequences preserve greedy fit and budget accounting" {
+    let sizes = [0u64, 1, 2, 4]
+    for initial in 0..=6u64 {
+        for a in sizes {
+            for b in sizes {
+                for c in sizes {
+                    for d in sizes {
+                        let budget = passage_budget(initial)
+                        let used: u64 = 0
+                        for size in [a, b, c, d] {
+                            let before = remaining_bytes(budget)
+                            assert used + before == initial
+                            match fit_bytes(mut budget, size) {
+                                .Fits => {
+                                    assert size <= before
+                                    used += size
+                                    assert remaining_bytes(budget) == before - size
+                                }
+                                .Omitted { text_bytes, remaining_bytes: left } => {
+                                    assert text_bytes == size
+                                    assert left == before
+                                    assert size > before
+                                    assert remaining_bytes(budget) == before
+                                }
+                            }
+                        }
+                        assert used + remaining_bytes(budget) == initial
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "generated extreme-byte sequences stay monotonic and overflow-safe" (seed: u64, mut t: std.Tape) {
+    let max = std.u64.MAX
+    let budgets = [0u64, 1, 5, 17, max - 5, max - 1, max]
+    let initial = budgets[t.pick(budgets.len())]
+    let budget = passage_budget(initial)
+    let count = t.pick(12)
+    let fitted_bytes: u64 = 0
+    for _ in 0..count {
+        let before = remaining_bytes(budget)
+        let size = match t.pick(7) {
+            0 => 0u64
+            1 => 1
+            2 => before
+            3 => if before < max { before + 1 } else { max }
+            4 => max
+            5 => max - t.pick(6)
+            _ => t.pick(20)
+        }
+        match fit_bytes(mut budget, size) {
+            .Fits => {
+                assert size <= before
+                assert remaining_bytes(budget) == before - size
+                // fitted_bytes + size <= initial <= std.u64.MAX because size <= before = initial - fitted_bytes.
+                fitted_bytes += size
+                assert initial - remaining_bytes(budget) == fitted_bytes
+            }
+            .Omitted { text_bytes, remaining_bytes: left } => {
+                assert text_bytes == size
+                assert left == before
+                assert size > before
+                assert remaining_bytes(budget) == before
+            }
+        }
+    }
+    assert initial - remaining_bytes(budget) == fitted_bytes
+}

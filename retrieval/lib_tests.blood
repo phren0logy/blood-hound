@@ -91,3 +91,59 @@ test "a zero budget accounts for each ranked occurrence and excludes unranked pa
     let miss = search("road", allowed, .None, 0)?
     assert miss.matches.is_empty() && miss.omitted_for_budget.is_empty()
 }
+
+test "omissions record remaining bytes at each skip across mixed fits and u64 max limits" {
+    let allowed = [
+        ranking.Passage { id: "a", text: "Bell rings at nine" },
+        ranking.Passage { id: "b", text: "Bell café" },
+        ranking.Passage { id: "c", text: "Bell rings now" },
+        ranking.Passage { id: "d", text: "Bell!" },
+        ranking.Passage { id: "e", text: "" }
+    ]
+    let one: Vec<u64> = [0]
+    let bell: Vec<f32> = [1.0, 0.0]
+    let faint: Vec<f32> = [0.6, 0.8]
+    let other: Vec<f32> = [0.0, 1.0]
+    // Distinct semantic ranks ensure a > b > c > d > e when combined with word rank for "bell".
+    // Word ranks: a,b,c,d tie at 1; e has no word match.
+    // Semantic ranks: a=1, b=1, c=3, d=3, e=5 (depth 5).
+    // Combined order: (1,1,"a"), (1,1,"b"), (1,3,"c"), (1,3,"d"), (5,MAX,"e").
+    let docs = [
+        document("a", bell, one),
+        document("b", bell, one),
+        document("c", faint, one),
+        document("d", faint, one),
+        document("e", other, one)
+    ]
+    let model = Semantic { query: row(.Query, bell, one), documents: docs[0..], depth: 5 }
+
+    // Lengths: a=18, b=10 ("Bell café"), c=14, d=5, e=0.
+    // Budget 15: skip a (18 > 15, rem 15), fit b (10 <= 15, rem 5),
+    // skip c (14 > 5, rem 5), fit d (5 <= 5, rem 0), fit e (0 <= 0, rem 0).
+    let mixed = search("bell", allowed, .Some(model.clone()), 15)?
+    assert mixed.matches.len() == 3
+    assert mixed.matches[0].passage.id == "b"
+    assert mixed.matches[1].passage.id == "d"
+    assert mixed.matches[2].passage.id == "e"
+    assert mixed.matches[2].word_rank.is_none() && mixed.matches[2].semantic_rank == .Some(5)
+
+    assert mixed.omitted_for_budget.len() == 2
+    let first = mixed.omitted_for_budget[0]
+    assert first.id == "a" && first.text_bytes == 18 && first.remaining_bytes == 15
+    assert first.word_rank == .Some(1) && first.semantic_rank == .Some(1)
+    let second = mixed.omitted_for_budget[1]
+    assert second.id == "c" && second.text_bytes == 14 && second.remaining_bytes == 5
+    assert second.word_rank == .Some(1) && second.semantic_rank == .Some(3)
+
+    // Zero budget still fits the zero-byte semantic match while recording earlier omissions in rank order.
+    let zero = search("bell", allowed, .Some(model.clone()), 0)?
+    assert zero.matches.len() == 1 && zero.matches[0].passage.id == "e"
+    assert zero.omitted_for_budget.len() == 4
+    assert zero.omitted_for_budget[0].id == "a" && zero.omitted_for_budget[0].remaining_bytes == 0
+    assert zero.omitted_for_budget[3].id == "d" && zero.omitted_for_budget[3].remaining_bytes == 0
+
+    // Maximum u64 budget admits all five ranked passages without overflow.
+    let full = search("bell", allowed, .Some(model), std.u64.MAX)?
+    assert full.omitted_for_budget.is_empty() && full.matches.len() == 5
+    assert full.matches[0].passage.id == "a" && full.matches[4].passage.id == "e"
+}

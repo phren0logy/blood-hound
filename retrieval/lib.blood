@@ -97,21 +97,19 @@ pub fn search(query: str, allowed: [ranking.Passage], semantic: Option<Semantic>
         else { allowed[a.index].id.cmp(allowed[b.index].id) }
     }
     let matches: Vec<Match> = []
-    let remaining = text_bytes
+    let budget = ranking.passage_budget(text_bytes)
     let omitted: Vec<Omission> = []
     for row in order {
         let p = allowed[row.index]
         let word_rank = lexical.lookup(p.id)
         let semantic_rank = model.lookup(p.id)
-        if p.text.len() > remaining {
-            omitted.push(Omission {
+        match ranking.fit_passage(mut budget, p) {
+            .Fits => matches.push(Match { passage: p.clone(), word_rank, semantic_rank })
+            .Omitted { text_bytes: size, remaining_bytes } => omitted.push(Omission {
                 id: p.id.clone(), word_rank, semantic_rank,
-                text_bytes: p.text.len(), remaining_bytes: remaining
+                text_bytes: size, remaining_bytes
             })
-            continue
         }
-        remaining -= p.text.len()
-        matches.push(Match { passage: p.clone(), word_rank, semantic_rank })
     }
     Selection { matches: move matches, omitted_for_budget: move omitted }
 }
