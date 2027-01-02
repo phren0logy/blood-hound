@@ -197,7 +197,8 @@ priv fn editor_request(raw: str) -> EditorRequest fails { std.json.Bad, InvalidR
             let edit: TagEdit = match op {
                 "create_tag" => .Create(TagPath.from_str(doc.field("name")?.as_str()?)?),
                 "assign" => .Assign(TagId.from_str(doc.field("tag")?.as_str()?)?),
-                _ => .Remove(TagId.from_str(doc.field("tag")?.as_str()?)?),
+                "remove" => .Remove(TagId.from_str(doc.field("tag")?.as_str()?)?),
+                _ => fail InvalidRequest {},
             }
             .Edit { item: ItemId.from_str(doc.field("id")?.as_str()?)?, edit: move edit, revision: revision(doc)? }
         },

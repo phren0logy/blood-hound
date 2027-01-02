@@ -4,6 +4,9 @@ Use the [Hound workspace](../README.md#verify-one-component) for setup and check
 The [component guide](README.md) describes the interface. The [earlier results](CLAIMS.md)
 apply to the revisions and compiler versions named there.
 
+For editor integrations, see the [typed and JSON interfaces](docs/editor-api.md).
+The picker and JSON command share the same revision checks in `tags.perform`.
+
 Use [`tags.with_words`](tags/answers.blood) for full tagged word search.
 [`local-search words`](lab/README.md#search-a-tag-and-read-a-passage)
 now searches past paragraph eight and the model’s byte limit. Keep

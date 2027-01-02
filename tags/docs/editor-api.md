@@ -4,7 +4,14 @@ Use this interface to add Hound's shared tags to a text editor. Hound is a
 local catalogue of tags. Your editor gives it a reference to a saved draft, and
 can then add, find and remove tags on that reference.
 
-It is a command that reads one JSON request and prints one JSON reply. There is
+A Blood editor in the same process can call [`tags.perform`](../tags/editor.blood)
+with an `EditorRequest`. Use `Register` for a saved draft, `Retrieve` for a
+lookup and `Edit` to change membership. Keep the returned `ItemId` and `TagId`
+distinct. Pass the revision you reviewed with each write. On `Stale`, refresh
+the preview. On `ReadBack`, check what was saved before trying again.
+A missing draft in a batch lookup is `.None` in Blood and an empty ID in JSON.
+
+The command reads one JSON request and prints one JSON reply. There is
 no server. **It never receives the draft's text and cannot open the draft.** An
 editor request can change tags without granting access to any source. The caller
 must be a trusted program on the same computer, because it can use the whole

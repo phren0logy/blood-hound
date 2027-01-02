@@ -1,5 +1,14 @@
 # Hound tags verification ledger
 
+## Typed and JSON editor requests
+
+**Observed** with Blood 0.0.30 (`b47e811c`) and [editor](tags/editor.blood)
+blob `0258c7f7`. The [editor tests](tags/editor_tests.blood) compare the saved
+bytes after registration, creation and removal through both interfaces.
+They check missing drafts and stale edits. Simulated disk interruptions
+distinguish a failed write from a published edit that needs a fresh read.
+These checks cover local catalogue operations only.
+
 ## Choosing a semantic rank for local answers
 
 **Observed** on the change based on `8aa3838` with Blood 0.0.29
