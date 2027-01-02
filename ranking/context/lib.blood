@@ -22,19 +22,16 @@ pub fn select(hits: [ranking.Hit], allowed: [ranking.Passage], text_bytes: u64) 
         index(mut available, passage.id, i)?
     }
 
-    let remaining = text_bytes
+    let budget = ranking.passage_budget(text_bytes)
     let passages: Vec<ranking.Passage> = []
     let omitted_ids: Vec<str> = []
     for hit in hits {
         // Removing the occurrence also handles repeated hits without comparing text.
         let .Some(i) = available.remove(hit.id) else { continue }
-        let size = allowed[i].text.len()
-        if size > remaining {
-            omitted_ids.push(allowed[i].id.clone())
-            continue
+        match ranking.fit_passage(mut budget, allowed[i]) {
+            .Fits => passages.push(allowed[i].clone())
+            .Omitted { .. } => omitted_ids.push(allowed[i].id.clone())
         }
-        remaining -= size
-        passages.push(allowed[i].clone())
     }
     Selection {
         passages: move passages

@@ -44,7 +44,7 @@ test "roles keep full input ids and mask singleton punctuation only for document
 
 test "right clipping counts the role token and preserves the last fitting digit" {
     let late = tiny_late()?
-    for role in [Role.Query, Role.Document] {
+    for role in [ranking.Role.Query, ranking.Role.Document] {
         let limit: u64 = if role is .Query { 1024 } else { 4096 }
         let pieces: Vec<str> = Vec.filled(limit - 1, "0")
         pieces[limit - 2] = "1"

@@ -64,3 +64,14 @@ test "report only permitted gate notices skipped within the original cutoff" {
     assert repeated.passages.len() == 1 && repeated.passages[0].id == "b"
     assert repeated.omitted_for_budget && repeated.omitted_ids == ["a", "c"]
 }
+
+test "an empty passage still fits after the budget is spent" {
+    let notes = [ranking.Passage { id: "a", text: "é" }, ranking.Passage { id: "b", text: "" }]
+    let hits = [ranking.Hit { id: "a", score: 2, reason: .Lexical },
+                ranking.Hit { id: "b", score: 1, reason: .Lexical }]
+    let exact = select(hits, notes, 2)?
+    assert exact.passages.len() == 2 && exact.omitted_ids.is_empty()
+    let zero = select(hits, notes, 0)?
+    assert zero.passages.len() == 1 && zero.passages[0].id == "b" && zero.omitted_ids == ["a"]
+    assert select(hits, notes, std.u64.MAX)?.passages.len() == 2
+}

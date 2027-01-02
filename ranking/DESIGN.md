@@ -271,15 +271,15 @@ the disclosure and lifecycle requirements for adoption.
 
 ## Borrowed producer inputs
 
-The optional [joint adapter](lab/interop/joint/axes.blood) takes views of Affinity's
-matrix values, retained positions and identity strings. It translates the
-role enum and copies scalar metadata. Both embeddings stay live through
-`maxsim`. Validation still runs on each pair because callers can
-also build views independently. See [the budget experiment](CLAIMS.md).
+The [joint example](lab/interop/joint/main.blood) and the
+[tags worker](../tags/lab/worker/main.blood) use `Embedding.as_tokens()`.
+Both use `ranking.Role` directly. The view borrows matrix values, retained
+positions and identity strings, so both embeddings stay live through
+`maxsim`. Ranking checks each pair because callers can also construct views.
 
 ### Pre-release review
 
-The joint adapter is the only consumer of Affinity embeddings here. It can
+The embedding producer can
 lend all variable-length data. Only negative tests need to own and mutate
 raw values, so that storage lives in a private test fixture. One public
 `maxsim` accepts two TokenView values. This removes the redundant owned
@@ -366,7 +366,7 @@ is independent of collection size. See [measured outcomes](CLAIMS.md#soft-weight
 
 ## Optional integration review
 
-The adapter shares the [root workspace](../workspace.blood). It calls
+The joint example shares the [root workspace](../workspace.blood). It calls
 local embeddings for Unicode 9 NFC, tokenization, retained positions and
 projection, then passes borrowed embeddings to the public scorer.
 The optional executable provides `std.tasks.PoolTasks`. Its manifest

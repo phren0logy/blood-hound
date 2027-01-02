@@ -1,10 +1,10 @@
 namespace embeddings
 
-priv fn toy(role: Role, move positions: Vec<u64>) -> Metadata {
+priv fn toy(role: ranking.Role, move positions: Vec<u64>) -> Metadata {
     Metadata { role, positions: move positions, truncated: false, model_revision: "toy-1", space_id: "axes-v1" }
 }
 
-priv fn axes(role: Role, move positions: Vec<u64>, values: Vec<f32>) -> Embedding fails { MatrixError, EmbeddingError } {
+priv fn axes(role: ranking.Role, move positions: Vec<u64>, values: Vec<f32>) -> Embedding fails { MatrixError, EmbeddingError } {
     let matrix = Matrix.new(positions.len(), 2, values, 16)?
     Embedding.new(move matrix, toy(role, move positions))?
 }
@@ -58,6 +58,11 @@ test "unit check is per row and preserves tolerated drift and truncation" {
     let e = Embedding.new(Matrix.new(2, 1, values, 8)?, move info)?
     assert e.metadata().truncated
     assert e.matrix().values()[0] == values[0] && e.matrix().values()[1] == values[1]
+    let tokens = e.as_tokens()
+    assert tokens.role == ranking.Role.Query && tokens.truncated
+    assert tokens.model_revision == "toy-1" && tokens.space_id == "axes-v1"
+    assert tokens.rows == 2 && tokens.width == 1 && tokens.values == values.view_of()
+    assert tokens.positions == e.metadata().positions.view_of()
     for bad in [std.f32.MAX, 0.0, 0.999994, 1.000006] {
         let m = Matrix.from_vec(2, 1, [1.0, bad], 8)?
         assert (try Embedding.new(move m, toy(.Query, [0, 1]))) is .Err(.NonUnitRow)

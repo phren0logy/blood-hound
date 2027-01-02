@@ -32,7 +32,7 @@ priv fn prompts() -> Vec<Prompt> {
 }
 
 priv fn paired(p: ranking.Passage, e: embeddings.Embedding) -> ranking.Candidate from { p, e } {
-    ranking.Candidate { id: p.id, document: borrowed(e) }
+    ranking.Candidate { id: p.id, document: e.as_tokens() }
 }
 
 // Only owned IDs and scores survive the borrowed calls. No judgments enter.
@@ -62,8 +62,8 @@ priv fn rank_pools(docs: [ranking.Passage], vectors: [embeddings.Embedding], id:
             }
         }
     }
-    let direct = ranking.rerank(borrowed(query), 5, small)?
-    let full = ranking.rerank(borrowed(query), docs.len(), all)?
+    let direct = ranking.rerank(query.as_tokens(), 5, small)?
+    let full = ranking.rerank(query.as_tokens(), docs.len(), all)?
     let seen: u64 = 0
     for h in full {
         for c in small {

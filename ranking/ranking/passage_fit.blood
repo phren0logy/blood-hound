@@ -1,0 +1,29 @@
+namespace ranking
+
+/// Remaining UTF-8 passage text bytes for greedy whole-passage fitting.
+/// A skipped passage leaves the remaining budget unchanged for later passages.
+@derive(Copy, Eq)
+pub struct PassageBudget {
+    priv remaining: u64
+}
+
+/// Outcome of fitting one whole passage against a remaining UTF-8 byte budget.
+@derive(Copy, Eq)
+pub enum FitDecision {
+    Fits
+    Omitted { text_bytes: u64, remaining_bytes: u64 }
+}
+
+pub fn passage_budget(text_bytes: u64) -> PassageBudget {
+    PassageBudget { remaining: text_bytes }
+}
+
+/// Charge only whole passages. An omission reports the space at this step.
+pub fn fit_passage(mut budget: PassageBudget, passage: Passage) -> FitDecision {
+    let size = passage.text.len()
+    if size > budget.remaining {
+        return .Omitted { text_bytes: size, remaining_bytes: budget.remaining }
+    }
+    budget.remaining -= size
+    .Fits
+}
