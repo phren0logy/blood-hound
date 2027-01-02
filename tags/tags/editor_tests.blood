@@ -1,8 +1,8 @@
 namespace tags
 
 priv fn request(mut c: Catalogue, raw: str) -> Reply {
-    let .Some(req) = editor_request(raw) ?? .None else { return Reply { code: "invalid_request" } }
-    editor(mut c, req)
+    let request = editor_request(raw) ?? { return Reply { code: "invalid_request" } }
+    to_reply(try answer(mut c, request))
 }
 
 test "registered draft resolves after lost reply and restart without exposing bindings" {
@@ -165,4 +165,76 @@ test "lookup answers each draft key in order without writing or naming other acc
     let _ = command(mut c, "rename 7 home/kitchen home/galley")
     let renamed = request(mut c, look)
     assert renamed.revision == 8 && renamed.objects[2].tags[0].id == "31:4" && renamed.objects[2].tags[0].name == "home/galley"
+}
+
+priv fn draft_key(key: str) -> DraftKey fails { InvalidRequest } {
+    DraftKey { app: Token.from_str("marrow")?, account: Token.from_str("lib")?, key: Token.from_str(key)? }
+}
+
+test "an app in the same process gets the same saved result as the JSON request" {
+    provide { std.sys.MemFs } {
+        for dir in ["/typed", "/json"] {
+            std.sys.Fs.make_dir_all(dir)?
+            assert publish("$dir/catalogue.fibril", offline(31)) == .Saved
+        }
+        let saved = perform("/typed", .Register { draft: draft_key("7")?, revision: 0 })?
+        let .Item(draft) = saved.found else { assert false; return }
+        let named = perform("/typed", .Edit { item: draft.id.clone(), edit: .Create(TagPath.from_str("home")?), revision: saved.revision })?
+        let .Item(tagged) = named.found else { assert false; return }
+        let removed = perform("/typed", .Edit { item: draft.id.clone(), edit: .Remove(tagged.tags[0].id.clone()), revision: named.revision })?
+        assert removed.revision == 4
+        for line in [r#""op":"register","revision":0,"app":"marrow","account":"lib","key":"7""#,
+            r#""op":"create_tag","revision":1,"id":"31:1","name":"home""#,
+            r#""op":"remove","revision":3,"id":"31:1","tag":"31:2""#] {
+            assert ask("/json", "{\"version\":1,$line}").contains("\"code\":\"ok\"")
+        }
+        assert std.sys.Fs.read("/typed/catalogue.fibril")? == std.sys.Fs.read("/json/catalogue.fibril")?
+        let .Some(source) = selection("/typed", draft.id.to_str()) else { assert false; return }
+        assert source.choices.len() == 1 && source.choices[0].name == "home"
+        // A missing draft has no ID to misuse. An old revision says which is current.
+        let lookup = DraftLookup.from_keys(Token.from_str("marrow")?, Token.from_str("lib")?, [Token.from_str("8")?, Token.from_str("7")?])?
+        let .Drafts(found) = perform("/typed", .Retrieve(.Drafts(move lookup)))?.found else { assert false; return }
+        assert found.len() == 2 && found[0].is_none() && found[1] is .Some(seen) && seen.id == draft.id
+        let stale: EditorRequest = .Edit { item: draft.id.clone(), edit: .Assign(tagged.tags[0].id.clone()), revision: 1 }
+        assert (try perform("/typed", stale)) is .Err(old) && old == EditorRefusal { code: .Stale, revision: .Some(4) }
+        assert (try perform("/absent", stale)) is .Err(none) && none == EditorRefusal { code: .StoreError }
+    }
+}
+
+test "an edit cut off at any disk step reports a failed write or asks for a read" {
+    let request = r#"{"version":1,"op":"create_tag","revision":1,"id":"31:1","name":"home"}"#
+    let codes: Set<str> = Set.new()
+    for at in 1u64..32 {
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            std.sys.Fs.make_dir_all("/db")?
+            let c = offline(31)
+            assert command(mut c, "create 0 draft marrow lib 7") == "created #0"
+            assert publish("/db/catalogue.fibril", c) == .Saved
+            let before = std.sys.Fs.read("/db/catalogue.fibril")?
+            let _ = std.sim.Disk.run(.Cut { at, before: true })?
+            let reply = ask("/db", request)
+            let saved = std.sys.Fs.read("/db/catalogue.fibril")?
+            if reply.contains("\"ok\"") { codes.insert("ok"); break }
+            let (code, revision) = if saved != before { ("read_back", 0u32) }
+                else if reply.contains("store_error") { ("store_error", 0u32) } else { ("write_failed", 1u32) }
+            assert reply == "{\"version\":1,\"code\":\"$code\",\"revision\":$revision,\"objects\":[],\"capabilities\":[]}"
+            codes.insert(code)
+        }
+    }
+    // The lock, the write, the final directory sync, then no cut at all.
+    assert codes.len() == 4
+}
+
+test "an app in the same process cannot build a value the JSON request refuses" {
+    for raw in ["", "/sensitive", "two words", "x".repeat(257)] {
+        assert (try Token.from_str(raw)).is_err()
+        assert (try ItemId.from_str(raw)).is_err()
+        assert (try TagId.from_str(raw)).is_err()
+        assert (try TagPath.from_str(raw)).is_err()
+    }
+    assert (try Token.from_str("x".repeat(256))).is_ok() && (try TagPath.from_str("x".repeat(256))).is_ok()
+    let none: Vec<Token> = []
+    for keys in [move none, [Token.from_str("7")?, Token.from_str("7")?]] {
+        assert (try DraftLookup.from_keys(Token.from_str("marrow")?, Token.from_str("lib")?, keys.clone())).is_err()
+    }
 }

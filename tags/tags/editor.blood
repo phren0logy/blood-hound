@@ -2,19 +2,136 @@ namespace tags
 
 priv const MAX_REQUEST: u64 = 16384
 
-// Closed request vocabulary. No body, filename, title or content capability.
-priv struct EditorRequest {
-    op: str
-    revision: u32 = 0
-    app: str = ""
-    account: str = ""
-    key: str = ""
-    keys: Vec<str> = []
-    id: str = ""
-    tag: str = ""
-    name: str = ""
+/// A value that no editor request may carry. It never repeats the value.
+@derive(Copy, Eq)
+pub struct InvalidRequest {}
+
+/// An app name, profile token or draft key, in 1 to 256 of `A-Z a-z 0-9 . _ -`.
+@derive(Eq, Hash)
+pub struct Token { priv text: str }
+
+pub fn Token.from_str(text: str) -> Token fails { InvalidRequest } {
+    if text.is_empty() || text.len() > 256 { fail InvalidRequest {} }
+    for b in std.bytes.of_str(text) {
+        if !std.text.is_ascii_alnum(b) && b != 45 && b != 46 && b != 95 { fail InvalidRequest {} }
+    }
+    Token { text: text.clone() }
 }
 
+/// A catalogued item, such as a registered draft. Never a tag.
+@derive(Eq)
+pub struct ItemId { priv text: str }
+
+pub fn ItemId.from_str(text: str) -> ItemId fails { InvalidRequest } {
+    if !valid_id(text) { fail InvalidRequest {} }
+    ItemId { text: text.clone() }
+}
+
+/// The ID as [[selection]] takes it.
+pub fn ItemId.to_str(id: ItemId) -> str { id.text.clone() }
+
+/// A tag, whatever its current name. Never an item.
+@derive(Eq)
+pub struct TagId { priv text: str }
+
+pub fn TagId.from_str(text: str) -> TagId fails { InvalidRequest } {
+    if !valid_id(text) { fail InvalidRequest {} }
+    TagId { text: text.clone() }
+}
+
+/// A tag name of up to 256 bytes, with no empty parts, spaces or controls.
+@derive(Eq)
+pub struct TagPath { priv text: str }
+
+pub fn TagPath.from_str(text: str) -> TagPath fails { InvalidRequest } {
+    if !valid(text) || text.len() > 256 { fail InvalidRequest {} }
+    for b in std.bytes.of_str(text) { if b <= 32 || b == 127 { fail InvalidRequest {} } }
+    TagPath { text: text.clone() }
+}
+
+/// Drafts to look up under one app and account, at least one and none twice.
+pub struct DraftLookup {
+    priv app: Token
+    priv account: Token
+    priv keys: Vec<Token>
+}
+
+pub fn DraftLookup.from_keys(move app: Token, move account: Token, move keys: Vec<Token>) -> DraftLookup fails { InvalidRequest } {
+    if keys.is_empty() { fail InvalidRequest {} }
+    let seen: Set<Token> = Set.new()
+    for key in keys { if !seen.insert(key.clone()) { fail InvalidRequest {} } }
+    DraftLookup { app: move app, account: move account, keys: move keys }
+}
+
+pub struct DraftKey {
+    pub app: Token
+    pub account: Token
+    pub key: Token
+}
+
+/// Questions that never change the catalogue. `Tagged` finds the items under a
+/// name. `Tag` resolves the name itself, even if no item has it.
+pub enum Retrieval { Capabilities, Item(ItemId), Drafts(DraftLookup), Tagged(TagPath), Tag(TagPath) }
+
+pub enum TagEdit { Create(TagPath), Assign(TagId), Remove(TagId) }
+
+/// Closed request vocabulary. No body, filename, title or content capability.
+/// Only writes carry the revision the caller last read.
+pub enum EditorRequest {
+    Register { draft: DraftKey, revision: u32 }
+    Retrieve(Retrieval)
+    Edit { item: ItemId, edit: TagEdit, revision: u32 }
+}
+
+pub struct NamedTag {
+    pub id: TagId
+    pub name: str
+}
+
+pub struct TaggedItem {
+    pub id: ItemId
+    pub kind: str
+    pub tags: Vec<NamedTag>
+}
+
+/// `Drafts` has one entry per key, in order, and `.None` if it is not registered.
+pub enum Found { Capabilities, Item(TaggedItem), Items(Vec<TaggedItem>), Drafts(Vec<Option<TaggedItem>>), Tag(NamedTag) }
+
+pub struct EditorAnswer {
+    pub revision: u32
+    pub found: Found
+}
+
+/// After `ReadBack` the write may have happened. Read before trying again.
+@derive(Copy, Eq)
+pub enum EditorCode {
+    Stale, RevisionExhausted, UnknownObject, UnknownTag, RetiredTag, NameTaken
+    Busy, StoreError, WriteFailed, ReadBack
+}
+
+/// `revision` is `.None` when no catalogue was read or its state is unknown.
+@derive(Copy, Eq)
+pub struct EditorRefusal {
+    pub code: EditorCode
+    pub revision: Option<u32> = .None
+}
+
+priv fn code_text(code: EditorCode) -> str {
+    match code {
+        .Stale => "stale",
+        .RevisionExhausted => "revision_exhausted",
+        .UnknownObject => "unknown_object",
+        .UnknownTag => "unknown_tag",
+        .RetiredTag => "retired_tag",
+        .NameTaken => "name_taken",
+        .Busy => "busy",
+        .StoreError => "store_error",
+        .WriteFailed => "write_failed",
+        .ReadBack => "read_back",
+    }
+}
+
+// The JSON forms of an answer. Nothing else in the package reads them.
 @derive(std.Json)
 priv struct Label {
     id: str
@@ -39,156 +156,193 @@ priv struct Reply {
     tag: Option<Label> = .None
 }
 
-priv fn token(value: str) -> bool {
-    if value.is_empty() || value.len() > 256 { return false }
-    for b in std.bytes.of_str(value) {
-        if !std.text.is_ascii_alnum(b) && b != 45 && b != 46 && b != 95 { return false }
-    }
-    true
-}
-
-priv fn editor_request(raw: str) -> Option<EditorRequest> fails { std.json.Bad } {
+// Every failure here is `invalid_request`, so nothing says which check refused.
+priv fn editor_request(raw: str) -> EditorRequest fails { std.json.Bad, InvalidRequest } {
     let source = std.json.Cursor.new(raw)
-    let .Some(doc) = source.next_doc() ?? .None else { return .None }
-    if !source.at_end() { return .None }
+    let .Some(doc) = source.next_doc()? else { fail InvalidRequest {} }
+    if !source.at_end() { fail InvalidRequest {} }
     let fields: Set<str> = Set.new()
     let cursor = doc
     loop {
-        let field = cursor.next_field() ?? { return .None }
-        let .Some(item) = field else { break }
-        let key = std.text.from_utf8_slice(item.key_raw) ?? { return .None }
-        if !fields.insert(move key) { return .None }
+        let .Some(item) = cursor.next_field()? else { break }
+        let key = std.text.from_utf8_slice(item.key_raw) ?? { fail InvalidRequest {} }
+        if !fields.insert(move key) { fail InvalidRequest {} }
     }
-    let version = doc.field("version")?.as_u64()?
-    if version != 1 { return .None }
+    if doc.field("version")?.as_u64()? != 1 { fail InvalidRequest {} }
     let op = doc.field("op")?.as_str()?
-    let req = EditorRequest { op: op.clone() }
-    let expected: u64 = 2
-    if op == "register" || op == "assign" || op == "remove" || op == "create_tag" {
-        let rev = doc.field("revision")?.as_u64()?
-        if rev > std.u32.MAX.to_u64() { return .None }
-        req.revision = rev.to_u32()
-        expected += 1
+    // Each arm reads every field it allows, so any other count has a stray one.
+    let count: u64 = match op {
+        "capabilities" => 2,
+        "get" | "find" | "resolve_tag" => 3,
+        "lookup" | "create_tag" | "assign" | "remove" => 5,
+        "register" => 6,
+        _ => fail InvalidRequest {},
     }
-    if op == "register" {
-        req.app = doc.field("app")?.as_str()?
-        req.account = doc.field("account")?.as_str()?
-        req.key = doc.field("key")?.as_str()?
-        if !token(req.app) || !token(req.account) || !token(req.key) { return .None }
-        expected += 3
-    } else if op == "get" || op == "assign" || op == "remove" || op == "create_tag" {
-        req.id = doc.field("id")?.as_str()?
-        if !valid_id(req.id) { return .None }
-        expected += 1
-        if op == "assign" || op == "remove" {
-            req.tag = doc.field("tag")?.as_str()?
-            if !valid_id(req.tag) { return .None }
-            expected += 1
-        }
-    } else if op == "lookup" {
-        req.app = doc.field("app")?.as_str()?
-        req.account = doc.field("account")?.as_str()?
-        req.keys = doc.field("keys")?.decode<Vec<str>>()?
-        if !token(req.app) || !token(req.account) || req.keys.is_empty() { return .None }
-        let seen: Set<str> = Set.new()
-        for key in req.keys { if !token(key) || !seen.insert(key.clone()) { return .None } }
-        expected += 3
-    } else if op != "find" && op != "resolve_tag" && op != "capabilities" { return .None }
-    if op == "find" || op == "resolve_tag" || op == "create_tag" {
-        req.name = doc.field("name")?.as_str()?
-        if !valid(req.name) || req.name.len() > 256 { return .None }
-        for b in std.bytes.of_str(req.name) { if b <= 32 || b == 127 { return .None } }
-        expected += 1
+    if fields.len() != count { fail InvalidRequest {} }
+    match op {
+        "capabilities" => .Retrieve(.Capabilities),
+        "get" => .Retrieve(.Item(ItemId.from_str(doc.field("id")?.as_str()?)?)),
+        "find" => .Retrieve(.Tagged(TagPath.from_str(doc.field("name")?.as_str()?)?)),
+        "resolve_tag" => .Retrieve(.Tag(TagPath.from_str(doc.field("name")?.as_str()?)?)),
+        "lookup" => {
+            let keys: Vec<Token> = []
+            for key in doc.field("keys")?.decode<Vec<str>>()? { keys.push(Token.from_str(key)?) }
+            .Retrieve(.Drafts(DraftLookup.from_keys(token(doc, "app")?, token(doc, "account")?, move keys)?))
+        },
+        "register" => .Register {
+            draft: DraftKey { app: token(doc, "app")?, account: token(doc, "account")?, key: token(doc, "key")? }
+            revision: revision(doc)?
+        },
+        _ => {
+            let edit: TagEdit = match op {
+                "create_tag" => .Create(TagPath.from_str(doc.field("name")?.as_str()?)?),
+                "assign" => .Assign(TagId.from_str(doc.field("tag")?.as_str()?)?),
+                _ => .Remove(TagId.from_str(doc.field("tag")?.as_str()?)?),
+            }
+            .Edit { item: ItemId.from_str(doc.field("id")?.as_str()?)?, edit: move edit, revision: revision(doc)? }
+        },
     }
-    if fields.len() != expected { return .None }
-    .Some(move req)
 }
 
-priv fn reference(c: Catalogue, i: u64) -> Reference {
+priv fn token(doc: std.json.Cursor, name: str) -> Token fails { std.json.Bad, InvalidRequest } {
+    Token.from_str(doc.field(name)?.as_str()?)?
+}
+
+priv fn revision(doc: std.json.Cursor) -> u32 fails { std.json.Bad, InvalidRequest } {
+    let n = doc.field("revision")?.as_u64()?
+    if n > std.u32.MAX.to_u64() { fail InvalidRequest {} }
+    n.to_u32()
+}
+
+// IDs already in a catalogue were checked when it was opened.
+priv fn named_tag(c: Catalogue, slot: u64) -> NamedTag {
+    NamedTag { id: TagId { text: c.tags[slot].ids[0].clone() }, name: c.tags[slot].name.clone() }
+}
+
+priv fn tagged_item(c: Catalogue, i: u64) -> TaggedItem {
     let obj = c.objects[i]
-    let tags: Vec<Label> = []
-    for slot in obj.tags {
-        tags.push(Label { id: c.tags[slot].ids[0].clone(), name: c.tags[slot].name.clone() })
-    }
-    Reference { id: obj.id.clone(), kind: obj.kind.clone(), tags: move tags }
+    TaggedItem { id: ItemId { text: obj.id.clone() }, kind: obj.kind.clone(), tags: [named_tag(c, slot) for slot in obj.tags] }
 }
 
-// One reference per key, in order. A draft that is not registered has no ID.
-priv fn drafts(c: Catalogue, req: EditorRequest) -> Vec<Reference> {
+priv fn drafts(c: Catalogue, lookup: DraftLookup) -> Vec<Option<TaggedItem>> {
     let place: Map<str, u64> = Map.new()
-    let out: Vec<Reference> = []
-    for key in req.keys {
-        place.insert(key.clone(), out.len())
-        out.push(Reference { id: "", kind: "draft", tags: [] })
+    let out: Vec<Option<TaggedItem>> = []
+    for key in lookup.keys {
+        place.insert(key.text.clone(), out.len())
+        out.push(.None)
     }
     for i in 0..c.objects.len() {
         let .Some(b) = c.objects[i].binding else { continue }
-        if b.kind != "draft" || b.owner != req.app || b.account != req.account { continue }
+        if b.kind != "draft" || b.owner != lookup.app.text || b.account != lookup.account.text { continue }
         let slot = place.get(b.key) ?? { continue }
-        out[slot] = reference(c, i)
+        out[slot] = .Some(tagged_item(c, i))
     }
     out
 }
 
-priv fn editor(mut c: Catalogue, req: EditorRequest) -> Reply {
-    let result = Reply { code: "ok", revision: c.revision }
-    if req.op == "capabilities" {
-        result.capabilities = ["register", "get", "lookup", "find", "create_tag", "assign", "remove", "resolve_tag"]
-        return result
+// A refusal leaves the catalogue as it was.
+priv fn answer(mut c: Catalogue, request: EditorRequest) -> EditorAnswer fails { EditorRefusal } {
+    let found = find_or_edit(mut c, request) catch {
+        code => fail EditorRefusal { code, revision: .Some(c.revision) },
     }
-    if req.op == "lookup" { result.objects = drafts(c, req); return result }
-    if req.op == "resolve_tag" {
-        let .Some(t) = resolve(c, req.name) else { return Reply { code: "unknown_tag", revision: c.revision } }
-        result.tag = .Some(Label { id: c.tags[t].ids[0].clone(), name: c.tags[t].name.clone() })
-        return result
+    EditorAnswer { revision: c.revision, found: move found }
+}
+
+priv fn find_or_edit(mut c: Catalogue, request: EditorRequest) -> Found fails { EditorCode } {
+    let i = match request {
+        .Retrieve(question) => return retrieve(c, question)?,
+        .Register { draft, revision } => register_draft(mut c, draft, revision)?,
+        .Edit { item, edit, revision } => edit_tags(mut c, item, edit, revision)?,
     }
-    if req.op == "find" {
-        for i in find_objects(c, req.name) { result.objects.push(reference(c, i)) }
-        return result
+    .Item(tagged_item(c, i))
+}
+
+priv fn retrieve(c: Catalogue, question: Retrieval) -> Found fails { EditorCode } {
+    match question {
+        .Capabilities => .Capabilities,
+        .Item(id) => {
+            let .Some(i) = by_id(c, id.text) else { fail .UnknownObject }
+            .Item(tagged_item(c, i))
+        },
+        .Drafts(lookup) => .Drafts(drafts(c, lookup)),
+        .Tagged(name) => .Items([tagged_item(c, i) for i in find_objects(c, name.text)]),
+        .Tag(name) => {
+            let .Some(slot) = resolve(c, name.text) else { fail .UnknownTag }
+            .Tag(named_tag(c, slot))
+        },
     }
-    match try { if req.op == "register" { editor_register(mut c, req)? } else { editor_object(mut c, req)? } } {
-        .Ok(i) => result.objects.push(reference(c, i)),
-        .Err(refused) => { result.code = refused.reason },
-    }
-    result.revision = c.revision
-    result
 }
 
 // Every write checks the revision last read, then room for one more.
-priv fn writable(c: Catalogue, req: EditorRequest) fails { Refusal } {
-    if !fresh(c.revision, req.revision) { fail Refusal { reason: "stale" } }
-    if c.revision == std.u32.MAX { fail Refusal { reason: "revision_exhausted" } }
+priv fn writable(c: Catalogue, revision: u32) fails { EditorCode } {
+    if !fresh(c.revision, revision) { fail .Stale }
+    if c.revision == std.u32.MAX { fail .RevisionExhausted }
 }
 
-priv fn editor_register(mut c: Catalogue, req: EditorRequest) -> u64 fails { Refusal } {
-    let key = ExternalKey { kind: "draft", owner: req.app.clone(), account: req.account.clone(), key: req.key.clone() }
+priv fn register_draft(mut c: Catalogue, draft: DraftKey, revision: u32) -> u64 fails { EditorCode } {
+    let key = ExternalKey { kind: "draft", owner: draft.app.text.clone(), account: draft.account.text.clone(), key: draft.key.text.clone() }
     // A retry of a committed registration is a lookup, even with the old revision.
     if lookup_binding(c, key) is .Some(i) { return i }
-    writable(c, req)?
-    register(mut c, move key)?
+    writable(c, revision)?
+    // The journal refuses only when its clock is full.
+    register(mut c, move key) ?? { fail .RevisionExhausted }
 }
 
-priv fn editor_object(mut c: Catalogue, req: EditorRequest) -> u64 fails { Refusal } {
-    let .Some(i) = by_id(c, req.id) else { fail Refusal { reason: "unknown_object" } }
-    if req.op == "get" { return i }
-    writable(c, req)?
-    if req.op == "create_tag" {
-        if resolve(c, req.name).is_some() { fail Refusal { reason: "name_taken" } }
-        let _ = membership(mut c, i, .New(req.name.clone()), true)?
-        return i
+priv fn edit_tags(mut c: Catalogue, item: ItemId, edit: TagEdit, revision: u32) -> u64 fails { EditorCode } {
+    let .Some(i) = by_id(c, item.text) else { fail .UnknownObject }
+    writable(c, revision)?
+    let (target, add) = match edit {
+        .Create(name) => {
+            if resolve(c, name.text).is_some() { fail .NameTaken }
+            (TagTarget.New(name.text.clone()), true)
+        },
+        .Assign(tag) => (TagTarget.Existing(live_tag(c, tag)?), true),
+        .Remove(tag) => (TagTarget.Existing(live_tag(c, tag)?), false),
     }
-    let .Some(t) = tag_id(c, req.tag) else { fail Refusal { reason: "unknown_tag" } }
-    if c.tags[t].retired.contains(req.tag) { fail Refusal { reason: "retired_tag" } }
-    let _ = membership(mut c, i, .Existing(t), req.op == "assign")?
+    // The journal refuses only when its clock is full.
+    let _ = membership(mut c, i, target, add) ?? { fail .RevisionExhausted }
     i
+}
+
+priv fn live_tag(c: Catalogue, tag: TagId) -> u64 fails { EditorCode } {
+    let .Some(slot) = tag_id(c, tag.text) else { fail .UnknownTag }
+    if c.tags[slot].retired.contains(tag.text) { fail .RetiredTag }
+    slot
+}
+
+priv fn label(tag: NamedTag) -> Label { Label { id: tag.id.text.clone(), name: tag.name.clone() } }
+
+priv fn reference(item: TaggedItem) -> Reference {
+    Reference { id: item.id.text.clone(), kind: item.kind.clone(), tags: [label(tag) for tag in item.tags] }
+}
+
+// A draft that is not registered has an empty ID.
+priv fn draft_reference(draft: Option<TaggedItem>) -> Reference {
+    if draft is .Some(item) { reference(item) } else { Reference { id: "", kind: "draft", tags: [] } }
+}
+
+priv fn to_reply(result: Result<EditorAnswer, EditorRefusal>) -> Reply {
+    let done = match result {
+        .Ok(done) => done,
+        .Err(refused) => return Reply { code: code_text(refused.code), revision: refused.revision ?? 0 },
+    }
+    let reply = Reply { code: "ok", revision: done.revision }
+    match done.found {
+        .Capabilities => { reply.capabilities = ["register", "get", "lookup", "find", "create_tag", "assign", "remove", "resolve_tag"] },
+        .Item(item) => { reply.objects = [reference(item)] },
+        .Items(items) => { reply.objects = [reference(item) for item in items] },
+        .Drafts(found) => { reply.objects = [draft_reference(draft) for draft in found] },
+        .Tag(tag) => { reply.tag = .Some(label(tag)) },
+    }
+    reply
 }
 
 // Read the complete request before locking. No raw input or OS path appears
 // in diagnostics. Any failure after publication requires a readback.
 priv fn editor_call(dir: str, raw: str) -> Reply needs { std.sys.Fs } {
     if raw.len() > MAX_REQUEST { return Reply { code: "invalid_request" } }
-    let .Some(req) = editor_request(raw) ?? .None else { return Reply { code: "invalid_request" } }
-    transact(dir, req)
+    let request = editor_request(raw) ?? { return Reply { code: "invalid_request" } }
+    to_reply(try perform(dir, request))
 }
 
 /// Answer one editor request with one JSON reply, for an app that cannot start
@@ -210,21 +364,22 @@ pub fn create_store(dir: str) -> Created needs { std.sys.Fs, std.sys.Random } {
     match publish(path, offline(writer)) { .Saved => .Created, .Refused => .Refused, .Uncertain => .Uncertain }
 }
 
-priv fn transact(dir: str, req: EditorRequest) -> Reply needs { std.sys.Fs } {
-    if !directory(dir) { return Reply { code: "store_error" } }
+/// Carry out one request on the catalogue in `dir`. [[ask]] is this in JSON.
+pub fn perform(dir: str, request: EditorRequest) -> EditorAnswer needs { std.sys.Fs } fails { EditorRefusal } {
+    if !directory(dir) { fail EditorRefusal { code: .StoreError } }
     let path = std.path.join(dir, "catalogue.fibril")
-    let guard = std.sys.Fs.try_lock_path(path) ?? { return Reply { code: "store_error" } }
-    let .Some(lock) = guard else { return Reply { code: "busy" } }
+    let guard = std.sys.Fs.try_lock_path(path) ?? { fail EditorRefusal { code: .StoreError } }
+    let .Some(lock) = guard else { fail EditorRefusal { code: .Busy } }
     defer std.sys.Fs.Lock.release(move lock)
-    let .Some(c) = open_store(path) else { return Reply { code: "store_error" } }
-    let revision = c.revision
-    let reply = editor(mut c, req)
-    if revision != c.revision {
+    let .Some(c) = open_store(path) else { fail EditorRefusal { code: .StoreError } }
+    let before = c.revision
+    let done = answer(mut c, request)?
+    if done.revision != before {
         match publish(path, c) {
             .Saved => {},
-            .Refused => return Reply { code: "write_failed", revision },
-            .Uncertain => return Reply { code: "read_back" },
+            .Refused => fail EditorRefusal { code: .WriteFailed, revision: .Some(before) },
+            .Uncertain => fail EditorRefusal { code: .ReadBack },
         }
     }
-    reply
+    done
 }
