@@ -67,7 +67,7 @@ priv fn nine_tokens(sample: NineCase) -> TokenSequence {
 }
 
 priv fn probe_nine(fd: std.os.Fd, dense: Matrix, sample: NineCase) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, TensorError, MatrixError, GateError, EmbeddingError, ProjectionError } {
-    let role = if sample is .Document { Role.Document } else { Role.Query }
+    let role = if sample is .Document { ranking.Role.Document } else { ranking.Role.Query }
     let key = if role is .Query { "q" } else { "d" }
     let root = std.sys.Env.var("AFFINITY_NINE_REFERENCE")
     let manifest = match root {

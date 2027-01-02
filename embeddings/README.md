@@ -7,7 +7,8 @@ app can compare those vectors to find passages with a related meaning.
 
 Your app chooses which passages the reader may see, supplies the text
 and model files, and ranks the results. The library runs the model on your CPU.
-You can use it without Hound’s ranking or tags packages.
+It uses Hound’s ranking package for vector types. You can use your own
+scorer and leave out tags.
 
 The short film uses the library’s earlier name, Affinity.
 
@@ -93,8 +94,8 @@ blood pkg fetch --frozen &&
 blood test . -k 'axes-v1'
 ```
 
-`blood pkg fetch` downloads [Blood's regex package](embeddings/package.blood),
-the library’s only external dependency. If `package.lock` differs from the committed version,
+`blood pkg fetch` checks the workspace dependencies, including
+[Blood's regex package](embeddings/package.blood). If `package.lock` differs from the committed version,
 Git shows the change and the commands stop before testing. Review the
 difference before continuing. On success, look for `passed=1 failed=0`.
 
@@ -110,11 +111,15 @@ See the [expected scores](DESIGN.md#shared-synthetic-examples).
 The [library package](embeddings/package.blood) lives in
 `embeddings/embeddings/` relative to the repository root. The outer directory
 contains the examples and checks. Hound keeps the pin and lock at the
-repository root. To add the library to another Blood workspace,
-copy the inner `embeddings/` package and keep the [MIT notice](LICENSE)
-and [Unicode license](embeddings/unicode9.LICENSE.txt) with the source.
-List `"embeddings"` in the workspace’s `members` and add the following
-entry to your caller’s `deps`.
+repository root. To add the library to another Blood workspace, copy
+the inner `embeddings/` package with its [MIT notice](LICENSE) and
+[Unicode license](embeddings/unicode9.LICENSE.txt). Copy
+[`package.blood`](../ranking/ranking/package.blood),
+[`lib.blood`](../ranking/ranking/lib.blood),
+[`maxsim.blood`](../ranking/ranking/maxsim.blood) and the
+[ranking license](../ranking/LICENSE) into a sibling `ranking/` directory.
+List `"embeddings"` and `"ranking"` in the workspace’s `members`. An
+encoding-only caller needs this entry in its `deps`.
 
 ```blood
 Dep { name: "embeddings", caps: [.Scheduler] }
@@ -209,6 +214,11 @@ private too, since they are made from that text. The caller also sets the
 Hound’s ranking package can compare vectors with a method called MaxSim.
 It adds up the best match for each token of the question. The app still
 needs to check access and source freshness before it shows a result.
+
+To call the scorer or name `ranking.Role`, add `Dep { name: "ranking", caps: [] }`
+to your caller’s `deps`. Pass `.Query` and `.Document` to the encoder, then
+call `ranking.maxsim(query.as_tokens(), document.as_tokens())?`. The views
+borrow both embeddings, so keep them alive through scoring.
 
 The [local Blood worker](../tags/lab/worker/main.blood)
 checks the question and every distinct passage before running inference.

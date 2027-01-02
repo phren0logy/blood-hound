@@ -45,7 +45,7 @@ test "pinned CPU query and document smoke" {
             std.text.from_utf8(bytes)?
         }
         let failures: u64 = 0
-        for role in [Role.Query,Role.Document] {
+        for role in [ranking.Role.Query,ranking.Role.Document] {
             let query = role is .Query
             let input = if query { "a!" } else { "a!1" }
             let tokens = model.tokenizer.encode(role,input)?

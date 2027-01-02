@@ -1,10 +1,7 @@
 namespace embeddings
 
-@derive(Copy)
-pub enum Role { Query, Document }
-
 pub struct Metadata {
-    pub role: Role
+    pub role: ranking.Role
     pub positions: Vec<u64>
     pub truncated: bool
     pub model_revision: str
@@ -52,3 +49,14 @@ pub fn Embedding.new(move matrix: Matrix, move metadata: Metadata) -> Embedding 
 
 pub fn Embedding.matrix(e: Embedding) -> view Matrix { e.matrix }
 pub fn Embedding.metadata(e: Embedding) -> view Metadata { e.metadata }
+
+/// Borrow the retained rows and their provenance. Ranking validates each input.
+pub fn Embedding.as_tokens(e: Embedding) -> ranking.TokenView from { e } {
+    let m = e.matrix()
+    let meta = e.metadata()
+    ranking.TokenView {
+        role: meta.role, rows: m.rows(), width: m.width(), values: m.values(),
+        positions: meta.positions.view_of(), truncated: meta.truncated,
+        model_revision: meta.model_revision, space_id: meta.space_id
+    }
+}

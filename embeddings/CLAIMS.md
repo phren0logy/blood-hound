@@ -1,5 +1,15 @@
 # Claims and evidence
 
+## Observed · Borrowed token views
+
+On Blood 0.0.30 (`b47e811c`), the [native truncation test](embeddings/embedding_tests.blood)
+at blob `1b5868aa` checked the role, clipping flag, identities, shape, values
+and positions of two invented rows. Forcing the flag to false failed the
+assertion. Restoring [the conversion](embeddings/embedding.blood) at blob
+`fd7d989d` passed. The [joint scoring test](../ranking/lab/interop/joint/axes_tests.blood)
+also passed with its zero allocation and buffer copy budgets. These examples
+cover the handoff to ranking. They do not establish trained model accuracy.
+
 ## Blood 0.0.29 · observed
 
 On Linux at `fcda72a` with the upgraded pin and lock, Blood 0.0.29

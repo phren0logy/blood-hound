@@ -119,7 +119,7 @@ priv fn split_scanner() -> regex.Scanner fails { TokenError } {
 }
 
 /// Normalize raw text to Unicode 9 NFC before splitting ordinary tokens.
-pub fn Late.encode(late: Late, role: Role, text: str) -> TokenSequence fails { TokenError } {
+pub fn Late.encode(late: Late, role: ranking.Role, text: str) -> TokenSequence fails { TokenError } {
     if std.text.is_ascii(text) { return encode_normalized(late,role,text)? }
     for token in late.special {
         if text.contains(token) { fail .SpecialToken }
@@ -127,7 +127,7 @@ pub fn Late.encode(late: Late, role: Role, text: str) -> TokenSequence fails { T
     encode_normalized(late,role,normalize_nfc(text))?
 }
 
-priv fn encode_normalized(late: Late, role: Role, text: str) -> TokenSequence fails { TokenError } {
+priv fn encode_normalized(late: Late, role: ranking.Role, text: str) -> TokenSequence fails { TokenError } {
     for token in late.special {
         if text.contains(token) { fail .SpecialToken }
     }
@@ -144,7 +144,7 @@ priv fn encode_normalized(late: Late, role: Role, text: str) -> TokenSequence fa
     move sequence
 }
 
-priv fn prefix(role: Role) -> TokenSequence {
+priv fn prefix(role: ranking.Role) -> TokenSequence {
     TokenSequence {
         ids: [if role is .Query { 248077 } else { 248078 }],
         positions: [0],
@@ -152,7 +152,7 @@ priv fn prefix(role: Role) -> TokenSequence {
     }
 }
 
-priv fn append_piece(late: Late, role: Role, piece: str, mut sequence: TokenSequence) fails { TokenError } {
+priv fn append_piece(late: Late, role: ranking.Role, piece: str, mut sequence: TokenSequence) fails { TokenError } {
     if piece.is_empty() { fail .EmptyInput }
     let query = role is .Query
     let limit: u64 = if query { 1024 } else { 4096 }
@@ -172,7 +172,7 @@ priv fn append_piece(late: Late, role: Role, piece: str, mut sequence: TokenSequ
 
 /// Caller supplies NFC-normalized regex matches without added tokens or a
 /// role prefix. This low-level path does not verify normalization or splitting.
-pub fn Late.encode_pieces(late: Late, role: Role, pieces: [str]) -> TokenSequence fails { TokenError } {
+pub fn Late.encode_pieces(late: Late, role: ranking.Role, pieces: [str]) -> TokenSequence fails { TokenError } {
     let sequence = prefix(role)
     for piece in pieces {
         append_piece(late, role, piece, mut sequence)?

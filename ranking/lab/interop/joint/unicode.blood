@@ -1,7 +1,7 @@
 namespace joint
 
 // The token prefix cannot tell these searches apart. Word search still can.
-priv fn deciding_word(tokenizer: embeddings.Late, role: embeddings.Role, prefix: str)
+priv fn deciding_word(tokenizer: embeddings.Late, role: ranking.Role, prefix: str)
     fails { embeddings.TokenError, ranking.InputError } {
     let full = "$prefix 1"
     let a = tokenizer.encode(role, prefix)?

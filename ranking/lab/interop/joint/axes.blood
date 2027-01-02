@@ -1,19 +1,8 @@
 namespace joint
 
-priv fn input(role: embeddings.Role, move positions: Vec<u64>, move values: Vec<f32>, space: str, width: u64, revision: str) -> embeddings.Embedding fails { embeddings.MatrixError, embeddings.EmbeddingError } {
+priv fn input(role: ranking.Role, move positions: Vec<u64>, move values: Vec<f32>, space: str, width: u64, revision: str) -> embeddings.Embedding fails { embeddings.MatrixError, embeddings.EmbeddingError } {
     let matrix = embeddings.Matrix.from_vec(positions.len(), width, move values, 4096 * 128 * 4)?
     embeddings.Embedding.new(move matrix, embeddings.Metadata {
         role, positions: move positions, truncated: false, model_revision: revision.clone(), space_id: space.clone()
     })?
-}
-
-priv fn borrowed(e: embeddings.Embedding) -> ranking.TokenView from { e } {
-    let m = e.matrix()
-    let meta = e.metadata()
-    ranking.TokenView {
-        role: match meta.role { .Query => .Query, .Document => .Document },
-        rows: m.rows(), width: m.width(), values: m.values(),
-        positions: meta.positions.view_of(), truncated: meta.truncated,
-        model_revision: meta.model_revision, space_id: meta.space_id
-    }
 }
