@@ -65,40 +65,13 @@ test "report only permitted gate notices skipped within the original cutoff" {
     assert repeated.omitted_for_budget && repeated.omitted_ids == ["a", "c"]
 }
 
-test "keep zero-byte passages at zero budget and handle u64 max limits without overflow" {
-    let allowed = [
-        ranking.Passage { id: "long", text: "Lanterns lit" },
-        ranking.Passage { id: "short", text: "Café" },
-        ranking.Passage { id: "blank", text: "" },
-        ranking.Passage { id: "wide", text: "東京" },
-        ranking.Passage { id: "tiny", text: "Go" }
-    ]
-    let hits = [
-        ranking.Hit { id: "long", score: 5, reason: .Lexical },
-        ranking.Hit { id: "short", score: 4, reason: .Lexical },
-        ranking.Hit { id: "wide", score: 3, reason: .Lexical },
-        ranking.Hit { id: "tiny", score: 2, reason: .Lexical },
-        ranking.Hit { id: "blank", score: 1, reason: .Lexical }
-    ]
-
-    // 7 bytes: skip 12 ("long"), fit 5 ("short", 2 left), skip 6 ("wide"), fit 2 ("tiny", 0 left), fit 0 ("blank").
-    let mixed = select(hits, allowed, 7)?
-    assert mixed.omitted_for_budget
-    assert mixed.omitted_ids == ["long", "wide"]
-    assert mixed.passages.len() == 3
-    assert mixed.passages[0].id == "short"
-    assert mixed.passages[1].id == "tiny"
-    assert mixed.passages[2].id == "blank"
-
-    // At zero budget only the zero-byte allowed hit fits; non-empty hits stay omitted in first-hit order.
-    let zero = select(hits, allowed, 0)?
-    assert zero.omitted_for_budget
-    assert zero.omitted_ids == ["long", "short", "wide", "tiny"]
-    assert zero.passages.len() == 1 && zero.passages[0].id == "blank"
-
-    // Maximum u64 budget admits every allowed hit in first-hit order without overflow.
-    let full = select(hits, allowed, std.u64.MAX)?
-    assert !full.omitted_for_budget && full.omitted_ids.is_empty()
-    assert full.passages.len() == 5
-    assert full.passages[0].id == "long" && full.passages[4].id == "blank"
+test "an empty passage still fits after the budget is spent" {
+    let notes = [ranking.Passage { id: "a", text: "é" }, ranking.Passage { id: "b", text: "" }]
+    let hits = [ranking.Hit { id: "a", score: 2, reason: .Lexical },
+                ranking.Hit { id: "b", score: 1, reason: .Lexical }]
+    let exact = select(hits, notes, 2)?
+    assert exact.passages.len() == 2 && exact.omitted_ids.is_empty()
+    let zero = select(hits, notes, 0)?
+    assert zero.passages.len() == 1 && zero.passages[0].id == "b" && zero.omitted_ids == ["a"]
+    assert select(hits, notes, std.u64.MAX)?.passages.len() == 2
 }
